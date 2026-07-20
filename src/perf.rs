@@ -140,6 +140,7 @@ impl Profiler {
     pub fn new(enabled: bool) -> Self {
         let names = ["linear_fwd", "attention_core", "mlp_core", "linear_bwd",
                      "collector", "optimizer", "electrical_tree", "electrical_factor", "electrical_solve",
+                     "electrical_bridge_rank",
                      "end_to_end"];
         Self { enabled, regions: if enabled { names.into_iter().map(Region::new).collect() } else { Vec::new() } }
     }

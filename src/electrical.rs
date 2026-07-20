@@ -66,6 +66,51 @@ pub struct PathSupport {
     pub paths: Vec<CurrentPath>,
 }
 
+/// Compact path-membership labels for functional-graph nodes. Two covered nodes form a
+/// cross-path pair when they occur in sampled routes but share no route identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathMembership {
+    node_count: usize,
+    words_per_node: usize,
+    bits: Vec<u64>,
+}
+
+impl PathMembership {
+    pub fn is_covered(&self, node: usize) -> bool {
+        node < self.node_count && self.bits[node * self.words_per_node..(node + 1) * self.words_per_node]
+            .iter().any(|&word| word != 0)
+    }
+
+    pub fn share_path(&self, u: usize, v: usize) -> bool {
+        if u >= self.node_count || v >= self.node_count { return false; }
+        let a = &self.bits[u * self.words_per_node..(u + 1) * self.words_per_node];
+        let b = &self.bits[v * self.words_per_node..(v + 1) * self.words_per_node];
+        a.iter().zip(b).any(|(&x, &y)| x & y != 0)
+    }
+
+    pub fn is_cross_path_pair(&self, u: usize, v: usize) -> bool {
+        self.is_covered(u) && self.is_covered(v) && !self.share_path(u, v)
+    }
+}
+
+impl PathSupport {
+    /// Label every covered node by all sampled paths that visit it. The bitset scales past
+    /// 64 paths without hashing, and its layout is deterministic for reproducible arms.
+    pub fn node_membership(&self, node_count: usize) -> Result<PathMembership, Error> {
+        let words_per_node = self.paths.len().div_ceil(64).max(1);
+        let mut bits = vec![0u64; node_count * words_per_node];
+        for (path_id, path) in self.paths.iter().enumerate() {
+            for &node in &path.nodes {
+                if node >= node_count {
+                    return Err(Error::BadPathNode { path: path_id, node });
+                }
+                bits[node * words_per_node + path_id / 64] |= 1u64 << (path_id % 64);
+            }
+        }
+        Ok(PathMembership { node_count, words_per_node, bits })
+    }
+}
+
 /// Johnson--Lindenstrauss embedding of resistance distance. For each random Rademacher
 /// edge vector q, solve `L z = B^T C^(1/2) q / sqrt(k)`. Then
 /// `||z_u-z_v||^2` is an unbiased estimator of effective resistance.
@@ -120,6 +165,7 @@ pub enum Error {
     PathStalled { node: usize },
     PathTooLong,
     ZeroPathBudget,
+    BadPathNode { path: usize, node: usize },
 }
 
 impl fmt::Display for Error {
@@ -1224,6 +1270,23 @@ mod tests {
             network.sample_causal_path(&demand, &solution, &mut Rng::new(3)),
             Err(Error::PathStalled { node: 0 })
         ));
+    }
+
+    #[test]
+    fn path_membership_identifies_cross_links_not_opposite_ranked_paths() {
+        let support = PathSupport {
+            edge_mask: vec![true, true, true, true, false],
+            paths: vec![
+                CurrentPath { nodes: vec![0, 2, 4], edges: vec![0, 1] },
+                CurrentPath { nodes: vec![1, 3, 5], edges: vec![2, 3] },
+            ],
+        };
+        let membership = support.node_membership(6).unwrap();
+        assert!(membership.share_path(0, 4));
+        assert!(!membership.is_cross_path_pair(0, 4));
+        assert!(membership.is_cross_path_pair(2, 3));
+        assert!(membership.is_cross_path_pair(0, 5));
+        assert!(!membership.is_cross_path_pair(0, 99));
     }
 
     #[test]

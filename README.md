@@ -39,7 +39,9 @@ median-centers and clips each block in log space (`0` is the raw ablation). It s
 residual `b-L phi`, and samples complete
 forward paths proportional to positive current, and maps their exact projection tiles back
 to the collector. Separately, a Johnson-Lindenstrauss resistance sketch ranks absent tiles
-by `c_candidate * R_eff`. Admissions are hard-constrained to the union. Tensor structure is
+by `c_candidate * R_eff`. Cross-path bridge admissions rank existing unsampled edges and
+absent candidates whose endpoints are covered by disjoint sampled-path memberships.
+Admissions are hard-constrained to the union. Tensor structure is
 changed only at collection boundaries, so instrumentation does not enter forward/backward.
 
 G8 now defaults to AC2 approximate-Cholesky-preconditioned CG (`--g8_solver ac2`,
@@ -70,6 +72,7 @@ cargo run --release -- \
   --seq_len 8 --steps 1000 --warmup_steps 100 --check_every 25 \
   --g8_tile 128 --g8_paths 128 \
   --g8_resistance_dims 4 --g8_leverage_tiles 2 \
+  --g8_bridge_tiles 2 \
   --g8_solver ac2 --g8_ac_k 2 \
   --g8_conductance_span 1 \
   --lr 0.0001 --rank 0 --perf_events 1 --stem output/g8/run
@@ -81,3 +84,6 @@ are printed as `NA`, never replaced with timers under hardware labels.
 
 See `NIGHTROAD_REVIEW.md` and `docs/nightroad_gemma4_31b.tex` for definitions, evidence,
 loss trajectories, limitations, and the experiment grid.
+
+`docs/cross_path_bridge_sampler.md` defines the bridge mixture and
+`scripts/run_bridge_lint.sh` runs its 52.43M-ambient/1M-active real-corpus lint arm.
