@@ -64,5 +64,8 @@ run_arm g8_paths_bridges "${g8[@]}" \
   --check_every 5 --g8_resistance_dims 4 --g8_leverage_tiles 0 --g8_bridge_tiles 2
 run_arm g8_paths_bridges_leverage "${g8[@]}" \
   --check_every 5 --g8_resistance_dims 4 --g8_leverage_tiles 2 --g8_bridge_tiles 2
+run_arm g8_paths_quiet_cross "${g8[@]}" \
+  --check_every 5 --g8_resistance_dims 0 --g8_leverage_tiles 0 --g8_bridge_tiles 0 \
+  --g8_quiet_tiles 2
 
 printf 'SUITE_COMPLETE utc=%s\n' "$(date -u +%FT%TZ)"

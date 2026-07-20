@@ -159,6 +159,15 @@ struct G8EdgeMeta { matrix_id: u64, row_tile: u32, col_tile: u32 }
 #[derive(Clone, Copy, Debug)]
 struct G8Candidate { meta: G8EdgeMeta, u: usize, v: usize, conductance: f64 }
 
+type QuietCandidateScore = (bool, f64, f64, (u32, u32));
+
+fn rank_quiet_cross_candidates(xs: &mut [QuietCandidateScore]) {
+    xs.sort_by(|a, b| b.0.cmp(&a.0)
+        .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| a.3.cmp(&b.3)));
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct G8Stats {
     pub nodes: usize,
@@ -169,6 +178,12 @@ pub struct G8Stats {
     pub selected_leverage_tiles: usize,
     pub bridge_candidate_tiles: usize,
     pub selected_bridge_tiles: usize,
+    pub quiet_candidate_tiles: usize,
+    pub quiet_cross_candidate_tiles: usize,
+    pub selected_quiet_tiles: usize,
+    pub selected_quiet_cross_tiles: usize,
+    pub quiet_cross_candidate_mean_dphi: f64,
+    pub selected_quiet_cross_mean_dphi: f64,
     pub clipped_conductance_edges: usize,
     pub factor_steps: usize,
     pub factor_milliseconds: f64,
@@ -840,6 +855,7 @@ impl Model {
         resistance_dimensions: usize,
         leverage_tiles_per_matrix: usize,
         bridge_tiles_per_matrix: usize,
+        quiet_tiles_per_matrix: usize,
         conductance_span_decades: f64,
         electrical_solver: &str,
         ac2_split_merge: u32,
@@ -869,6 +885,7 @@ impl Model {
             // Oversample the separable proposal before the whole-graph resistance rank.
             // Small factors frequently return only already-live high-energy tiles.
             let candidate_want = leverage_tiles_per_matrix.max(bridge_tiles_per_matrix)
+                .max(quiet_tiles_per_matrix)
                 .saturating_mul(32);
             let qc = bl.wq.s.electrical_candidate_tiles(tile, candidate_want);
             let kc = bl.wk.s.electrical_candidate_tiles(tile, candidate_want);
@@ -1021,7 +1038,49 @@ impl Model {
         let mut leverage_candidate_tiles = 0usize;
         let mut bridge_candidate_tiles = 0usize;
         let mut selected_bridge_tiles = 0usize;
+        let quiet_candidate_tiles = if quiet_tiles_per_matrix > 0 { candidates.len() } else { 0 };
+        let mut quiet_cross_candidate_tiles = 0usize;
+        let mut selected_quiet_tiles = 0usize;
+        let mut selected_quiet_cross_tiles = 0usize;
+        let mut quiet_cross_candidate_dphi_sum = 0.0f64;
+        let mut selected_quiet_cross_dphi_sum = 0.0f64;
         let mut sketch_solve_iterations = 0usize;
+        if quiet_tiles_per_matrix > 0 {
+            let membership = support.node_membership(network.node_count())?;
+            let mut quiet_scored = std::collections::HashMap::<u64,
+                Vec<QuietCandidateScore>>::new();
+            self.perf.start("electrical_bridge_rank");
+            for c in &candidates {
+                let cross = membership.is_cross_path_pair(c.u, c.v);
+                let dphi = (solution.potential[c.u] - solution.potential[c.v]).abs();
+                if cross {
+                    quiet_cross_candidate_tiles += 1;
+                    quiet_cross_candidate_dphi_sum += dphi;
+                }
+                quiet_scored.entry(c.meta.matrix_id).or_default().push((
+                    cross,
+                    dphi,
+                    c.conductance,
+                    (c.meta.row_tile, c.meta.col_tile),
+                ));
+            }
+            for (matrix_id, mut xs) in quiet_scored {
+                // Prefer disjoint sampled-path memberships, then the smallest voltage
+                // drop. Conductance is only a deterministic energetic tie-breaker.
+                rank_quiet_cross_candidates(&mut xs);
+                let selected = by_matrix.entry(matrix_id).or_default();
+                let before = selected.len();
+                for (cross, dphi, _, tile_id) in xs {
+                    if selected.len() - before >= quiet_tiles_per_matrix { break; }
+                    if selected.insert(tile_id) && cross {
+                        selected_quiet_cross_tiles += 1;
+                        selected_quiet_cross_dphi_sum += dphi;
+                    }
+                }
+                selected_quiet_tiles += selected.len() - before;
+            }
+            self.perf.stop("electrical_bridge_rank");
+        }
         if resistance_dimensions > 0 && (leverage_tiles_per_matrix > 0 || bridge_tiles_per_matrix > 0) {
             self.perf.start("electrical_solve");
             let sketch_config = crate::electrical::CgConfig {
@@ -1102,6 +1161,14 @@ impl Model {
             selected_leverage_tiles,
             bridge_candidate_tiles,
             selected_bridge_tiles,
+            quiet_candidate_tiles,
+            quiet_cross_candidate_tiles,
+            selected_quiet_tiles,
+            selected_quiet_cross_tiles,
+            quiet_cross_candidate_mean_dphi: quiet_cross_candidate_dphi_sum
+                / quiet_cross_candidate_tiles.max(1) as f64,
+            selected_quiet_cross_mean_dphi: selected_quiet_cross_dphi_sum
+                / selected_quiet_cross_tiles.max(1) as f64,
             clipped_conductance_edges,
             factor_steps,
             factor_milliseconds,
@@ -1329,6 +1396,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     let g8_resistance_dims = gi("--g8_resistance_dims", 4).max(0) as usize;
     let g8_leverage_tiles = gi("--g8_leverage_tiles", 2).max(0) as usize;
     let g8_bridge_tiles = gi("--g8_bridge_tiles", 2).max(0) as usize;
+    let g8_quiet_tiles = gi("--g8_quiet_tiles", 0).max(0) as usize;
     let g8_conductance_span = gf("--g8_conductance_span", 4.0).max(0.0) as f64;
     let g8_solver = gs("--g8_solver", "ac2");
     let g8_ac_k = gi("--g8_ac_k", 2).max(1) as u32;
@@ -1532,13 +1600,18 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                     ^ (step as u64).rotate_left(29);
                 let mut electrical_rng = crate::rng::Rng::new(electrical_seed);
                 match m.install_g8_path_admissions(g8_tile, g8_paths,
-                    g8_resistance_dims, g8_leverage_tiles, g8_bridge_tiles, g8_conductance_span,
+                    g8_resistance_dims, g8_leverage_tiles, g8_bridge_tiles, g8_quiet_tiles,
+                    g8_conductance_span,
                     &g8_solver, g8_ac_k, &mut electrical_rng) {
-                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_candidates={} bridge_candidates={} bridge_tiles={} leverage_tiles={} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
+                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_candidates={} bridge_candidates={} bridge_tiles={} leverage_tiles={} quiet_candidates={} quiet_cross_candidates={} quiet_tiles={} quiet_cross_tiles={} quiet_cross_candidate_mean_dphi={:.3e} quiet_cross_selected_mean_dphi={:.3e} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
                         step, g8_solver, g8_ac_k, s.nodes, s.edges, s.paths, s.selected_projection_tiles,
                         s.leverage_candidate_tiles,
                         s.bridge_candidate_tiles, s.selected_bridge_tiles,
-                        s.selected_leverage_tiles, s.clipped_conductance_edges,
+                        s.selected_leverage_tiles, s.quiet_candidate_tiles,
+                        s.quiet_cross_candidate_tiles, s.selected_quiet_tiles,
+                        s.selected_quiet_cross_tiles, s.quiet_cross_candidate_mean_dphi,
+                        s.selected_quiet_cross_mean_dphi,
+                        s.clipped_conductance_edges,
                         s.factor_milliseconds, s.factor_steps,
                         s.solve_iterations, s.sketch_solve_iterations,
                         s.relative_residual, s.reverse_current_fraction),
@@ -1810,7 +1883,7 @@ mod tests {
         model.zero_grad();
         model.loss_and_grad(&[1, 2], &[2, 3], true);
         model.mb_accum(); model.mb_finalize(1.0);
-        let stats = model.install_g8_path_admissions(4, 64, 3, 2, 2, 4.0,
+        let stats = model.install_g8_path_admissions(4, 64, 3, 2, 2, 2, 4.0,
             "ac2", 2, &mut rng).unwrap();
         assert_eq!(stats.paths, 64);
         assert!(stats.nodes > 5 * ceil_tiles(cfg.d_model, 4));
@@ -1819,6 +1892,23 @@ mod tests {
         assert!(stats.selected_leverage_tiles > 0);
         assert!(stats.selected_bridge_tiles > 0);
         assert!(stats.selected_bridge_tiles <= cfg.n_layer * 7 * 2);
+        assert!(stats.selected_quiet_tiles > 0);
+        assert!(stats.selected_quiet_cross_tiles <= stats.selected_quiet_tiles);
+        assert!(stats.quiet_cross_candidate_mean_dphi.is_finite());
+        assert!(stats.selected_quiet_cross_mean_dphi.is_finite());
         assert!(stats.relative_residual <= 1.0e-6);
+    }
+
+    #[test]
+    fn quiet_cross_rank_prefers_cross_then_low_voltage_drop() {
+        let mut scored = vec![
+            (false, 0.0, 100.0, (0, 0)),
+            (true, 0.2, 1.0, (0, 1)),
+            (true, 0.1, 1.0, (0, 2)),
+            (true, 0.1, 2.0, (0, 3)),
+        ];
+        rank_quiet_cross_candidates(&mut scored);
+        assert_eq!(scored.iter().map(|x| x.3).collect::<Vec<_>>(),
+            vec![(0, 3), (0, 2), (0, 1), (0, 0)]);
     }
 }
