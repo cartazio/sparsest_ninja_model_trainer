@@ -1038,7 +1038,7 @@ impl Model {
         let mut leverage_candidate_tiles = 0usize;
         let mut bridge_candidate_tiles = 0usize;
         let mut selected_bridge_tiles = 0usize;
-        let quiet_candidate_tiles = if quiet_tiles_per_matrix > 0 { candidates.len() } else { 0 };
+        let mut quiet_candidate_tiles = 0usize;
         let mut quiet_cross_candidate_tiles = 0usize;
         let mut selected_quiet_tiles = 0usize;
         let mut selected_quiet_cross_tiles = 0usize;
@@ -1050,19 +1050,30 @@ impl Model {
             let mut quiet_scored = std::collections::HashMap::<u64,
                 Vec<QuietCandidateScore>>::new();
             self.perf.start("electrical_bridge_rank");
-            for c in &candidates {
-                let cross = membership.is_cross_path_pair(c.u, c.v);
-                let dphi = (solution.potential[c.u] - solution.potential[c.v]).abs();
+            let mut append_quiet = |meta: G8EdgeMeta, u: usize, v: usize, conductance: f64| {
+                let cross = membership.is_cross_path_pair(u, v);
+                let dphi = (solution.potential[u] - solution.potential[v]).abs();
+                quiet_candidate_tiles += 1;
                 if cross {
                     quiet_cross_candidate_tiles += 1;
                     quiet_cross_candidate_dphi_sum += dphi;
                 }
-                quiet_scored.entry(c.meta.matrix_id).or_default().push((
-                    cross,
-                    dphi,
-                    c.conductance,
-                    (c.meta.row_tile, c.meta.col_tile),
+                quiet_scored.entry(meta.matrix_id).or_default().push((
+                    cross, dphi, conductance, (meta.row_tile, meta.col_tile),
                 ));
+            };
+            // An admitted tile is a domain for birthing absent scalar coordinates. A tile
+            // may therefore be a useful admission candidate even when it already contains
+            // some live coordinates; exclude only tiles already selected by a sampled path.
+            for (ei, edge) in network.edges().iter().enumerate() {
+                if !support.edge_mask[ei] {
+                    if let Some(meta) = meta[ei] {
+                        append_quiet(meta, edge.u, edge.v, edge.conductance);
+                    }
+                }
+            }
+            for c in &candidates {
+                append_quiet(c.meta, c.u, c.v, c.conductance);
             }
             for (matrix_id, mut xs) in quiet_scored {
                 // Prefer disjoint sampled-path memberships, then the smallest voltage
