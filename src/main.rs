@@ -67,6 +67,8 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let gf = |k: &str, d: f32| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
     let gi = |k: &str, d: i64| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
+    let gu = |k: &str, d: u64| a.windows(2).find(|w| w[0] == k)
+        .map(|w| w[1].parse::<u64>().unwrap()).unwrap_or(d);
     let gs = |k: &str, d: &str| a.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()).unwrap_or_else(|| d.to_string());
     let data_path = gs("--data", "corpus.bin");
     if gi("--exactcheck", 0) != 0 {
@@ -78,7 +80,7 @@ fn main() {
     }
     if gi("--transformer", 0) != 0 {
         let data = std::fs::read(&data_path).unwrap_or_else(|_| panic!("{} missing", data_path));
-        transformer::run(&data, gi("--seed", 0) as u64, gi("--steps", 2000) as usize, gi("--structured", 0) != 0);
+        transformer::run(&data, gu("--seed", 0), gi("--steps", 2000) as usize, gi("--structured", 0) != 0);
         return;
     }
     let cfg = Cfg {
@@ -86,7 +88,7 @@ fn main() {
         live1: gi("--live1", 60000) as usize, live2: gi("--live2", 60000) as usize,
         rank: gi("--rank", 16) as usize, lr: gf("--lr", 3e-3), steps: gi("--steps", 3000) as usize,
         churn_every: gi("--churn_every", 50) as usize, regrow: gi("--regrow", 4000) as usize,
-        lam: gf("--lam", 1e-3), seed: gi("--seed", 0) as u64, guided: gi("--guided", 1) != 0,
+        lam: gf("--lam", 1e-3), seed: gu("--seed", 0), guided: gi("--guided", 1) != 0,
         stride: gi("--stride", 1) as usize,
         structured: gi("--structured", 0) != 0,
     };
