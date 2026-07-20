@@ -165,6 +165,7 @@ pub struct G8Stats {
     pub edges: usize,
     pub paths: usize,
     pub selected_projection_tiles: usize,
+    pub leverage_candidate_tiles: usize,
     pub selected_leverage_tiles: usize,
     pub bridge_candidate_tiles: usize,
     pub selected_bridge_tiles: usize,
@@ -1017,6 +1018,7 @@ impl Model {
             }}
         }
         let mut selected_leverage_tiles = 0usize;
+        let mut leverage_candidate_tiles = 0usize;
         let mut bridge_candidate_tiles = 0usize;
         let mut selected_bridge_tiles = 0usize;
         let mut sketch_solve_iterations = 0usize;
@@ -1037,20 +1039,24 @@ impl Model {
             let membership = support.node_membership(network.node_count())?;
             self.perf.start("electrical_bridge_rank");
             for (ei, edge) in network.edges().iter().enumerate() {
-                if support.edge_mask[ei] || !membership.is_cross_path_pair(edge.u, edge.v) {
-                    continue;
-                }
+                if support.edge_mask[ei] { continue; }
                 if let Some(m) = meta[ei] {
                     let novelty = sketch.novelty(edge.u, edge.v, edge.conductance)?;
-                    bridge_scored.entry(m.matrix_id).or_default()
+                    scored.entry(m.matrix_id).or_default()
                         .push((novelty, (m.row_tile, m.col_tile)));
-                    bridge_candidate_tiles += 1;
+                    leverage_candidate_tiles += 1;
+                    if membership.is_cross_path_pair(edge.u, edge.v) {
+                        bridge_scored.entry(m.matrix_id).or_default()
+                            .push((novelty, (m.row_tile, m.col_tile)));
+                        bridge_candidate_tiles += 1;
+                    }
                 }
             }
             for c in &candidates {
                 let novelty = sketch.novelty(c.u, c.v, c.conductance)?;
                 scored.entry(c.meta.matrix_id).or_default()
                     .push((novelty, (c.meta.row_tile, c.meta.col_tile)));
+                leverage_candidate_tiles += 1;
                 if membership.is_cross_path_pair(c.u, c.v) {
                     bridge_scored.entry(c.meta.matrix_id).or_default()
                         .push((novelty, (c.meta.row_tile, c.meta.col_tile)));
@@ -1092,6 +1098,7 @@ impl Model {
             nodes: network.node_count(), edges: network.edges().len(), paths: support.paths.len(),
             selected_projection_tiles: support.edge_mask.iter().enumerate()
                 .filter(|&(i, x)| *x && meta[i].is_some()).count(),
+            leverage_candidate_tiles,
             selected_leverage_tiles,
             bridge_candidate_tiles,
             selected_bridge_tiles,
@@ -1518,11 +1525,18 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             //   3) compute next ratio_set from that post-event density,
             //   4) INSTALL that exact ratio_set and log the installed value.
             if arm == "g8" {
+                // Electrical sampling has a derived substream. Optional resistance-sketch
+                // dimensions must not perturb the collector/training RNG when their quota
+                // admits no coordinates; otherwise sampler ablations are confounded.
+                let electrical_seed = rng.state() ^ 0xE1EC_7A1C_A15E_0008u64
+                    ^ (step as u64).rotate_left(29);
+                let mut electrical_rng = crate::rng::Rng::new(electrical_seed);
                 match m.install_g8_path_admissions(g8_tile, g8_paths,
                     g8_resistance_dims, g8_leverage_tiles, g8_bridge_tiles, g8_conductance_span,
-                    &g8_solver, g8_ac_k, &mut rng) {
-                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} bridge_candidates={} bridge_tiles={} leverage_tiles={} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
+                    &g8_solver, g8_ac_k, &mut electrical_rng) {
+                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_candidates={} bridge_candidates={} bridge_tiles={} leverage_tiles={} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
                         step, g8_solver, g8_ac_k, s.nodes, s.edges, s.paths, s.selected_projection_tiles,
+                        s.leverage_candidate_tiles,
                         s.bridge_candidate_tiles, s.selected_bridge_tiles,
                         s.selected_leverage_tiles, s.clipped_conductance_edges,
                         s.factor_milliseconds, s.factor_steps,
@@ -1801,6 +1815,7 @@ mod tests {
         assert_eq!(stats.paths, 64);
         assert!(stats.nodes > 5 * ceil_tiles(cfg.d_model, 4));
         assert!(stats.selected_projection_tiles > 0);
+        assert!(stats.leverage_candidate_tiles >= stats.selected_leverage_tiles);
         assert!(stats.selected_leverage_tiles > 0);
         assert!(stats.selected_bridge_tiles > 0);
         assert!(stats.selected_bridge_tiles <= cfg.n_layer * 7 * 2);

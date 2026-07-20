@@ -31,10 +31,19 @@ run_arm() {
     printf '# suite_id=%s seed=%s steps=%s warmup=20 grace=12\n' \
       "$id" "$seed" "$steps"
     printf '# suite_args='; printf ' %q' "$@"; printf '\n'
-    "$bin" "${common[@]}" --stem "$out/$id" "$@"
+    stdbuf -oL -eL "$bin" "${common[@]}" --stem "$out/$id" "$@"
   } >"$log" 2>&1
+  local status=$?
+  if (( status != 0 )); then
+    printf 'SUITE_FAIL id=%s status=%s\n' "$id" "$status"
+    return "$status"
+  fi
   local final
   final=$(awk -F '\t' '$1 == steps {line=$0} END {print line}' steps="$steps" "$log")
+  if [[ -z "$final" ]] || ! grep -q '^# FINAL density ' "$log"; then
+    printf 'SUITE_FAIL id=%s status=missing_final_record\n' "$id"
+    return 65
+  fi
   printf 'SUITE_DONE id=%s trajectory=%s\n' "$id" "$final"
 }
 

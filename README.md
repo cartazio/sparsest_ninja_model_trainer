@@ -41,6 +41,10 @@ forward paths proportional to positive current, and maps their exact projection 
 to the collector. Separately, a Johnson-Lindenstrauss resistance sketch ranks absent tiles
 by `c_candidate * R_eff`. Cross-path bridge admissions rank existing unsampled edges and
 absent candidates whose endpoints are covered by disjoint sampled-path memberships.
+General leverage ranks every unsampled projection edge as well as absent candidates; limiting
+it to absent-scalar proposals can leave an apparently nonzero quota empty when paths already
+cover those proposals' tiles. Electrical path/sketch randomness uses a derived substream, so
+turning a zero-yield sketch ablation on cannot perturb the later collector RNG.
 Admissions are hard-constrained to the union. Tensor structure is
 changed only at collection boundaries, so instrumentation does not enter forward/backward.
 

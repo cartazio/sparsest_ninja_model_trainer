@@ -24,6 +24,13 @@ most `--g8_bridge_tiles` bridge tiles in addition to the path backbone and the g
 `--g8_leverage_tiles` quota. Exact `(row_tile,col_tile)` identities are deduplicated before
 installation.
 
+The general leverage pool contains every unsampled live projection edge plus absent-tile
+candidates. This matters at high scalar occupancy: an absent scalar can lie in a tile already
+selected by a path, whereas an unsampled live edge still identifies a tile whose remaining
+absent coordinates can be admitted. Electrical sampling and resistance-sketch signs use a
+derived RNG substream, so optional sketch work cannot perturb downstream collector draws when
+it produces no admission.
+
 ## Mechanical invariants
 
 - Neural orientation remains causal; the Laplacian's undirected shadow cannot invent a
