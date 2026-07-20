@@ -1,0 +1,198 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.72in]{geometry}
+\usepackage{microtype,booktabs,tabularx,array,amsmath,amssymb}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[colorlinks=true,linkcolor=MidnightBlue,urlcolor=MidnightBlue]{hyperref}
+\pdfextension mapfile{+cm.map}
+\pdfextension mapfile{+symbols.map}
+\definecolor{ink}{HTML}{17212B}
+\definecolor{accent}{HTML}{005F73}
+\definecolor{warm}{HTML}{BB3E03}
+\definecolor{violet}{HTML}{6D597A}
+\definecolor{green}{HTML}{2A9D8F}
+\definecolor{grayline}{HTML}{69737D}
+\color{ink}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\newcommand{\term}[1]{\textbf{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\pagestyle{plain}
+
+\title{\vspace{-1.2em}\sffamily\bfseries Nightroad: Controlled Electrical-Support Experiment}
+\author{Carter Schonwald}
+\date{20 July 2026, America/New\_York}
+
+\begin{document}
+\maketitle
+\vspace{-1.3em}
+
+\begin{center}
+\fcolorbox{accent}{accent!5}{\begin{minipage}{0.94\linewidth}
+\textbf{Result.} In a three-seed, 200-step real-corpus experiment, paths plus resistance
+leverage had the best mean validation loss among G8 variants (3.5021), but was effectively
+tied with the non-electrical G6 temporal law (3.5109) relative to seed variation. No sampler
+won every seed. Bridges helped paths on average, while combining bridge and leverage quotas
+was not reliably additive. This is a functioning mechanism and a scaling candidate, not yet
+a winner claim.
+\end{minipage}}
+\end{center}
+
+\section*{1. Objects and laws}
+
+Let the tiled model-wide functional graph be $G=(V,E,c)$, with nonnegative conductance
+$c_e$ derived from the projection tile's data-dependent ring energy. Given balanced terminal
+demand $b$, the electrical potential solves
+\[
+  L(c)\phi=b, \qquad I_e=c_e(\phi_u-\phi_v).
+\]
+The implementation verifies the physical residual $\|b-L\phi\|/\|b\|$ after every solve.
+
+\term{Path backbone.} Sample complete causal input-to-output paths proportionally to positive
+edge current. Their projection tiles form the basic admission domain.
+
+\term{General leverage admission.} Rank every unsampled live projection edge and every absent
+candidate by
+\[
+  \ell_e = c_e\,R_{\mathrm{eff}}(u,v),
+\]
+where resistance distance is estimated by a Johnson--Lindenstrauss solve sketch. Admit the
+highest-scoring new tiles subject to a per-projection quota.
+
+\term{Cross-path bridge admission.} Label every node by the sampled paths visiting it. A bridge
+candidate connects two path-covered endpoints with disjoint path-membership sets. Thus an
+oppositely ranked complete path is an alternate route, not a cross-link. Bridge candidates use
+the same $c_eR_{\mathrm{eff}}$ score and a separate per-projection quota.
+
+\term{Temporal law.} Old support warms first; new support overlaps it; both populations settle;
+the lowest-contribution old or new coordinates can then be condemned, mass is transferred by
+the L1 evacuation/L2 viscous flow, and only mature empty husks are reaped. Tensor structure
+changes only at collection boundaries.
+
+\term{RNG isolation.} Electrical path and sketch randomness comes from a derived substream.
+Optional sketch work therefore cannot perturb the collector RNG when it makes no admission.
+This repair removed a confound discovered by the first grid.
+
+\section*{2. Controlled design}
+
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Field & Exact value \\
+\midrule
+Model & 20 layers; $d_{\mathrm{model}}=512$; $d_{\mathrm{ff}}=1024$; 8 query heads;
+8 key/value heads; head dimension 64; byte vocabulary 256 \\
+Capacity & 52,428,800 ambient linear coordinates; exactly 1,000,000 initially active \\
+Data & Exact 1,000,000-byte Git-hosted Gutenberg science-fiction corpus; fixed 95/5 split \\
+Schedule & 200 optimizer steps; sequence length 8; learning rate $10^{-4}$; warmup 20;
+collection every 5 steps; grace 12 collections; three paired seeds \\
+Electrical & 128 paths; tile size 64; four resistance dimensions; AC2(2); one-decade
+conductance span; two tiles per enabled quota per projection \\
+Provenance & {\scriptsize run commit \code{3de9fb3fb21d52759241a839d201b4d5521e882e}\newline
+tree \code{a5b92c7a3c164e123d729265569240bcd08f9184}} \\
+\bottomrule
+\end{tabularx}
+
+For a fixed seed, every arm sees identical sampled corpus windows. The five replicated arms
+all finish near 1.06M live coordinates. G1 and G2 are diagnostic controls only: their support
+grows to 2.04M and 1.72M respectively, so their raw loss is not a matched-capacity comparison.
+
+\section*{3. Mean trajectories}
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.94\linewidth,height=7.0cm,
+  xlabel={optimizer step},ylabel={validation loss (nats/byte)},
+  xmin=45,xmax=205,xtick={50,100,150,200},
+  grid=both,minor grid style={gray!10},major grid style={gray!25},
+  legend style={font=\scriptsize,at={(0.5,-0.22)},anchor=north,legend columns=3},
+  every axis plot/.append style={very thick,mark=*}
+]
+\addplot[color=grayline] coordinates {(50,5.163833)(100,4.552700)(150,3.940633)(200,3.510933)};
+\addlegendentry{G6 temporal}
+\addplot[color=warm] coordinates {(50,5.173067)(100,4.553833)(150,3.952400)(200,3.530067)};
+\addlegendentry{paths}
+\addplot[color=green] coordinates {(50,5.170600)(100,4.554033)(150,3.926667)(200,3.502133)};
+\addlegendentry{paths + leverage}
+\addplot[color=accent] coordinates {(50,5.178700)(100,4.561833)(150,3.946433)(200,3.510867)};
+\addlegendentry{paths + bridges}
+\addplot[color=violet] coordinates {(50,5.166000)(100,4.567600)(150,3.944733)(200,3.522467)};
+\addlegendentry{paths + both}
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+The curves are close relative to seed variation. The final paired statistics, rather than the
+visual ordering of one curve, are the relevant comparison.
+
+\section*{4. Three-seed final statistics}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Arm & $n$ & validation mean & sample SD & mean $\Delta$ vs G6 & mean live \\
+\midrule
+G6 temporal & 3 & 3.5109 & 0.0781 & $+0.0000$ & 1,059,591 \\
+G8 paths & 3 & 3.5301 & 0.1023 & $+0.0191$ & 1,059,467 \\
+G8 paths + leverage & 3 & \textbf{3.5021} & 0.0669 & $-0.0088$ & 1,059,479 \\
+G8 paths + bridges & 3 & 3.5109 & 0.1015 & $-0.0001$ & 1,059,471 \\
+G8 paths + bridges + leverage & 3 & 3.5225 & 0.0942 & $+0.0115$ & 1,059,495 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+Seed & G6 & paths & +leverage & +bridges & +both \\
+\midrule
+4,085,104 & 3.5866 & 3.6476 & \textbf{3.5744} & 3.6274 & 3.6196 \\
+4,085,105 & \textbf{3.4306} & 3.4606 & 3.4423 & 3.4415 & 3.4315 \\
+4,085,106 & 3.5156 & 3.4820 & 3.4897 & \textbf{3.4637} & 3.5163 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Lower is better. Each seed chooses a different winner. With $n=3$, the mean difference between
+paths plus leverage and G6 is only $-0.0088$, far smaller than the observed between-seed SD.
+The correct conclusion is a promising effect requiring more seeds, not statistical separation.
+
+\section*{5. Mechanical validation}
+
+Across the three seeds and 36 collection events per seed, the electrical arms averaged about
+5,530 sampled projection tiles per collection. Enabled leverage arms considered about 7,269
+candidates and installed essentially 280 leverage tiles (two for each of 140 projections).
+Enabled bridge arms considered about 4,250 cross-path candidates and installed 280 bridges.
+The combined arm installed both quotas rather than allowing one to shadow the other. Mean
+physical residuals were between $4.47\times10^{-7}$ and $4.98\times10^{-7}$.
+
+At the final collection, the near-budget arms exhibit nonzero condemnation, pardon, and reap
+counts. The experiment therefore reaches the requested overlap-before-reap regime rather than
+measuring only newborn admissions.
+
+The full Rust suite passes 65 tests with zero failures and two deliberately ignored benchmarks;
+the doctest harness defines zero examples and passes. The startup embedding finite-difference
+sentinel remains labeled \code{CHECK}, not pass, because its worst relative error is seed-sensitive.
+
+\section*{6. What this establishes -- and what it does not}
+
+\term{Established:} complete electrical paths, cross-path memberships, effective-resistance
+ranking, separate bridge/leverage quotas, temporal overlap, and mature reap execute on real text
+without graph mutation inside forward/backward. Candidate and selected counts prove
+that the corrected ablations differ in actual support admissions.
+
+\term{Not established:} superiority at Gemma-4 31B ambient scale; a benefit at 10M versus 20M
+active support; tokenizer-level language-model quality; asymptotic solver cost; or a statistically
+stable winner. The next gate is more seeds at an intermediate geometry, followed by equal-token
+10M/20M Gemma-shaped arms if the effect persists.
+
+\vfill
+\footnotesize
+All loss values, support counts, solver residuals, and hashes in this document are generated from
+the attached raw logs and machine-readable result files. No synthetic corpus was used.
+
+\end{document}
