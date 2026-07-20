@@ -159,13 +159,14 @@ struct G8EdgeMeta { matrix_id: u64, row_tile: u32, col_tile: u32 }
 #[derive(Clone, Copy, Debug)]
 struct G8Candidate { meta: G8EdgeMeta, u: usize, v: usize, conductance: f64 }
 
-type QuietCandidateScore = (bool, f64, f64, (u32, u32));
+// cross-path, log(resolved |dphi|), raw |dphi|, conductance, tile id
+type QuietCandidateScore = (bool, f64, f64, f64, (u32, u32));
 
 fn rank_quiet_cross_candidates(xs: &mut [QuietCandidateScore]) {
     xs.sort_by(|a, b| b.0.cmp(&a.0)
         .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
-        .then_with(|| a.3.cmp(&b.3)));
+        .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| a.4.cmp(&b.4)));
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,6 +185,9 @@ pub struct G8Stats {
     pub selected_quiet_cross_tiles: usize,
     pub quiet_cross_candidate_mean_dphi: f64,
     pub selected_quiet_cross_mean_dphi: f64,
+    pub quiet_cross_candidate_geomean_dphi: f64,
+    pub selected_quiet_cross_geomean_dphi: f64,
+    pub quiet_dphi_resolution_floor: f64,
     pub clipped_conductance_edges: usize,
     pub factor_steps: usize,
     pub factor_milliseconds: f64,
@@ -1020,7 +1024,8 @@ impl Model {
         let factor_steps = factor.as_ref().map(|f| f.factor_steps()).unwrap_or(0);
         self.perf.start("electrical_solve");
         let solve_config = crate::electrical::CgConfig {
-            relative_tolerance: 1.0e-6, max_iterations: 2_000 };
+            relative_tolerance: if quiet_tiles_per_matrix > 0 { 1.0e-9 } else { 1.0e-6 },
+            max_iterations: 2_000 };
         let solution = if let Some(f) = &factor {
             network.solve_with_approx_chol(&demand, &vec![0.0; next_node], solve_config, f)
         } else { network.solve(&demand, solve_config) };
@@ -1044,6 +1049,12 @@ impl Model {
         let mut selected_quiet_cross_tiles = 0usize;
         let mut quiet_cross_candidate_dphi_sum = 0.0f64;
         let mut selected_quiet_cross_dphi_sum = 0.0f64;
+        let mut quiet_cross_candidate_log_dphi_sum = 0.0f64;
+        let mut selected_quiet_cross_log_dphi_sum = 0.0f64;
+        let potential_span = solution.potential.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - solution.potential.iter().copied().fold(f64::INFINITY, f64::min);
+        let quiet_dphi_resolution_floor = potential_span.max(f64::MIN_POSITIVE)
+            * solution.stats.relative_residual.max(64.0 * f64::EPSILON);
         let mut sketch_solve_iterations = 0usize;
         if quiet_tiles_per_matrix > 0 {
             let membership = support.node_membership(network.node_count())?;
@@ -1053,13 +1064,17 @@ impl Model {
             let mut append_quiet = |meta: G8EdgeMeta, u: usize, v: usize, conductance: f64| {
                 let cross = membership.is_cross_path_pair(u, v);
                 let dphi = (solution.potential[u] - solution.potential[v]).abs();
+                let log_resolved_dphi = dphi.max(quiet_dphi_resolution_floor).ln();
                 quiet_candidate_tiles += 1;
                 if cross {
                     quiet_cross_candidate_tiles += 1;
                     quiet_cross_candidate_dphi_sum += dphi;
+                    quiet_cross_candidate_log_dphi_sum +=
+                        dphi.max(quiet_dphi_resolution_floor).ln();
                 }
                 quiet_scored.entry(meta.matrix_id).or_default().push((
-                    cross, dphi, conductance, (meta.row_tile, meta.col_tile),
+                    cross, log_resolved_dphi, dphi, conductance,
+                    (meta.row_tile, meta.col_tile),
                 ));
             };
             // An admitted tile is a domain for birthing absent scalar coordinates. A tile
@@ -1081,11 +1096,13 @@ impl Model {
                 rank_quiet_cross_candidates(&mut xs);
                 let selected = by_matrix.entry(matrix_id).or_default();
                 let before = selected.len();
-                for (cross, dphi, _, tile_id) in xs {
+                for (cross, _, dphi, _, tile_id) in xs {
                     if selected.len() - before >= quiet_tiles_per_matrix { break; }
                     if selected.insert(tile_id) && cross {
                         selected_quiet_cross_tiles += 1;
                         selected_quiet_cross_dphi_sum += dphi;
+                        selected_quiet_cross_log_dphi_sum +=
+                            dphi.max(quiet_dphi_resolution_floor).ln();
                     }
                 }
                 selected_quiet_tiles += selected.len() - before;
@@ -1180,6 +1197,13 @@ impl Model {
                 / quiet_cross_candidate_tiles.max(1) as f64,
             selected_quiet_cross_mean_dphi: selected_quiet_cross_dphi_sum
                 / selected_quiet_cross_tiles.max(1) as f64,
+            quiet_cross_candidate_geomean_dphi: if quiet_cross_candidate_tiles == 0 { 0.0 }
+                else { (quiet_cross_candidate_log_dphi_sum
+                    / quiet_cross_candidate_tiles as f64).exp() },
+            selected_quiet_cross_geomean_dphi: if selected_quiet_cross_tiles == 0 { 0.0 }
+                else { (selected_quiet_cross_log_dphi_sum
+                    / selected_quiet_cross_tiles as f64).exp() },
+            quiet_dphi_resolution_floor,
             clipped_conductance_edges,
             factor_steps,
             factor_milliseconds,
@@ -1281,11 +1305,18 @@ impl Model {
 /// transformer: born-dense → contribution-decimated to a density budget, ring + separable
 /// regrowth firing, low-rank escape backbone. Full release.
 pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
-    let mut rng = Rng::new(seed);
     let a: Vec<String> = std::env::args().collect();
     let gi = |k: &str, d: i64| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
     let gf = |k: &str, d: f32| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
     let gs = |k: &str, d: &str| a.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()).unwrap_or_else(|| d.to_string());
+    let gu = |k: &str, d: u64| a.windows(2).find(|w| w[0] == k)
+        .map(|w| w[1].parse::<u64>().unwrap()).unwrap_or(d);
+    let init_seed = gu("--init_seed", seed);
+    let data_seed = gu("--data_seed", seed ^ 0x0000_0000_0000_DA7A);
+    let dynamics_seed = gu("--dynamics_seed", seed ^ 0xD1A4_1C50_5EED_0001);
+    let electrical_root_seed = gu("--electrical_seed", seed ^ 0xE1EC_7A1C_A15E_0008);
+    let mut init_rng = Rng::new(init_seed);
+    let mut rng = Rng::new(dynamics_seed);
     let arm = gs("--arm", "g1");
     assert!(matches!(arm.as_str(), "g1" | "g2" | "g3" | "g4" | "g5" | "g6" | "g8"),
             "--arm must be one of g1, g2, g3, g4, g5, g6, g8 (got {arm})");
@@ -1412,15 +1443,17 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     let g8_solver = gs("--g8_solver", "ac2");
     let g8_ac_k = gi("--g8_ac_k", 2).max(1) as u32;
     println!("# arch = {arch}  arm = {arm}  batch = {batch}");
+    println!("# seeds run={} init={} data={} dynamics={} electrical={}",
+        seed, init_seed, data_seed, dynamics_seed, electrical_root_seed);
     let t = cfg.seq_len;
-    let mut m = Model::new(cfg, seed, young_promote_after, &mut rng);
+    let mut m = Model::new(cfg, init_seed, young_promote_after, &mut init_rng);
     let (nz0, tot0) = m.density();
     println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
              env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
              m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
              100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
     let n_train = (data.len() as f64 * 0.95) as usize;
-    let mut pos = Rng::new(seed ^ 0xDA7A);
+    let mut pos = Rng::new(data_seed);
     let win = |pos: &mut Rng, lo: usize, hi: usize| -> (usize, Vec<usize>, Vec<usize>) {
         let s = lo + (pos.next_u64() as usize) % (hi - lo - t - 2);
         let toks: Vec<usize> = (0..t).map(|i| data[s + i] as usize).collect();
@@ -1441,11 +1474,15 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         }
     };
     let mut trace = crate::ctl::Trace::new(&format!("{log_stem}.trace"),
-                                           &corpus_sha, seed, t, batch);
+                                           &corpus_sha, data_seed, t, batch);
     {   use std::io::Write as _;
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true)
             .open(format!("{log_stem}.trace.meta"))
-        { let _ = writeln!(f, "code={}", env!("CODE_VERSION")); } }
+        {
+            let _ = writeln!(f, "code={}", env!("CODE_VERSION"));
+            let _ = writeln!(f, "run_seed={seed}\ninit_seed={init_seed}\n\
+                dynamics_seed={dynamics_seed}\nelectrical_seed={electrical_root_seed}");
+        } }
     let mut quit_requested = false;
     let ckpt_every = gi("--ckpt_every", 200).max(0) as usize;
     let ckpt_path = format!("{log_stem}.ckpt");
@@ -1607,21 +1644,21 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 // Electrical sampling has a derived substream. Optional resistance-sketch
                 // dimensions must not perturb the collector/training RNG when their quota
                 // admits no coordinates; otherwise sampler ablations are confounded.
-                let electrical_seed = rng.state() ^ 0xE1EC_7A1C_A15E_0008u64
-                    ^ (step as u64).rotate_left(29);
+                let electrical_seed = electrical_root_seed ^ (step as u64).rotate_left(29);
                 let mut electrical_rng = crate::rng::Rng::new(electrical_seed);
                 match m.install_g8_path_admissions(g8_tile, g8_paths,
                     g8_resistance_dims, g8_leverage_tiles, g8_bridge_tiles, g8_quiet_tiles,
                     g8_conductance_span,
                     &g8_solver, g8_ac_k, &mut electrical_rng) {
-                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_candidates={} bridge_candidates={} bridge_tiles={} leverage_tiles={} quiet_candidates={} quiet_cross_candidates={} quiet_tiles={} quiet_cross_tiles={} quiet_cross_candidate_mean_dphi={:.3e} quiet_cross_selected_mean_dphi={:.3e} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
+                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_candidates={} bridge_candidates={} bridge_tiles={} leverage_tiles={} quiet_candidates={} quiet_cross_candidates={} quiet_tiles={} quiet_cross_tiles={} quiet_cross_candidate_mean_dphi={:.3e} quiet_cross_selected_mean_dphi={:.3e} quiet_cross_candidate_geomean_dphi={:.3e} quiet_cross_selected_geomean_dphi={:.3e} quiet_dphi_floor={:.3e} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
                         step, g8_solver, g8_ac_k, s.nodes, s.edges, s.paths, s.selected_projection_tiles,
                         s.leverage_candidate_tiles,
                         s.bridge_candidate_tiles, s.selected_bridge_tiles,
                         s.selected_leverage_tiles, s.quiet_candidate_tiles,
                         s.quiet_cross_candidate_tiles, s.selected_quiet_tiles,
                         s.selected_quiet_cross_tiles, s.quiet_cross_candidate_mean_dphi,
-                        s.selected_quiet_cross_mean_dphi,
+                        s.selected_quiet_cross_mean_dphi, s.quiet_cross_candidate_geomean_dphi,
+                        s.selected_quiet_cross_geomean_dphi, s.quiet_dphi_resolution_floor,
                         s.clipped_conductance_edges,
                         s.factor_milliseconds, s.factor_steps,
                         s.solve_iterations, s.sketch_solve_iterations,
@@ -1768,9 +1805,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
             std::fs::rename(&tmp, &ckpt_path).unwrap();
             let _ = std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\narm={}\nseed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={}\n\
+                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={}\n\
                  corpus_sha256={}\nwall_s={:.1}\n",
-                step, env!("CODE_VERSION"), arm, seed, m.cfg.d_model, m.cfg.n_layer,
+                step, env!("CODE_VERSION"), arm, seed, init_seed, data_seed, dynamics_seed,
+                electrical_root_seed, m.cfg.d_model, m.cfg.n_layer,
                 m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
                 corpus_sha, t0.elapsed().as_secs_f32()));
         }
@@ -1907,19 +1945,23 @@ mod tests {
         assert!(stats.selected_quiet_cross_tiles <= stats.selected_quiet_tiles);
         assert!(stats.quiet_cross_candidate_mean_dphi.is_finite());
         assert!(stats.selected_quiet_cross_mean_dphi.is_finite());
+        assert!(stats.quiet_cross_candidate_geomean_dphi.is_finite());
+        assert!(stats.selected_quiet_cross_geomean_dphi.is_finite());
+        assert!(stats.quiet_dphi_resolution_floor.is_finite());
+        assert!(stats.quiet_dphi_resolution_floor > 0.0);
         assert!(stats.relative_residual <= 1.0e-6);
     }
 
     #[test]
     fn quiet_cross_rank_prefers_cross_then_low_voltage_drop() {
         let mut scored = vec![
-            (false, 0.0, 100.0, (0, 0)),
-            (true, 0.2, 1.0, (0, 1)),
-            (true, 0.1, 1.0, (0, 2)),
-            (true, 0.1, 2.0, (0, 3)),
+            (false, 0.0, 0.0, 100.0, (0, 0)),
+            (true, 0.2, 0.2, 1.0, (0, 1)),
+            (true, 0.1, 0.1, 1.0, (0, 2)),
+            (true, 0.1, 0.1, 2.0, (0, 3)),
         ];
         rank_quiet_cross_candidates(&mut scored);
-        assert_eq!(scored.iter().map(|x| x.3).collect::<Vec<_>>(),
+        assert_eq!(scored.iter().map(|x| x.4).collect::<Vec<_>>(),
             vec![(0, 3), (0, 2), (0, 1), (0, 0)]);
     }
 }
