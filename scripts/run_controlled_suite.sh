@@ -17,7 +17,7 @@ common=(
   --n_head 8 --n_kv_head 8 --d_head 64 --d_ff 1024
   --sparse_budget 1000000 --rank 0 --seq_len 8
   --steps "$steps" --warmup_steps 20 --regularization_ramp 20
-  --check_every 5 --grace 12 --k_evict 4
+  --grace 12 --k_evict 4
   --reap_rate 0.10 --reap_cap 0.005
   --lr 0.0001 --seed "$seed" --perf_events 0
 )
@@ -28,8 +28,9 @@ run_arm() {
   local log="$out/${id}.log"
   printf 'SUITE_START id=%s utc=%s\n' "$id" "$(date -u +%FT%TZ)"
   {
-    printf '# suite_id=%s seed=%s steps=%s warmup=20 check_every=5 grace=12\n' \
+    printf '# suite_id=%s seed=%s steps=%s warmup=20 grace=12\n' \
       "$id" "$seed" "$steps"
+    printf '# suite_args='; printf ' %q' "$@"; printf '\n'
     "$bin" "${common[@]}" --stem "$out/$id" "$@"
   } >"$log" 2>&1
   local final
@@ -40,19 +41,19 @@ run_arm() {
 # The static arm retains its initially random support. G1 and G2 are the historical CML
 # controls. G6 isolates the temporal/regularization law used by G8 without electrical births.
 run_arm static_random --arm g1 --check_every 0
-run_arm cml1_g1 --arm g1
-run_arm cml2_g2 --arm g2
-run_arm temporal_g6 --arm g6
+run_arm cml1_g1 --arm g1 --check_every 5
+run_arm cml2_g2 --arm g2 --check_every 5
+run_arm temporal_g6 --arm g6 --check_every 5
 
 g8=(--arm g8 --g8_tile 64 --g8_paths 128 --g8_solver ac2 --g8_ac_k 2 \
     --g8_conductance_span 1)
 run_arm g8_paths "${g8[@]}" \
-  --g8_resistance_dims 0 --g8_leverage_tiles 0 --g8_bridge_tiles 0
+  --check_every 5 --g8_resistance_dims 0 --g8_leverage_tiles 0 --g8_bridge_tiles 0
 run_arm g8_paths_leverage "${g8[@]}" \
-  --g8_resistance_dims 4 --g8_leverage_tiles 2 --g8_bridge_tiles 0
+  --check_every 5 --g8_resistance_dims 4 --g8_leverage_tiles 2 --g8_bridge_tiles 0
 run_arm g8_paths_bridges "${g8[@]}" \
-  --g8_resistance_dims 4 --g8_leverage_tiles 0 --g8_bridge_tiles 2
+  --check_every 5 --g8_resistance_dims 4 --g8_leverage_tiles 0 --g8_bridge_tiles 2
 run_arm g8_paths_bridges_leverage "${g8[@]}" \
-  --g8_resistance_dims 4 --g8_leverage_tiles 2 --g8_bridge_tiles 2
+  --check_every 5 --g8_resistance_dims 4 --g8_leverage_tiles 2 --g8_bridge_tiles 2
 
 printf 'SUITE_COMPLETE utc=%s\n' "$(date -u +%FT%TZ)"
