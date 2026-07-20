@@ -1,0 +1,16 @@
+[package]
+name = "sparse_cml"
+version = "0.1.0"
+edition = "2021"
+authors = ["Carter Schonwald <carter@cstheory.net>"]
+
+[dependencies]
+approx-chol = { path = "vendor/approx-chol" }
+
+[[bin]]
+name = "sparse_cml"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

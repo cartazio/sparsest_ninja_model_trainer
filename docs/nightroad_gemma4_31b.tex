@@ -1,0 +1,310 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage[margin=0.72in]{geometry}
+\usepackage{microtype,xcolor,booktabs,tabularx,array,longtable}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\definecolor{ink}{HTML}{16222D}
+\definecolor{ocean}{HTML}{176B87}
+\definecolor{aqua}{HTML}{3BAEA0}
+\definecolor{gold}{HTML}{C58A12}
+\definecolor{rust}{HTML}{A84A32}
+\definecolor{paper}{HTML}{FAF8F2}
+\definecolor{pale}{HTML}{E8F1F2}
+\renewcommand{\rmdefault}{cmr}
+\renewcommand{\sfdefault}{cmss}
+\renewcommand{\ttdefault}{cmtt}
+\color{ink}\pagecolor{paper}
+\hypersetup{colorlinks=true,urlcolor=ocean,linkcolor=ocean,
+  pdftitle={Nightroad: Sparse Gemma 4, electrical paths, and transfer dynamics},
+  pdfauthor={Carter Schonwald}}
+\setlength{\parindent}{0pt}\setlength{\parskip}{4.2pt}
+\setlist{nosep,leftmargin=1.4em}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\term}[1]{\textsf{\textbf{#1}}}
+\newcommand{\ok}{\textcolor{aqua}{\textsf{\textbf{VERIFIED}}}}
+\newcommand{\meas}{\textcolor{ocean}{\textsf{\textbf{MEASURED}}}}
+\newcommand{\partstate}{\textcolor{gold}{\textsf{\textbf{PARTIAL}}}}
+\newcommand{\todo}{\textcolor{rust}{\textsf{\textbf{PROPOSED}}}}
+\pagestyle{fancy}\fancyhf{}
+\lhead{\sffamily\small NIGHTROAD}\rhead{\sffamily\small 19 July 2026}
+\cfoot{\sffamily\small\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+
+\begin{document}
+\begin{center}
+{\sffamily\bfseries\fontsize{23}{27}\selectfont NIGHTROAD}\par
+{\sffamily\Large Sparse Gemma 4, electrical paths, and transfer dynamics}\par
+\vspace{3pt}
+{\small Carter Schonwald \quad $\bullet$ \quad source-and-science checkpoint \quad $\bullet$ \quad 19 July 2026}
+\end{center}
+
+\begin{tikzpicture}[x=1cm,y=1cm,>=Latex,
+ box/.style={draw=ocean,rounded corners=2pt,fill=white,minimum height=0.72cm,align=center,font=\sffamily\small},
+ arr/.style={->,thick,ocean}]
+\node[box,minimum width=2.0cm] (corpus) at (0,0) {real byte corpus};
+\node[box,minimum width=2.25cm] (gemma) at (3.0,0) {Gemma 4 body\\410 sparse maps};
+\node[box,minimum width=2.2cm] (flow) at (6.15,0) {electrical graph\\paths + resistance};
+\node[box,minimum width=2.2cm] (birth) at (9.25,0) {overlap births\\transfer + reap};
+\draw[arr] (corpus)--(gemma); \draw[arr] (gemma)--(flow); \draw[arr] (flow)--(birth);
+\end{tikzpicture}
+
+\vspace{3pt}
+\begin{tabularx}{\textwidth}{@{}p{2.4cm}Y@{}}
+\toprule
+State & Evidence at this checkpoint\\
+\midrule
+\ok & Official 60-layer Gemma 4-shaped decoder body executes in Rust; exact 10M and 20M sparse-body budgets; full command: 63 passed, 0 failed, 2 ignored benchmarks.\\
+\meas & Real 2,997,536-byte corpus; stable 1M G6 trajectory; verified 50-step 1M G8 viscous-electrical trajectory.\\
+\partstate & G8 is operational; AC2 removes the raw-conductance solve blocker, while raw flow shows 3.7\% reverse-oriented current. Terminal demand is uniform and mutable training state remains scalar CSR.\\
+\todo & Long equal-token arm grid, AC/AC2/raw/viscous replications, data-hot terminals, zero-gated pilot phase, and resistance/Haar multiscale hierarchy.\\
+\bottomrule
+\end{tabularx}
+
+\section*{1. Definitions: objects, estimators, and claims}
+
+\term{Ambient coordinate.} A scalar position $(i,j)$ of a dense projection matrix whether or not it is represented. Ambient capacity is a combinatorial address space, not allocated storage.
+
+\term{Live coordinate.} An ambient coordinate stored in the mutable support with value, Adam moments, a four-event contribution ring, minibatch gradient state, generation, age, cold counter, and condemnation state.
+
+\term{Sparse support.} For matrix $W$, the represented set $S_W=\{(i,j):w_{ij}\text{ is live}\}$. The model-wide support is the disjoint union over projection identity; equal row/column indices in different projections never co-refer.
+
+\term{Contribution event.} For minibatch examples $b=1,\ldots,B$, the ring receives
+\[
+  v_{ij}^{\rm event}=\frac1B\sum_b (g_{ij}^{(b)})^2,
+\]
+not $(B^{-1}\sum_b g_{ij}^{(b)})^2$. The event is written before the regularizer gradient, so a penalty cannot manufacture evidence for its own coordinate.
+
+\term{Keep score.} $k_{ij}=|w_{ij}|(\sqrt{\widehat v_{ij}}+\epsilon)$. G2--G8 use its rank within one projection; no cross-matrix unit mismatch is hidden in a global scalar threshold.
+
+\term{Tile.} A collection-boundary address $(\lfloor i/T\rfloor,\lfloor j/T\rfloor)$. G8 chooses tiles, then the existing coordinate-level guided birth rule chooses absent scalars inside them. The mask is ephemeral and never enters forward/backward.
+
+\newpage
+\section*{2. What ``Gemma 4 31B-shaped'' means here}
+
+The executable is the official text-body topology, with a declared byte-tokenizer ablation. It is not a loaded Google checkpoint and does not include a vision tower. Embeddings and normalization vectors are dense and excluded from the sparse-body budget.
+
+\begin{tabularx}{\textwidth}{@{}lYYY@{}}
+\toprule
+Quantity & Common & Sliding attention (50) & Full attention (10)\\
+\midrule
+body shape & 60 layers; $d=5376$; $d_{\rm ff}=21504$ & five layers per cycle & every sixth layer\\
+query heads & 32 & width 256 & width 512\\
+key/value heads & grouped query attention & 16; separate K and V & 4; shared raw K=V map\\
+attention span & causal & window 1024 & global\\
+RoPE & Q and K only & all 256 dimensions; $\theta=10^4$ & first 128 of 512; proportional $\theta=10^6$\\
+normalization & Q/K plus four block norms & learned Q/K RMS norms & distinct learned K and scale-free V norms\\
+MLP/output & gated GELU--tanh; tied embedding & \multicolumn{2}{l}{embedding multiplied by $\sqrt d$; final logits soft-capped at 30}\\
+sparse maps & Q,K,V,O,gate,up,down & 7 per layer & 6 per layer (shared raw K=V)\\
+\bottomrule
+\end{tabularx}
+
+Therefore
+\[
+ N_{\rm maps}=50\cdot7+10\cdot6=410,
+ \qquad N_{\rm ambient}=29{,}286{,}727{,}680.
+\]
+
+\begin{center}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Live body coordinates & Density & Ambient/live & Meaning\\
+\midrule
+10,000,000 & 0.034145\% & 2,928.67$\times$ & exact global sum over 410 maps\\
+20,000,000 & 0.068290\% & 1,464.34$\times$ & exact global sum over 410 maps\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Largest-remainder apportionment is capacity weighted, deterministic, and tested to sum exactly. The headline runs set low-rank rank to zero, so the sparse budget is not quietly augmented by $r(m+n)$ trainable factors.
+
+\begin{center}
+\begin{tikzpicture}[>=Latex,node distance=5mm,
+ s/.style={draw=ocean,rounded corners,fill=white,minimum width=2.25cm,minimum height=8mm,align=center,font=\sffamily\small},
+ a/.style={->,thick,ocean}]
+\node[s] (n1) {RMSNorm\\Q,K,V};
+\node[s,right=of n1] (att) {causal GQA\\RoPE + Q/K norm};
+\node[s,right=of att] (o) {O + residual\\post-attn norm};
+\node[s,below=of o] (mlp) {gate $\odot$ up\\GELU--tanh};
+\node[s,left=of mlp] (d) {down + residual\\post-FF norm};
+\draw[a] (n1)--(att); \draw[a] (att)--(o); \draw[a] (o)--(mlp); \draw[a] (mlp)--(d);
+\node[draw=gold,dashed,rounded corners,fit=(n1)(att)(o)(mlp)(d),inner sep=7pt,
+ label={[font=\sffamily\footnotesize,text=gold]below:one executable hybrid block}] {};
+\end{tikzpicture}
+\end{center}
+
+\section*{3. Electrical paths and the birth oracle}
+
+Let a stored directed functional edge $e=(u\to v)$ have conductance $c_e>0$. The solver uses an undirected shadow but retains directed edge identity:
+\[
+ L(c)\phi=b,\qquad i_e=c_e(\phi_u-\phi_v).
+\]
+The working default builds one AC2 approximate-Cholesky factor and reuses it as a PCG
+preconditioner for terminal flow and all resistance-sketch right-hand sides. It accepts a solve only after direct verification of
+$\lVert b-L\phi\rVert_2/\lVert b\rVert_2<10^{-6}$. Span zero retains raw conductances as an ablation.
+A causal sample starts at positive terminal demand and may traverse $u\to v$ only when $i_e>0$. Outgoing choices are proportional to positive current; local negative demand is stopping mass. Thus every accepted sample is a complete input-to-output route. If useful electrical flow points backward, the sampler reports a stall rather than inventing a neural edge.
+
+\begin{center}
+\begin{tikzpicture}[>=Latex,node distance=1.0cm and 1.4cm,
+ n/.style={circle,draw=ocean,fill=white,minimum size=7.5mm,font=\sffamily\small},
+ e/.style={->,thick,ocean}, hot/.style={->,very thick,gold}]
+\node[n] (x) {$x$};
+\node[n,right=of x,yshift=7mm] (q) {Q}; \node[n,right=of x] (k) {K/V};
+\node[n,right=of x,yshift=-7mm] (r1) {$+$};
+\node[n,right=1.3cm of k] (a) {A};
+\node[n,right=of a,yshift=6mm] (f) {FF}; \node[n,right=of a,yshift=-6mm] (r2) {$+$};
+\node[n,right=1.3cm of a] (y) {$y$};
+\draw[hot] (x)--(q); \draw[e] (x)--(k); \draw[e] (x)--(r1);
+\draw[hot] (q)--(a); \draw[e] (k)--(a); \draw[e] (r1)--(a);
+\draw[hot] (a)--(f); \draw[e] (a)--(r2); \draw[hot] (f)--(y); \draw[e] (r2)--(y);
+\node[font=\sffamily\small,align=left,right=0.8cm of y] {gold: one sampled route\\blue: other real routes};
+\end{tikzpicture}
+\end{center}
+
+Current paths exploit routes that already carry function. Births also need novelty. For an absent candidate edge $(u,v)$ with proposed data-energy conductance $c$, define
+\[
+  \nu(u,v)=cR_{\rm eff}(u,v),\qquad
+  R_{\rm eff}(u,v)=(e_u-e_v)^\top L^+(e_u-e_v).
+\]
+G8 builds a Johnson--Lindenstrauss resistance embedding. For random Rademacher edge vectors $q_k$ it solves
+\[
+  Lz_k=B^\top C^{1/2}q_k/\sqrt K,
+  \qquad \widehat R(u,v)=\sum_{k=1}^K(z_k(u)-z_k(v))^2.
+\]
+Absent tiles are proposed by separable input/output data energy, then ranked by $c\widehat R$. High-energy duplicates of existing routes receive low resistance; missing energetic connections receive high novelty. Tests check exact resistance/current on small graphs, parallel-route suppression, causal path completeness, and exact sketch behavior on a tree edge.
+
+\section*{4. Transfer is a temporal law, not ``just regularization''}
+
+\begin{center}
+\begin{tikzpicture}[>=Latex,node distance=4mm,
+ s/.style={draw=ocean,rounded corners,fill=white,minimum width=2.25cm,minimum height=8mm,align=center,font=\sffamily\small},
+ a/.style={->,thick,ocean}]
+\node[s] (warm) {warm up old\\measure contribution};
+\node[s,right=of warm] (admit) {admit paths and\\leverage tiles};
+\node[s,right=of admit] (settle) {old + new\\settle together};
+\node[s,below=of settle] (cond) {condemn lowest\\old or new};
+\node[s,left=of cond] (flow) {boosted L1 drain\\receiver L2 spread};
+\node[s,left=of flow] (reap) {pardon recovery\\or reap after grace};
+\draw[a] (warm)--(admit); \draw[a] (admit)--(settle); \draw[a] (settle)--(cond);
+\draw[a] (cond)--(flow); \draw[a] (flow)--(reap);
+\end{tikzpicture}
+\end{center}
+
+\term{Warmup.} No penalty or support mutation. The initial support gets time to learn and populate its contribution ring.
+
+\term{Overlap.} New and old coordinates coexist. Newborns are Nursery coordinates and cannot be reaped before grace. This is the settling interval Carter hypothesized.
+
+\term{Condemnation.} After overlap, the collector selects the lowest combined keep scores regardless of age. Condemnation is a reversible state: recovered coordinates are pardoned.
+
+\term{L1 donor drain.} Condemned coordinates receive stronger absolute-value pressure. This makes decay the mechanism of function transfer, not merely a capacity-neutral preference.
+
+\term{L2 spread.} A quadratic penalty discourages one brittle receiver from absorbing all variance. It distributes load but cannot by itself choose or evacuate a donor.
+
+\term{Reap.} Eviction occurs only after grace and evacuation, then CSR compaction occurs at an explicit collection boundary. Instrumentation and admission masks never enter the compiled numerical path.
+
+The current G8 implementation admits small nonzero coordinates and then uses the G6 settling law. Separate zero-valued path gates and a gate-only pilot phase remain proposed; the report does not silently equate those mechanisms.
+
+\section*{5. Real corpus and measured trajectories}
+
+The \texttt{uv} corpus builder clones seven GITenberg repositories, removes Gutenberg boilerplate, and writes source URL, Git commit, byte range, and hash metadata. It deliberately applies no rights/license filter. The result is 2,997,536 bytes with SHA-256
+\begin{center}\ttfamily\small 1e4533ace474b7ea6487fa1e871bdb7ba680ad5df8396001a936dd4b5b3baf71\end{center}
+
+\begin{tabularx}{\textwidth}{@{}YrrrrY@{}}
+\toprule
+Arm and schedule & Active & Steps & Train & Validation & Reading\\
+\midrule
+G6, LR $3\cdot10^{-3}$ & 10M & 20 & 17.1338 & 19.3984 & negative control; divergence\\
+G6, LR $10^{-4}$, warmup 20, ramp 20 & 1M & 50 & 12.7073 & 12.9716 & stable short trajectory\\
+G8, span 1, 128 paths, 4D resistance & 1M & 50 & 12.8754 & 12.7070 & six verified collections\\
+G8, raw span, AC2(2) & 1M & 25 & 12.8179 & 12.5848 & one verified collection; solve blocker removed\\
+legacy raw G8 smoke & 10M & 1 & 13.6563 & 13.2325 & residual certificate superseded\\
+\bottomrule
+\end{tabularx}
+
+\vspace{5pt}
+\begin{center}
+\begin{tikzpicture}[x=0.18cm,y=0.085cm,>=Latex]
+\draw[->,ink] (23,1000) -- (52,1000) node[right,font=\sffamily\scriptsize] {step};
+\draw[->,ink] (24,998) -- (24,1017) node[above,font=\sffamily\scriptsize] {live / 1000};
+\foreach \x/\lab in {25/25,30/30,35/35,40/40,45/45,50/50}
+  \draw (\x,999.6)--(\x,1000.4) node[below=3pt,font=\scriptsize] {\lab};
+\foreach \y/\lab in {1000/1000,1005/1005,1010/1010,1015/1015}
+  \draw (23.7,\y)--(24.3,\y) node[left=3pt,font=\scriptsize] {\lab};
+\draw[very thick,ocean] plot coordinates {(25,1002.570)(30,1005.120)(35,1007.670)(40,1010.220)(45,1012.661)(50,1015.089)};
+\foreach \x/\y in {25/1002.570,30/1005.120,35/1007.670,40/1010.220,45/1012.661,50/1015.089}
+  \fill[ocean] (\x,\y) circle (1.4pt);
+\node[align=left,font=\sffamily\small,anchor=west] at (55,1009) {1M viscous G8 trajectory\\reaping begins at step 45\\not yet density equilibrium};
+\end{tikzpicture}
+\end{center}
+
+By step 45, 108 coordinates were reaped and 102 pardoned. By step 50, 121 were reaped, one Nursery coordinate deleted, and 289 pardoned. Live support ended at 1,015,089 because admission precedes long-run reap equilibrium.
+
+\section*{6. Electrical scale, CPU instrumentation, and solver result}
+
+\begin{tabularx}{\textwidth}{@{}lrrY@{}}
+\toprule
+G8 collection & step 25 & step 50 & Definition\\
+\midrule
+functional nodes & 19,642 & 19,642 & active latent tiles plus all hidden stages\\
+packed tile edges & 770,229 & 773,209 & aggregated projection edges plus residuals\\
+terminal CG & 282 & 281 & normalized iterations, physically verified\\
+terminal residual & $4.915\cdot10^{-7}$ & $8.094\cdot10^{-7}$ & direct $\lVert b-L\phi\rVert_2/\lVert b\rVert_2$\\
+reverse current & $5.611\cdot10^{-7}$ & $7.030\cdot10^{-7}$ & current against stored orientation / total\\
+path tiles & 28,410 & 28,260 & unique selected existing projection tiles\\
+leverage tiles & 820 & 820 & two selected absent tiles per sparse map\\
+clipped edges & 388,853 & 397,387 & one-decade median-centered viscosity\\
+\bottomrule
+\end{tabularx}
+
+\vspace{4pt}
+The raw AC2(2) probe used 19,642 nodes and 771,116 edges. Factorization took 585.1 ms;
+terminal PCG took 15 iterations; four sketch solves took 40 iterations total; and the
+recomputed physical residual was $9.934\cdot10^{-7}$. Reverse-oriented current was
+$3.715\cdot10^{-2}$, so viscosity appears to regularize directional alignment as well as
+condition number. The causal sampler excludes reverse edges.
+
+Linux \texttt{perf\_event\_open} instrumentation surrounds forward linear kernels, attention, MLP, backward linear kernels, collector, optimizer, graph packing, electrical solve, and end-to-end execution. Hardware performance monitoring unit counters returned \texttt{ENOENT} in this container. Software task-clock and fault counters worked. Logs print unavailable hardware counters as \texttt{NA}; they are never replaced by wall time under a false label.
+
+\term{Do we need low-stretch spanning trees?} No longer as a prerequisite. The sampled tree remains a useful negative comparison, but a tree is useful only if its stretch is actually low. On the 100k-node, 400k-edge probe:
+\begin{itemize}
+\item packed graph storage: 22.9 MiB;
+\item Jacobi-PCG: 129.9 ms, 32 iterations, residual $5.87\cdot10^{-7}$;
+\item four-trial conductance-biased tree: 1.332 s build, total stretch $4.640\cdot10^7$;
+\item tree-PCG: failed to converge in 500 iterations, residual 0.366.
+\end{itemize}
+Therefore working G8 uses Kyng--Sachdeva / Gao--Kyng--Spielman approximate elimination,
+direct physical-residual checks, and resistance sketches. The sampled tree remains a negative
+measured baseline, not an Abraham--Neiman implementation. Normalized CG remains a control.
+
+\section*{7. Fastest next science}
+
+{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{2.0cm}Y@{}}
+\toprule
+Concept thread & State & Next constructive experiment\\
+\midrule
+overlap, settle, transfer, reap & working & longer equal-token G6/G8 runs to density equilibrium\\
+sample paths, not weights & working & path-budget and overlap sweeps; hot terminal demand\\
+spectral leverage births & first working & 4--32 sketch dimensions; exact-query calibration\\
+resistance/Haar hierarchy & easy next & cluster sketch coordinates and budget admissions by scale\\
+tiles & partial & migrate mutable optimizer/ring/generation state to tile-native storage\\
+electrical solver family & working & replicated AC versus AC2($k$) versus normalized CG, raw and clipped\\
+Numerical Haskell layer & easy split & sibling \texttt{source-repository-package} while APIs churn (one pin; no submodule state machine); monorepo when co-evolution dominates; Rust hot kernels behind FFI\\
+\bottomrule
+\end{tabularx}
+}
+
+\vfill
+{\footnotesize\sffamily
+Primary sources: \href{https://huggingface.co/google/gemma-4-31B-it/blob/main/config.json}{official Gemma 4 31B configuration};
+\href{https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma4/modular_gemma4.py}{Transformers Gemma 4 implementation};
+Spielman--Srivastava, \href{https://arxiv.org/abs/0803.0929}{Graph Sparsification by Effective Resistances};
+Kelner et al., \href{https://arxiv.org/abs/1301.6628}{Simple Combinatorial SDD Solving};
+Kyng--Sachdeva, \href{https://arxiv.org/abs/1605.02353}{Approximate Gaussian Elimination};
+Gao--Kyng--Spielman, \href{https://arxiv.org/abs/2303.00709}{Robust Practical Approximate Elimination}.
+All measured claims above come from logs in this source snapshot; proposals are labeled.}
+\end{document}

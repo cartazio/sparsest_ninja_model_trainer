@@ -1,0 +1,35 @@
+ae9f382 carter@cstheory.net tile kernel benchmarked at program shape: 64 GF/s, 3.6x its scalar path
+0856186 carter@cstheory.net tiled layout made lawful per Numerical Haskell discipline ('arch in my hs shit')
+9d36588 carter@cstheory.net tiled substrate, first verified piece: 8x8 tile atoms + BLIS-pattern microkernel
+e9ee671 carter@cstheory.net G6r2: rerank-before-eviction — expiry is a hearing, not a sentence
+d8a87a0 carter@cstheory.net G6r: log-domain evacuation glidepath (Carter: 'log domain')
+e19476e carter@cstheory.net G6 complete: transfer-window ridge — L2 on receivers while evacuation is live
+67b29ca carter@cstheory.net --target_density flag; program config verified: 1M live / 100M ambient born at budget (d512 nl38 live_div 70 target 1%) — search regime, not the 2.18M prune-down
+9ae301d carter@cstheory.net fixup: test-cfg add_penalty_grad call sites gain boost arg (release build masked them; 'tests pass' claim from the G6 commit was premature by three call sites)
+96c9031 carter@cstheory.net G6: evacuate-then-demolish — L1 squeezes condemned mass into correlates
+516228e carter@cstheory.net fixup G5: aggregate the reaped counter across matrices (flow was real — per-collection live drops matched min(0.25*surplus, 2% cap) exactly — only the summed telemetry read 0)
+8295bfb carter@cstheory.net G5: budget-driven reap — 'overlap the new and the old' (Carter directive)
+bf6fabb carter@cstheory.net fix: write checkpoints AFTER the structural event, not before
+8c0679f carter@cstheory.net launch hygiene: fd-closing daemonizer resolves phantom tool-call hangs
+72edb74 carter@cstheory.net fix: resume loader never consumed the ckpt code-version field
+981234f carter@cstheory.net provenance: code version in binary + every artifact; ckpt rotation @200
+d5aab02 carter@cstheory.net ckpt/resume for the transformer path: bit-exact modulo wall clock
+b9edaf8 carter@cstheory.net dense sentinel (--live_div 0) + --base_ratio; arms B/C verified
+44f54dc carter@cstheory.net arms B/C knobs: --live_div (born live per matrix), --check_every 0 = static support
+a37dce3 carter@cstheory.net ctl: std-only UDS control plane + always-on dataset trace
+e175925 carter@cstheory.net g4: dimension-correct deficit-driven admission (AllocPolicy::Deficit)
+06f6239 carter@cstheory.net archive prep: bundle plot scripts + PROVENANCE (toolchain, build/test logs, run cmds, corpus/ckpt hashes)
+65a70d9 carter@cstheory.net clock analysis: density overlays in step/collection-time, val does not (3-parameterization evidence)
+1494524 carter@cstheory.net batch: G3 B=1 vs B=8 by tokens + RESULTS_batch (small-batch more token-efficient; controller batch-robust; collection clock should be per-token)
+5882c7d carter@cstheory.net Add --batch with two-accumulator CML minibatch statistics (+ penalty-free ring)
+c842c4e carter@cstheory.net G3: six-panel elastic plot + RESULTS_G3 (evaluation vs the 4 questions)
+e1412d6 carter@cstheory.net G3: rank-consistent hysteresis exit (fixes frozen-density bug) + verified elastic settling
+fb13447 carter@cstheory.net G3: elastically density-biased generational CML (soft admission hardening + retirement pressure)
+e74ba6e carter@cstheory.net G2: exact bottom-q rank selection (fixes tied-boundary bug, not a fixture dodge)
+500212a carter@cstheory.net G2: persistent rank-normalized keep-score retirement + hysteresis + bounded churn
+eafd57d carter@cstheory.net G1: per-generation gate telemetry proves contribution-cold gate is dead
+e25030f carter@cstheory.net G1: honest population plot + admission-only-ratchet finding + convention note
+7dc6d7d carter@cstheory.net G1: add before/after herd-fix plot (large, 160dpi)
+8ffa3d2 carter@cstheory.net G1: deterministic Keccak-staggered born-live Young ages (thundering-herd fix)
+b4d3bd4 carter@cstheory.net G1: three-generation CML (4:1:0.25), earned pruning + generational admission
+47b6e6c carter@cstheory.net v5 snapshot baseline (pre-G1)

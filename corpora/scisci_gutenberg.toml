@@ -1,0 +1,36 @@
+# Real-text smoke corpus. Selection is topical only; the builder does no rights filtering.
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/The-Time-Machine_35.git"
+tags = ["science-fiction"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/The-War-of-the-Worlds_36.git"
+tags = ["science-fiction"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/Twenty-Thousand-Leagues-under-the-Sea_164.git"
+tags = ["science-fiction", "adventure"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/Flatland--A-Romance-of-Many-Dimensions--Illustrated-_201.git"
+tags = ["mathematics", "speculative-fiction"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/A-Princess-of-Mars_62.git"
+tags = ["science-fantasy"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/The-Cosmic-Computer_20727.git"
+tags = ["science-fiction"]
+
+[[source]]
+kind = "git"
+url = "https://github.com/GITenberg/On-the-Origin-of-Species-By-Means-of-Natural-Selection--13-Or-the-Preservation-of-Favoured-Rac__1228.git"
+tags = ["science", "evolution"]

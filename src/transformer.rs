@@ -1,0 +1,1758 @@
+//! A REAL decoder transformer stack (mini_qwen reference), every nn.Linear replaced by
+//! the never-materialize sparse operator Layer = U Vᵀ + S. B=1, causal, hand-AD.
+//! Block (pre-norm): a = x + Attn(RMSNorm(x)); y = a + SwiGLU(RMSNorm(a)).
+//! RoPE on q,k. Tied embedding (input gather + output projection). Verified by finite-diff.
+
+use crate::layer::Layer;
+use crate::rng::Rng;
+
+#[derive(Clone, Copy)]
+pub struct Cfg {
+    pub d_model: usize, pub n_layer: usize, pub n_head: usize, pub n_kv_head: usize,
+    pub d_head: usize,
+    pub d_ff: usize, pub seq_len: usize, pub vocab: usize,
+    pub live: usize, pub rank: usize, pub structured: bool, pub rope_theta: f32,
+    pub gemma4: bool,
+    pub perf_events: bool,
+}
+
+fn silu(z: f32) -> f32 { z / (1.0 + (-z).exp()) }
+fn dsilu(z: f32) -> f32 { let s = 1.0 / (1.0 + (-z).exp()); s * (1.0 + z * (1.0 - s)) }
+fn gelu_tanh(x: f32) -> f32 {
+    let k = (2.0f32 / std::f32::consts::PI).sqrt();
+    0.5 * x * (1.0 + (k * (x + 0.044_715 * x * x * x)).tanh())
+}
+fn dgelu_tanh(x: f32) -> f32 {
+    let k = (2.0f32 / std::f32::consts::PI).sqrt();
+    let u = k * (x + 0.044_715 * x * x * x);
+    let th = u.tanh();
+    0.5 * (1.0 + th) + 0.5 * x * (1.0 - th * th) * k * (1.0 + 3.0 * 0.044_715 * x * x)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttnSpec {
+    n_head: usize,
+    n_kv_head: usize,
+    d_head: usize,
+    window: Option<usize>,
+    rope_theta: f32,
+    rotary_dim: usize,
+    shared_kv_projection: bool,
+}
+
+fn layer_spec(cfg: &Cfg, layer: usize) -> AttnSpec {
+    if cfg.gemma4 {
+        let full = crate::budget::gemma4_31b::is_full_attention(layer);
+        AttnSpec {
+            n_head: 32,
+            n_kv_head: if full { 4 } else { 16 },
+            d_head: if full { 512 } else { 256 },
+            window: if full { None } else { Some(1_024) },
+            rope_theta: if full { 1_000_000.0 } else { 10_000.0 },
+            rotary_dim: if full { 128 } else { 256 },
+            shared_kv_projection: full,
+        }
+    } else {
+        AttnSpec {
+            n_head: cfg.n_head,
+            n_kv_head: cfg.n_kv_head,
+            d_head: cfg.d_head,
+            window: None,
+            rope_theta: cfg.rope_theta,
+            rotary_dim: cfg.d_head,
+            shared_kv_projection: false,
+        }
+    }
+}
+
+/// RMSNorm with dense weight + Adam.
+struct Rms { w: Vec<f32>, g: Vec<f32>, m: Vec<f32>, v: Vec<f32>, eps: f32 }
+impl Rms {
+    fn new(d: usize) -> Self { Rms { w: vec![1.0; d], g: vec![0.0; d], m: vec![0.0; d], v: vec![0.0; d], eps: 1e-6 } }
+    fn zero_grad(&mut self) { for x in self.g.iter_mut() { *x = 0.0; } }
+    fn save(&self, w: &mut impl std::io::Write) {
+        crate::ckpt::wf32(w, &self.w); crate::ckpt::wf32(w, &self.m); crate::ckpt::wf32(w, &self.v);
+    }
+    fn load(&mut self, r: &mut impl std::io::Read) {
+        self.w = crate::ckpt::rf32(r); self.m = crate::ckpt::rf32(r); self.v = crate::ckpt::rf32(r);
+        self.g = vec![0.0; self.w.len()];
+    }
+    fn scale_grad(&mut self, f: f32) { for x in self.g.iter_mut() { *x *= f; } }
+    fn forward(&self, x: &[f32]) -> (Vec<f32>, f32) {
+        let d = x.len();
+        let s = x.iter().map(|v| v * v).sum::<f32>() / d as f32 + self.eps;
+        let r = s.powf(-0.5);
+        (x.iter().zip(&self.w).map(|(&xi, &wi)| wi * xi * r).collect(), r)
+    }
+    /// returns dx; accumulates self.g. needs x and cached r.
+    fn backward(&mut self, x: &[f32], r: f32, dy: &[f32]) -> Vec<f32> {
+        let d = x.len();
+        let mut c = 0.0f32;
+        for i in 0..d { self.g[i] += dy[i] * x[i] * r; c += self.w[i] * x[i] * dy[i]; }
+        let r3 = r * r * r;
+        (0..d).map(|i| self.w[i] * r * dy[i] - x[i] * r3 * c / d as f32).collect()
+    }
+    fn adam(&mut self, lr: f32, b1: f32, b2: f32, eps: f32, t: i32) {
+        let (bc1, bc2) = (1.0 - b1.powi(t), 1.0 - b2.powi(t));
+        for i in 0..self.w.len() {
+            self.m[i] = b1 * self.m[i] + (1.0 - b1) * self.g[i];
+            self.v[i] = b2 * self.v[i] + (1.0 - b2) * self.g[i] * self.g[i];
+            self.w[i] -= lr * (self.m[i] / bc1) / ((self.v[i] / bc2).sqrt() + eps);
+        }
+    }
+}
+
+fn unit_rms_forward(x: &[f32], eps: f32) -> (Vec<f32>, f32) {
+    let r = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).powf(-0.5);
+    (x.iter().map(|v| v * r).collect(), r)
+}
+
+fn unit_rms_backward(x: &[f32], r: f32, dy: &[f32]) -> Vec<f32> {
+    let c = x.iter().zip(dy).map(|(x, y)| x * y).sum::<f32>();
+    let r3 = r * r * r;
+    (0..x.len()).map(|i| r * dy[i] - x[i] * r3 * c / x.len() as f32).collect()
+}
+
+struct Block {
+    spec: AttnSpec,
+    n1: Rms,
+    q_norm: Rms,
+    k_norm: Rms,
+    post_attn: Rms,
+    wq: Layer,
+    wk: Layer,
+    wv: Option<Layer>,
+    wo: Layer,
+    n2: Rms,
+    post_ff: Rms,
+    wg: Layer,
+    wu: Layer,
+    wd: Layer,
+}
+
+impl Block {
+    /// Stable projection slots: q=0, k=1, v=2, o=3, gate=4, up=5, down=6.
+    /// Full-attention Gemma-4 blocks deliberately have no slot-2 matrix.
+    fn each_layer_mut<F: FnMut(u64, &mut Layer)>(&mut self, mut f: F) {
+        f(0, &mut self.wq); f(1, &mut self.wk);
+        if let Some(wv) = self.wv.as_mut() { f(2, wv); }
+        f(3, &mut self.wo); f(4, &mut self.wg); f(5, &mut self.wu); f(6, &mut self.wd);
+    }
+    fn each_layer<F: FnMut(u64, &Layer)>(&self, mut f: F) {
+        f(0, &self.wq); f(1, &self.wk);
+        if let Some(wv) = self.wv.as_ref() { f(2, wv); }
+        f(3, &self.wo); f(4, &self.wg); f(5, &self.wu); f(6, &self.wd);
+    }
+}
+
+pub struct Model {
+    pub cfg: Cfg,
+    emb: Vec<f32>, emb_g: Vec<f32>, emb_m: Vec<f32>, emb_v: Vec<f32>,
+    blocks: Vec<Block>,
+    norm_f: Rms,
+    perf: crate::perf::Profiler,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct G8EdgeMeta { matrix_id: u64, row_tile: u32, col_tile: u32 }
+
+#[derive(Clone, Copy, Debug)]
+struct G8Candidate { meta: G8EdgeMeta, u: usize, v: usize, conductance: f64 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct G8Stats {
+    pub nodes: usize,
+    pub edges: usize,
+    pub paths: usize,
+    pub selected_projection_tiles: usize,
+    pub selected_leverage_tiles: usize,
+    pub clipped_conductance_edges: usize,
+    pub factor_steps: usize,
+    pub factor_milliseconds: f64,
+    pub solve_iterations: usize,
+    pub sketch_solve_iterations: usize,
+    pub relative_residual: f64,
+    pub reverse_current_fraction: f64,
+}
+
+fn ceil_tiles(n: usize, tile: u32) -> usize { n.div_ceil(tile as usize) }
+
+fn append_g8_projection(
+    edges: &mut Vec<crate::electrical::Edge>,
+    meta: &mut Vec<Option<G8EdgeMeta>>,
+    matrix_id: u64,
+    tiles: &[(u32, u32, f64)],
+    input_base: usize,
+    output_base: usize,
+    output_map: &std::collections::BTreeMap<u32, usize>,
+    row_scale_num: usize,
+    row_scale_den: usize,
+) {
+    for &(rt, ct, conductance) in tiles {
+        let mapped_rt = (rt as usize * row_scale_num / row_scale_den.max(1)) as u32;
+        let Some(&ro) = output_map.get(&mapped_rt) else { continue };
+        edges.push(crate::electrical::Edge {
+            u: input_base + ct as usize,
+            v: output_base + ro,
+            conductance: conductance.max(1.0e-18),
+        });
+        meta.push(Some(G8EdgeMeta { matrix_id, row_tile: rt, col_tile: ct }));
+    }
+}
+
+fn append_g8_candidates(
+    out: &mut Vec<G8Candidate>, matrix_id: u64, candidates: &[(u32, u32, f64)],
+    input_base: usize, output_base: usize,
+    output_map: &std::collections::BTreeMap<u32, usize>,
+    row_scale_num: usize, row_scale_den: usize,
+) {
+    for &(rt, ct, conductance) in candidates {
+        let mapped_rt = (rt as usize * row_scale_num / row_scale_den.max(1)) as u32;
+        if let Some(&ro) = output_map.get(&mapped_rt) {
+            out.push(G8Candidate { meta: G8EdgeMeta { matrix_id, row_tile: rt, col_tile: ct },
+                u: input_base + ct as usize, v: output_base + ro,
+                conductance: conductance.max(1.0e-18) });
+        }
+    }
+}
+
+impl Model {
+    pub fn new(cfg: Cfg, seed: u64, young_promote_after: u16, rng: &mut Rng) -> Self {
+        assert!(cfg.n_layer > 0);
+        if cfg.gemma4 {
+            assert_eq!(cfg.d_model, crate::budget::gemma4_31b::D_MODEL);
+            assert_eq!(cfg.d_ff, crate::budget::gemma4_31b::D_FF);
+            assert_eq!(cfg.n_layer, crate::budget::gemma4_31b::N_LAYER);
+        } else {
+            assert!(cfg.n_head > 0 && cfg.n_kv_head > 0);
+            assert_eq!(cfg.n_head % cfg.n_kv_head, 0, "query heads must group evenly over KV heads");
+            assert_eq!(cfg.n_head * cfg.d_head, cfg.d_model, "mini attention width must equal d_model");
+            assert_eq!(cfg.d_head % 2, 0, "RoPE head width must be even");
+        }
+        let d = cfg.d_model;
+        let emb: Vec<f32> = (0..cfg.vocab * d).map(|_| rng.next_normal() * 0.02).collect();
+        let mut capacities = Vec::with_capacity(cfg.n_layer * 7);
+        for bi in 0..cfg.n_layer {
+            let spec = layer_spec(&cfg, bi);
+            let hd = spec.n_head * spec.d_head;
+            let kv_hd = spec.n_kv_head * spec.d_head;
+            capacities.extend([hd * d, kv_hd * d]);
+            if !spec.shared_kv_projection { capacities.push(kv_hd * d); }
+            capacities.extend([d * hd, cfg.d_ff * d, cfg.d_ff * d, d * cfg.d_ff]);
+        }
+        let minimums = vec![1usize; capacities.len()];
+        let mut live_by_matrix = crate::budget::apportion_exact(&capacities, &minimums, cfg.live)
+            .expect("invalid global sparse-coordinate budget")
+            .into_iter();
+        // `matrix_id` must be stable + distinct per projection so the coordinate-keyed age
+        // stagger is reproducible and uncorrelated across matrices.
+        let mut mk = |rows: usize, cols: usize, matrix_id: u64, rng: &mut Rng| {
+            let eff_live = live_by_matrix.next().expect("one budget allocation per matrix");
+            let std = 0.02 / (eff_live as f32 / (rows as f32 * cols as f32)).max(1e-9).sqrt();
+            let mut l = Layer::new(rows as u32, cols as u32, eff_live, cfg.rank, std, cfg.structured, rng);
+            l.stagger_young(seed, matrix_id, young_promote_after);
+            l
+        };
+        const PROJ_PER_BLOCK: u64 = 7; // stable slots: q k v o gate up down
+        let mut blocks = Vec::new();
+        for bi in 0..cfg.n_layer {
+            let spec = layer_spec(&cfg, bi);
+            let hd = spec.n_head * spec.d_head;
+            let kv_hd = spec.n_kv_head * spec.d_head;
+            let base = bi as u64 * PROJ_PER_BLOCK;
+            let wq = mk(hd, d, base, rng);
+            let wk = mk(kv_hd, d, base + 1, rng);
+            let wv = if spec.shared_kv_projection { None } else { Some(mk(kv_hd, d, base + 2, rng)) };
+            let wo = mk(d, hd, base + 3, rng);
+            let wg = mk(cfg.d_ff, d, base + 4, rng);
+            let wu = mk(cfg.d_ff, d, base + 5, rng);
+            let wd = mk(d, cfg.d_ff, base + 6, rng);
+            blocks.push(Block {
+                spec,
+                n1: Rms::new(d),
+                q_norm: Rms::new(spec.d_head),
+                k_norm: Rms::new(spec.d_head),
+                post_attn: Rms::new(d),
+                wq, wk, wv, wo,
+                n2: Rms::new(d),
+                post_ff: Rms::new(d),
+                wg, wu, wd,
+            });
+        }
+        debug_assert!(live_by_matrix.next().is_none());
+        let emb_n = emb.len();
+        Model { cfg, emb, emb_g: vec![0.0; emb_n], emb_m: vec![0.0; emb_n], emb_v: vec![0.0; emb_n],
+                blocks, norm_f: Rms::new(d), perf: crate::perf::Profiler::new(cfg.perf_events) }
+    }
+
+    fn rope(v: &mut [f32], t: usize, spec: AttnSpec) {
+        let dh = spec.d_head; let half = spec.rotary_dim / 2;
+        for h in 0..(v.len() / dh) {
+            let b = h * dh;
+            for m in 0..half {
+                // Proportional RoPE keeps the FULL head width in the exponent even when
+                // only a prefix rotates (Gemma-4 full attention: 128/512 dimensions).
+                let freq = 1.0 / spec.rope_theta.powf((2 * m) as f32 / dh as f32);
+                let (c, s) = ((t as f32 * freq).cos(), (t as f32 * freq).sin());
+                let (x1, x2) = (v[b + m], v[b + m + half]);
+                v[b + m] = x1 * c - x2 * s;
+                v[b + m + half] = x2 * c + x1 * s;
+            }
+        }
+    }
+    fn rope_bwd(dv: &mut [f32], t: usize, spec: AttnSpec) {
+        let dh = spec.d_head; let half = spec.rotary_dim / 2;
+        for h in 0..(dv.len() / dh) {
+            let b = h * dh;
+            for m in 0..half {
+                let freq = 1.0 / spec.rope_theta.powf((2 * m) as f32 / dh as f32);
+                let (c, s) = ((t as f32 * freq).cos(), (t as f32 * freq).sin());
+                let (d1, d2) = (dv[b + m], dv[b + m + half]);
+                dv[b + m] = d1 * c + d2 * s;
+                dv[b + m + half] = -d1 * s + d2 * c;
+            }
+        }
+    }
+
+    pub fn zero_grad(&mut self) {
+        for g in self.emb_g.iter_mut() { *g = 0.0; }
+        self.norm_f.zero_grad();
+        for bl in self.blocks.iter_mut() {
+            bl.n1.zero_grad(); bl.n2.zero_grad(); bl.post_attn.zero_grad(); bl.post_ff.zero_grad();
+            bl.q_norm.zero_grad(); bl.k_norm.zero_grad();
+            bl.wq.zero_grad(); bl.wk.zero_grad();
+            if let Some(wv) = bl.wv.as_mut() { wv.zero_grad(); }
+            bl.wo.zero_grad();
+            bl.wg.zero_grad(); bl.wu.zero_grad(); bl.wd.zero_grad();
+        }
+    }
+
+    /// Minibatch hooks. Snapshot sparse grads before each example; fold g_b² after each;
+    /// finalize normalizes ALL grads by B (Σg→mean g) and sparse energy by B (Σg²→mean g²).
+    pub fn mb_snapshot(&mut self) {
+        for bl in self.blocks.iter_mut() {
+            bl.wq.mb_snapshot(); bl.wk.mb_snapshot();
+            if let Some(wv) = bl.wv.as_mut() { wv.mb_snapshot(); }
+            bl.wo.mb_snapshot();
+            bl.wg.mb_snapshot(); bl.wu.mb_snapshot(); bl.wd.mb_snapshot();
+        }
+    }
+    pub fn mb_accum(&mut self) {
+        for bl in self.blocks.iter_mut() {
+            bl.wq.mb_accum(); bl.wk.mb_accum();
+            if let Some(wv) = bl.wv.as_mut() { wv.mb_accum(); }
+            bl.wo.mb_accum();
+            bl.wg.mb_accum(); bl.wu.mb_accum(); bl.wd.mb_accum();
+        }
+    }
+    pub fn mb_finalize(&mut self, b: f32) {
+        let inv = 1.0 / b;
+        for g in self.emb_g.iter_mut() { *g *= inv; }
+        self.norm_f.scale_grad(inv);
+        for bl in self.blocks.iter_mut() {
+            bl.n1.scale_grad(inv); bl.n2.scale_grad(inv);
+            bl.post_attn.scale_grad(inv); bl.post_ff.scale_grad(inv);
+            bl.q_norm.scale_grad(inv); bl.k_norm.scale_grad(inv);
+            bl.wq.mb_finalize(b); bl.wk.mb_finalize(b);
+            if let Some(wv) = bl.wv.as_mut() { wv.mb_finalize(b); }
+            bl.wo.mb_finalize(b);
+            bl.wg.mb_finalize(b); bl.wu.mb_finalize(b); bl.wd.mb_finalize(b);
+        }
+    }
+
+    /// Full forward+backward for one sequence; returns mean cross-entropy loss and fills grads.
+    pub fn loss_and_grad(&mut self, tokens: &[usize], targets: &[usize], grad: bool) -> f32 {
+        self.perf.start("end_to_end");
+        let t_len = tokens.len();
+        let d = self.cfg.d_model;
+
+        // ---- forward, caching everything the adjoint needs ----
+        // h: T×d
+        let embed_scale = if self.cfg.gemma4 { (d as f32).sqrt() } else { 1.0 };
+        let mut h: Vec<Vec<f32>> = tokens.iter().map(|&tok| {
+            self.emb[tok * d..tok * d + d].iter().map(|x| x * embed_scale).collect()
+        }).collect();
+        struct BCache {
+            spec: AttnSpec,
+            hin: Vec<Vec<f32>>, xn1: Vec<Vec<f32>>, r1: Vec<f32>,
+            q_raw: Vec<Vec<f32>>, k_raw: Vec<Vec<f32>>, v_raw: Vec<Vec<f32>>,
+            q_r: Vec<Vec<f32>>, k_r: Vec<Vec<f32>>, v_r: Vec<Vec<f32>>,
+            q: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>>,
+            p: Vec<Vec<Vec<f32>>>, ah: Vec<Vec<f32>>,
+            attn_raw: Vec<Vec<f32>>, r_post_attn: Vec<f32>,
+            a: Vec<Vec<f32>>, xn2: Vec<Vec<f32>>, r2: Vec<f32>,
+            g: Vec<Vec<f32>>, u: Vec<Vec<f32>>,
+            ff_raw: Vec<Vec<f32>>, r_post_ff: Vec<f32>,
+        }
+        let mut caches: Vec<BCache> = Vec::with_capacity(self.blocks.len());
+
+        for bi in 0..self.blocks.len() {
+            let spec = self.blocks[bi].spec;
+            let hd = spec.n_head * spec.d_head;
+            let kv_hd = spec.n_kv_head * spec.d_head;
+            let dhd = spec.d_head;
+            let nh = spec.n_head;
+            let heads_per_kv = nh / spec.n_kv_head;
+            let scale = if self.cfg.gemma4 { 1.0 } else { 1.0 / (dhd as f32).sqrt() };
+            let hin = h.clone(); // block input, needed by n1 backward
+            // --- attention ---
+            let (mut xn1, mut r1) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            let (mut q_raw, mut k_raw, mut v_raw) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            let (mut q_r, mut k_r, mut v_r) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            let (mut q, mut k, mut v) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            self.perf.start("linear_fwd");
+            for t in 0..t_len {
+                let (xn, r) = self.blocks[bi].n1.forward(&h[t]);
+                let mut qr = vec![0f32; hd];
+                let mut kr = vec![0f32; kv_hd];
+                self.blocks[bi].wq.s.forward_add(&xn, &mut qr); self.blocks[bi].wq.lr.forward_add(&xn, &mut qr);
+                self.blocks[bi].wk.s.forward_add(&xn, &mut kr); self.blocks[bi].wk.lr.forward_add(&xn, &mut kr);
+                let mut vr = if spec.shared_kv_projection { kr.clone() } else { vec![0f32; kv_hd] };
+                if let Some(wv) = self.blocks[bi].wv.as_mut() {
+                    wv.s.forward_add(&xn, &mut vr); wv.lr.forward_add(&xn, &mut vr);
+                }
+                let mut qt = qr.clone(); let mut kt = kr.clone(); let mut vt = vr.clone();
+                let (mut qrt, mut krt, mut vrt) = (Vec::new(), Vec::new(), Vec::new());
+                if self.cfg.gemma4 {
+                    qt.clear(); kt.clear(); vt.clear();
+                    for head in 0..nh {
+                        let b = head * dhd;
+                        let (z, rr) = self.blocks[bi].q_norm.forward(&qr[b..b + dhd]);
+                        qt.extend(z); qrt.push(rr);
+                    }
+                    for head in 0..spec.n_kv_head {
+                        let b = head * dhd;
+                        let (zk, rk) = self.blocks[bi].k_norm.forward(&kr[b..b + dhd]);
+                        let (zv, rv) = unit_rms_forward(&vr[b..b + dhd], 1e-6);
+                        kt.extend(zk); vt.extend(zv); krt.push(rk); vrt.push(rv);
+                    }
+                }
+                Self::rope(&mut qt, t, spec); Self::rope(&mut kt, t, spec);
+                xn1.push(xn); r1.push(r);
+                q_raw.push(qr); k_raw.push(kr); v_raw.push(vr);
+                q_r.push(qrt); k_r.push(krt); v_r.push(vrt);
+                q.push(qt); k.push(kt); v.push(vt);
+            }
+            self.perf.stop("linear_fwd");
+            // per head causal attention
+            self.perf.start("attention_core");
+            let mut p: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; t_len]; nh];
+            let mut ah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len]; // concat heads output (pre wo)
+            for head in 0..nh {
+                let off = head * dhd;
+                let kv_off = (head / heads_per_kv) * dhd;
+                for i in 0..t_len {
+                    let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                    let mut sc = vec![0f32; i + 1 - first];
+                    for (sj, j) in (first..=i).enumerate() {
+                        let mut dot = 0.0;
+                        for e in 0..dhd { dot += q[i][off + e] * k[j][kv_off + e]; }
+                        sc[sj] = dot * scale;
+                    }
+                    let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let mut den = 0.0; for x in sc.iter_mut() { *x = (*x - mx).exp(); den += *x; }
+                    for x in sc.iter_mut() { *x /= den; }
+                    for (sj, j) in (first..=i).enumerate() {
+                        for e in 0..dhd { ah[i][off + e] += sc[sj] * v[j][kv_off + e]; }
+                    }
+                    p[head][i] = sc;
+                }
+            }
+            self.perf.stop("attention_core");
+            // wo
+            let mut attn_raw: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+            let mut r_post_attn = Vec::with_capacity(t_len);
+            let mut attn_out: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+            self.perf.start("linear_fwd");
+            for t in 0..t_len {
+                let mut o = vec![0f32; d];
+                self.blocks[bi].wo.s.forward_add(&ah[t], &mut o); self.blocks[bi].wo.lr.forward_add(&ah[t], &mut o);
+                if self.cfg.gemma4 {
+                    let (z, r) = self.blocks[bi].post_attn.forward(&o);
+                    attn_raw.push(o); r_post_attn.push(r); attn_out.push(z);
+                } else {
+                    attn_raw.push(o.clone()); r_post_attn.push(1.0); attn_out.push(o);
+                }
+            }
+            self.perf.stop("linear_fwd");
+            let a: Vec<Vec<f32>> = (0..t_len).map(|t| (0..d).map(|i| h[t][i] + attn_out[t][i]).collect()).collect();
+
+            // --- FFN (SwiGLU) ---
+            let (mut xn2, mut r2) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            let (mut gs, mut us) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
+            let mut ff_raw = Vec::with_capacity(t_len);
+            let mut r_post_ff = Vec::with_capacity(t_len);
+            let mut y: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+            self.perf.start("mlp_core");
+            self.perf.start("linear_fwd");
+            for t in 0..t_len {
+                let (xn, r) = self.blocks[bi].n2.forward(&a[t]);
+                let mut gt = vec![0f32; self.cfg.d_ff]; let mut ut = vec![0f32; self.cfg.d_ff];
+                self.blocks[bi].wg.s.forward_add(&xn, &mut gt); self.blocks[bi].wg.lr.forward_add(&xn, &mut gt);
+                self.blocks[bi].wu.s.forward_add(&xn, &mut ut); self.blocks[bi].wu.lr.forward_add(&xn, &mut ut);
+                let act: Vec<f32> = (0..self.cfg.d_ff).map(|i| {
+                    (if self.cfg.gemma4 { gelu_tanh(gt[i]) } else { silu(gt[i]) }) * ut[i]
+                }).collect();
+                let mut raw = vec![0f32; d];
+                self.blocks[bi].wd.s.forward_add(&act, &mut raw); self.blocks[bi].wd.lr.forward_add(&act, &mut raw);
+                let (mut yt, rpost) = if self.cfg.gemma4 {
+                    self.blocks[bi].post_ff.forward(&raw)
+                } else { (raw.clone(), 1.0) };
+                for i in 0..d { yt[i] += a[t][i]; } // residual
+                xn2.push(xn); r2.push(r); gs.push(gt); us.push(ut);
+                ff_raw.push(raw); r_post_ff.push(rpost); y.push(yt);
+            }
+            self.perf.stop("linear_fwd");
+            self.perf.stop("mlp_core");
+            caches.push(BCache { spec, hin, xn1, r1, q_raw, k_raw, v_raw, q_r, k_r, v_r,
+                q, k, v, p, ah, attn_raw, r_post_attn, a, xn2, r2, g: gs, u: us,
+                ff_raw, r_post_ff });
+            h = y;
+        }
+
+        // ---- final norm + tied output + loss ----
+        let mut hf: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+        let mut rf: Vec<f32> = Vec::with_capacity(t_len);
+        let mut loss = 0.0f32;
+        let mut dhf: Vec<Vec<f32>> = vec![vec![0f32; d]; t_len];
+        for t in 0..t_len {
+            let (h_n, r) = self.norm_f.forward(&h[t]); rf.push(r);
+            // logits = hf @ embᵀ
+            let mut lg = vec![0f32; self.cfg.vocab];
+            for vch in 0..self.cfg.vocab {
+                let mut s = 0.0; for i in 0..d { s += h_n[i] * self.emb[vch * d + i]; } lg[vch] = s;
+            }
+            let raw_logits = if self.cfg.gemma4 { Some(lg.clone()) } else { None };
+            if self.cfg.gemma4 {
+                for x in lg.iter_mut() { *x = 30.0 * (*x / 30.0).tanh(); }
+            }
+            let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut den = 0.0; for x in lg.iter() { den += (x - mx).exp(); }
+            let logz = mx + den.ln();
+            loss += logz - lg[targets[t]];
+            // dlogits = softmax - onehot
+            for vch in 0..self.cfg.vocab { lg[vch] = (lg[vch] - logz).exp(); }
+            lg[targets[t]] -= 1.0;
+            if let Some(raw) = raw_logits.as_ref() {
+                for vch in 0..self.cfg.vocab {
+                    let th = (raw[vch] / 30.0).tanh();
+                    lg[vch] *= 1.0 - th * th;
+                }
+            }
+            // grads: dhf and emb(output tie)
+            for i in 0..d {
+                let mut s = 0.0;
+                for vch in 0..self.cfg.vocab {
+                    s += lg[vch] * self.emb[vch * d + i];
+                    if grad { self.emb_g[vch * d + i] += lg[vch] * h_n[i]; }
+                }
+                dhf[t][i] = s;
+            }
+            hf.push(h_n);
+        }
+
+        if !grad { self.perf.stop("end_to_end"); return loss; }
+        // ---- backward through stack ----
+        self.perf.start("linear_bwd");
+        let mut dh: Vec<Vec<f32>> = (0..t_len).map(|t| self.norm_f.backward(&h[t], rf[t], &dhf[t])).collect();
+
+        for bi in (0..self.blocks.len()).rev() {
+            let c = &caches[bi];
+            let spec = c.spec;
+            let hd = spec.n_head * spec.d_head;
+            let kv_hd = spec.n_kv_head * spec.d_head;
+            let dhd = spec.d_head;
+            let nh = spec.n_head;
+            let heads_per_kv = nh / spec.n_kv_head;
+            let scale = if self.cfg.gemma4 { 1.0 } else { 1.0 / (dhd as f32).sqrt() };
+            // y = a + ffn(n2(a));  dh is grad wrt y
+            let mut da: Vec<Vec<f32>> = c.a.iter().map(|_| vec![0f32; d]).collect();
+            for t in 0..t_len {
+                // residual: da += dh ; dffn_out = dh
+                for i in 0..d { da[t][i] += dh[t][i]; }
+                // wd.backward: x = act, dy = dh[t] -> d_act
+                let dff_out = if self.cfg.gemma4 {
+                    self.blocks[bi].post_ff.backward(&c.ff_raw[t], c.r_post_ff[t], &dh[t])
+                } else { dh[t].clone() };
+                let act: Vec<f32> = (0..self.cfg.d_ff).map(|i| {
+                    (if self.cfg.gemma4 { gelu_tanh(c.g[t][i]) } else { silu(c.g[t][i]) }) * c.u[t][i]
+                }).collect();
+                let mut d_act = vec![0f32; self.cfg.d_ff];
+                self.blocks[bi].wd.s.backward(&act, &dff_out, &mut d_act);
+                self.blocks[bi].wd.lr.backward(&act, &dff_out, &mut d_act);
+                // swiglu: a_i = silu(g_i)*u_i
+                let mut dg = vec![0f32; self.cfg.d_ff]; let mut du = vec![0f32; self.cfg.d_ff];
+                for i in 0..self.cfg.d_ff {
+                    let (act_g, dact_g) = if self.cfg.gemma4 {
+                        (gelu_tanh(c.g[t][i]), dgelu_tanh(c.g[t][i]))
+                    } else { (silu(c.g[t][i]), dsilu(c.g[t][i])) };
+                    du[i] = d_act[i] * act_g;
+                    dg[i] = d_act[i] * c.u[t][i] * dact_g;
+                }
+                let mut dxn2 = vec![0f32; d];
+                self.blocks[bi].wg.s.backward(&c.xn2[t], &dg, &mut dxn2);
+                self.blocks[bi].wg.lr.backward(&c.xn2[t], &dg, &mut dxn2);
+                self.blocks[bi].wu.s.backward(&c.xn2[t], &du, &mut dxn2);
+                self.blocks[bi].wu.lr.backward(&c.xn2[t], &du, &mut dxn2);
+                let dn2 = self.blocks[bi].n2.backward(&c.a[t], c.r2[t], &dxn2);
+                for i in 0..d { da[t][i] += dn2[i]; }
+            }
+            // a = h_in + attn(n1(h_in)); da is grad wrt a
+            let mut dh_in: Vec<Vec<f32>> = (0..t_len).map(|_| vec![0f32; d]).collect();
+            // wo backward -> dah
+            let mut dah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
+            for t in 0..t_len {
+                for i in 0..d { dh_in[t][i] += da[t][i]; } // residual identity
+                let datt = if self.cfg.gemma4 {
+                    self.blocks[bi].post_attn.backward(&c.attn_raw[t], c.r_post_attn[t], &da[t])
+                } else { da[t].clone() };
+                let mut daht = vec![0f32; hd];
+                self.blocks[bi].wo.s.backward(&c.ah[t], &datt, &mut daht);
+                self.blocks[bi].wo.lr.backward(&c.ah[t], &datt, &mut daht);
+                dah[t] = daht;
+            }
+            // attention backward -> dq,dk,dv
+            let mut dq: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
+            let mut dk: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
+            let mut dv: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
+            for head in 0..nh {
+                let off = head * dhd;
+                let kv_off = (head / heads_per_kv) * dhd;
+                for i in 0..t_len {
+                    let pi = &c.p[head][i];
+                    let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                    // dp[i][j] = dah[i]·v[j] ; dv[j]+=p*dah[i]
+                    let mut dp = vec![0f32; i + 1 - first];
+                    for (sj, j) in (first..=i).enumerate() {
+                        let mut s = 0.0;
+                        for e in 0..dhd { s += dah[i][off + e] * c.v[j][kv_off + e]; }
+                        dp[sj] = s;
+                        for e in 0..dhd { dv[j][kv_off + e] += pi[sj] * dah[i][off + e]; }
+                    }
+                    // softmax jac
+                    let mut spd = 0.0; for sj in 0..pi.len() { spd += pi[sj] * dp[sj]; }
+                    for (sj, j) in (first..=i).enumerate() {
+                        let ds = pi[sj] * (dp[sj] - spd) * scale;
+                        for e in 0..dhd {
+                            dq[i][off + e] += ds * c.k[j][kv_off + e];
+                            dk[j][kv_off + e] += ds * c.q[i][off + e];
+                        }
+                    }
+                }
+            }
+            // rope backward on dq,dk then projections
+            for t in 0..t_len {
+                Self::rope_bwd(&mut dq[t], t, spec); Self::rope_bwd(&mut dk[t], t, spec);
+                let (mut dq_raw, mut dk_raw, mut dv_raw) = (dq[t].clone(), dk[t].clone(), dv[t].clone());
+                if self.cfg.gemma4 {
+                    dq_raw.clear(); dk_raw.clear(); dv_raw.clear();
+                    for head in 0..nh {
+                        let b = head * dhd;
+                        dq_raw.extend(self.blocks[bi].q_norm.backward(
+                            &c.q_raw[t][b..b + dhd], c.q_r[t][head], &dq[t][b..b + dhd]));
+                    }
+                    for head in 0..spec.n_kv_head {
+                        let b = head * dhd;
+                        dk_raw.extend(self.blocks[bi].k_norm.backward(
+                            &c.k_raw[t][b..b + dhd], c.k_r[t][head], &dk[t][b..b + dhd]));
+                        dv_raw.extend(unit_rms_backward(
+                            &c.v_raw[t][b..b + dhd], c.v_r[t][head], &dv[t][b..b + dhd]));
+                    }
+                }
+                let mut dxn1 = vec![0f32; d];
+                self.blocks[bi].wq.s.backward(&c.xn1[t], &dq_raw, &mut dxn1);
+                self.blocks[bi].wq.lr.backward(&c.xn1[t], &dq_raw, &mut dxn1);
+                if spec.shared_kv_projection {
+                    for i in 0..dk_raw.len() { dk_raw[i] += dv_raw[i]; }
+                    self.blocks[bi].wk.s.backward(&c.xn1[t], &dk_raw, &mut dxn1);
+                    self.blocks[bi].wk.lr.backward(&c.xn1[t], &dk_raw, &mut dxn1);
+                } else {
+                    self.blocks[bi].wk.s.backward(&c.xn1[t], &dk_raw, &mut dxn1);
+                    self.blocks[bi].wk.lr.backward(&c.xn1[t], &dk_raw, &mut dxn1);
+                    let wv = self.blocks[bi].wv.as_mut().expect("sliding/mini V projection");
+                    wv.s.backward(&c.xn1[t], &dv_raw, &mut dxn1);
+                    wv.lr.backward(&c.xn1[t], &dv_raw, &mut dxn1);
+                }
+                let dn1 = self.blocks[bi].n1.backward(&c.hin[t], c.r1[t], &dxn1);
+                for i in 0..d { dh_in[t][i] += dn1[i]; }
+            }
+            dh = dh_in;
+        }
+        // embedding input grads
+        for t in 0..t_len { let tok = tokens[t]; for i in 0..d { self.emb_g[tok * d + i] += embed_scale * dh[t][i]; } }
+        self.perf.stop("linear_bwd");
+        self.perf.stop("end_to_end");
+        loss
+    }
+
+    pub fn glide_condemned(&mut self, theta: f32, k_evict: u16, check_every: usize) {
+        self.each_sparse(|s| s.glide_condemned(theta, k_evict, check_every));
+    }
+    pub fn adam_step(&mut self, lr: f32, t: i32) {
+        self.perf.start("optimizer");
+        let (b1, b2, e) = (0.9f32, 0.999f32, 1e-8f32);
+        let (bc1, bc2) = (1.0 - b1.powi(t), 1.0 - b2.powi(t));
+        for i in 0..self.emb.len() {
+            self.emb_m[i] = b1 * self.emb_m[i] + (1.0 - b1) * self.emb_g[i];
+            self.emb_v[i] = b2 * self.emb_v[i] + (1.0 - b2) * self.emb_g[i] * self.emb_g[i];
+            self.emb[i] -= lr * (self.emb_m[i] / bc1) / ((self.emb_v[i] / bc2).sqrt() + e);
+        }
+        self.norm_f.adam(lr, b1, b2, e, t);
+        for bl in self.blocks.iter_mut() {
+            bl.n1.adam(lr, b1, b2, e, t); bl.n2.adam(lr, b1, b2, e, t);
+            bl.q_norm.adam(lr, b1, b2, e, t); bl.k_norm.adam(lr, b1, b2, e, t);
+            bl.post_attn.adam(lr, b1, b2, e, t); bl.post_ff.adam(lr, b1, b2, e, t);
+            bl.each_layer_mut(|_, l| l.adam(lr, b1, b2, e, t));
+        }
+        self.perf.stop("optimizer");
+    }
+
+    /// Access an embedding scalar (for finite-difference grad check).
+    pub fn emb_at(&mut self, k: usize) -> &mut f32 { &mut self.emb[k] }
+    pub fn emb_grad(&self, k: usize) -> f32 { self.emb_g[k] }
+
+    fn each_sparse<F: FnMut(&mut crate::sparse::SparseMat)>(&mut self, mut f: F) {
+        for bl in self.blocks.iter_mut() {
+            bl.each_layer_mut(|_, l| f(&mut l.s));
+        }
+    }
+
+    /// CML1: fold generation-weighted penalty gradient into the sparse parts + write the
+    /// contribution ring. Returns the MEAN λ-FREE raw penalty Σ a·inv·huber / n_live for
+    /// the RatioController. `pressure` supplies the per-generation multiplier `a`; the
+    /// returned raw penalty includes `a` but must not include λ (invariant: no λ² loop).
+    pub fn cml_pre_adam(&mut self, lam: f32, pressure: crate::sparse::GenerationPressure, evict_boost: f32, l2_spread: f32) -> f32 {
+        self.perf.start("collector");
+        let mut pen = 0.0f64; let mut n = 0usize;
+        self.each_sparse(|s| {
+            // Ring FIRST (penalty-free, data-only contribution energy), THEN penalty into
+            // the optimizer grad. Order matters: the penalty must not enter the ring.
+            s.write_ring();
+            pen += s.add_penalty_grad(lam, pressure, 1e-4, 1e3, 1e-4, evict_boost, l2_spread);
+            n += s.nnz();
+        });
+        let out = (pen / n.max(1) as f64) as f32;
+        self.perf.stop("collector");
+        out
+    }
+
+    /// Ultra-sparse decimation to a density budget, contribution-ranked, with separable
+    /// (or random) regrowth. `density` is nonzero fraction per weight matrix.
+    pub fn cml_decimate(&mut self, density: f32, guided: bool, rng: &mut Rng) {
+        self.each_sparse(|s| {
+            let tot = s.rows as usize * s.cols as usize;
+            let live = ((density * tot as f32) as usize).clamp(1, tot);
+            let regrow = (live / 12).max(1);
+            s.regrow_prune(live, regrow, 1e-4, guided, rng);
+        });
+    }
+
+    /// Full training-state checkpoint: everything needed for bit-exact resume of the
+    /// model half (loop-state — step, RNG streams, controller — is serialized by run()).
+    pub fn save_ckpt(&self, w: &mut impl std::io::Write) {
+        use crate::ckpt::*;
+        write_header(w, KIND_TRANSFORMER);
+        for x in [self.cfg.d_model, self.cfg.n_layer, self.cfg.n_head,
+                  self.cfg.n_kv_head, self.cfg.d_head, self.cfg.d_ff,
+                  self.cfg.seq_len, self.cfg.vocab, self.cfg.rank] {
+            wsc(w, x as u64);
+        }
+        wsc(w, self.cfg.rope_theta.to_bits() as u64);
+        wsc(w, self.cfg.gemma4 as u64);
+        wf32(w, &self.emb); wf32(w, &self.emb_m); wf32(w, &self.emb_v);
+        self.norm_f.save(w);
+        for b in &self.blocks {
+            b.n1.save(w); b.q_norm.save(w); b.k_norm.save(w); b.post_attn.save(w);
+            b.n2.save(w); b.post_ff.save(w);
+            b.each_layer(|_, l| { l.s.save(w); l.lr.save(w); });
+        }
+    }
+    pub fn load_ckpt(&mut self, r: &mut impl std::io::Read) -> Result<(), String> {
+        use crate::ckpt::*;
+        let schema = read_header(r, KIND_TRANSFORMER)?;
+        if schema >= 8 {
+            for want in [self.cfg.d_model, self.cfg.n_layer, self.cfg.n_head,
+                         self.cfg.n_kv_head, self.cfg.d_head, self.cfg.d_ff,
+                         self.cfg.seq_len, self.cfg.vocab, self.cfg.rank] {
+                let got = rsc(r) as usize;
+                if got != want { return Err(format!("cfg mismatch: ckpt {got} vs run {want}")); }
+            }
+            let got_theta = f32::from_bits(rsc(r) as u32);
+            if got_theta.to_bits() != self.cfg.rope_theta.to_bits() {
+                return Err(format!("RoPE theta mismatch: ckpt {got_theta} vs run {}",
+                                   self.cfg.rope_theta));
+            }
+            if schema >= 9 {
+                let got_gemma4 = rsc(r) != 0;
+                if got_gemma4 != self.cfg.gemma4 {
+                    return Err(format!("architecture mismatch: ckpt gemma4={got_gemma4} vs run {}", self.cfg.gemma4));
+                }
+            } else if self.cfg.gemma4 {
+                return Err("schema v8 cannot contain Gemma-4 hybrid state".into());
+            }
+        } else {
+            for want in [self.cfg.d_model, self.cfg.n_layer, self.cfg.n_head, self.cfg.seq_len] {
+                let got = rsc(r) as usize;
+                if got != want { return Err(format!("cfg mismatch: ckpt {got} vs run {want}")); }
+            }
+            if self.cfg.n_kv_head != self.cfg.n_head
+                || self.cfg.d_head != self.cfg.d_model / self.cfg.n_head
+                || self.cfg.d_ff != self.cfg.d_model * 2
+                || self.cfg.vocab != 256
+                || self.cfg.rope_theta.to_bits() != 10_000.0f32.to_bits()
+            {
+                return Err("schema v6/v7 checkpoint requires the legacy transformer shape".into());
+            }
+        }
+        self.emb = rf32(r); self.emb_m = rf32(r); self.emb_v = rf32(r);
+        self.emb_g = vec![0.0; self.emb.len()];
+        self.norm_f.load(r);
+        for b in &mut self.blocks {
+            if schema >= 9 {
+                b.n1.load(r); b.q_norm.load(r); b.k_norm.load(r); b.post_attn.load(r);
+                b.n2.load(r); b.post_ff.load(r);
+            } else {
+                b.n1.load(r); b.n2.load(r);
+            }
+            b.each_layer_mut(|_, l| { l.s.load_into_versioned(r, schema); l.lr.load_into(r); });
+        }
+        Ok(())
+    }
+
+    pub fn density(&mut self) -> (usize, usize) {
+        let (mut nz, mut tot) = (0usize, 0usize);
+        self.each_sparse(|s| { nz += s.nnz(); tot += s.rows as usize * s.cols as usize; });
+        (nz, tot)
+    }
+
+    /// G8: build one model-wide tiled functional graph, inject uniformly at input hidden
+    /// tiles, sink uniformly at output hidden tiles, sample complete causal current paths,
+    /// and install their projection tiles as the next collection's admission domains.
+    /// Structural mutation still happens only in the ordinary collector that follows.
+    pub fn install_g8_path_admissions(
+        &mut self,
+        tile: u32,
+        path_budget: usize,
+        resistance_dimensions: usize,
+        leverage_tiles_per_matrix: usize,
+        conductance_span_decades: f64,
+        electrical_solver: &str,
+        ac2_split_merge: u32,
+        rng: &mut Rng,
+    ) -> Result<G8Stats, crate::electrical::Error> {
+        if tile == 0 || path_budget == 0 { return Err(crate::electrical::Error::ZeroPathBudget); }
+        let htiles = ceil_tiles(self.cfg.d_model, tile);
+        let mut edges = Vec::<crate::electrical::Edge>::new();
+        let mut meta = Vec::<Option<G8EdgeMeta>>::new();
+        let mut candidates = Vec::<G8Candidate>::new();
+        let mut next_node = htiles;
+        let mut h_in = 0usize;
+        let mut clipped_conductance_edges = 0usize;
+        const PROJ_PER_BLOCK: u64 = 7;
+
+        self.perf.start("electrical_tree"); // graph packing/aggregation region
+        for (bi, bl) in self.blocks.iter().enumerate() {
+            let block_edge_start = edges.len();
+            let base_id = bi as u64 * PROJ_PER_BLOCK;
+            let q = bl.wq.s.electrical_tile_conductances(tile);
+            let k = bl.wk.s.electrical_tile_conductances(tile);
+            let v = bl.wv.as_ref().map(|w| w.s.electrical_tile_conductances(tile));
+            let o = bl.wo.s.electrical_tile_conductances(tile);
+            let g = bl.wg.s.electrical_tile_conductances(tile);
+            let u = bl.wu.s.electrical_tile_conductances(tile);
+            let d = bl.wd.s.electrical_tile_conductances(tile);
+            // Oversample the separable proposal before the whole-graph resistance rank.
+            // Small factors frequently return only already-live high-energy tiles.
+            let candidate_want = leverage_tiles_per_matrix.saturating_mul(32);
+            let qc = bl.wq.s.electrical_candidate_tiles(tile, candidate_want);
+            let kc = bl.wk.s.electrical_candidate_tiles(tile, candidate_want);
+            let vc = bl.wv.as_ref().map(|w| w.s.electrical_candidate_tiles(tile, candidate_want));
+            let oc = bl.wo.s.electrical_candidate_tiles(tile, candidate_want);
+            let gc = bl.wg.s.electrical_candidate_tiles(tile, candidate_want);
+            let uc = bl.wu.s.electrical_candidate_tiles(tile, candidate_want);
+            let dc = bl.wd.s.electrical_candidate_tiles(tile, candidate_want);
+
+            let qtiles = ceil_tiles(bl.spec.n_head * bl.spec.d_head, tile);
+            let ktiles = ceil_tiles(bl.spec.n_kv_head * bl.spec.d_head, tile);
+            let mut aset = std::collections::BTreeSet::<u32>::new();
+            aset.extend(q.iter().map(|x| x.0));
+            aset.extend(k.iter().map(|x| x.0 as usize * qtiles / ktiles.max(1)).map(|x| x as u32));
+            if let Some(vv) = &v {
+                aset.extend(vv.iter().map(|x| x.0 as usize * qtiles / ktiles.max(1)).map(|x| x as u32));
+            }
+            aset.extend(o.iter().map(|x| x.1));
+            let amap: std::collections::BTreeMap<u32, usize> =
+                aset.into_iter().enumerate().map(|(i, t)| (t, i)).collect();
+            let a_base = next_node; next_node += amap.len();
+
+            let h_mid = next_node; next_node += htiles;
+            append_g8_projection(&mut edges, &mut meta, base_id, &q,
+                                 h_in, a_base, &amap, qtiles, qtiles);
+            append_g8_candidates(&mut candidates, base_id, &qc,
+                                 h_in, a_base, &amap, qtiles, qtiles);
+            append_g8_projection(&mut edges, &mut meta, base_id + 1, &k,
+                                 h_in, a_base, &amap, qtiles, ktiles);
+            append_g8_candidates(&mut candidates, base_id + 1, &kc,
+                                 h_in, a_base, &amap, qtiles, ktiles);
+            if let Some(vv) = &v { append_g8_projection(&mut edges, &mut meta, base_id + 2, vv,
+                                 h_in, a_base, &amap, qtiles, ktiles); }
+            if let Some(vv) = &vc { append_g8_candidates(&mut candidates, base_id + 2, vv,
+                                 h_in, a_base, &amap, qtiles, ktiles); }
+            // O is transposed relative to the previous projections: input tile is the
+            // attention tile and output tile is a hidden tile.
+            for &(rt, ct, conductance) in &o {
+                if let Some(&ci) = amap.get(&ct) {
+                    edges.push(crate::electrical::Edge { u: a_base + ci, v: h_mid + rt as usize,
+                        conductance: conductance.max(1.0e-18) });
+                    meta.push(Some(G8EdgeMeta { matrix_id: base_id + 3, row_tile: rt, col_tile: ct }));
+                }
+            }
+            for &(rt, ct, conductance) in &oc { if let Some(&ci) = amap.get(&ct) {
+                candidates.push(G8Candidate { meta: G8EdgeMeta { matrix_id: base_id + 3,
+                    row_tile: rt, col_tile: ct }, u: a_base + ci, v: h_mid + rt as usize,
+                    conductance });
+            }}
+
+            let fftiles = ceil_tiles(self.cfg.d_ff, tile);
+            let mut fset = std::collections::BTreeSet::<u32>::new();
+            fset.extend(g.iter().map(|x| x.0)); fset.extend(u.iter().map(|x| x.0));
+            fset.extend(d.iter().map(|x| x.1));
+            let fmap: std::collections::BTreeMap<u32, usize> =
+                fset.into_iter().enumerate().map(|(i, t)| (t, i)).collect();
+            let f_base = next_node; next_node += fmap.len();
+            append_g8_projection(&mut edges, &mut meta, base_id + 4, &g,
+                                 h_mid, f_base, &fmap, fftiles, fftiles);
+            append_g8_candidates(&mut candidates, base_id + 4, &gc,
+                                 h_mid, f_base, &fmap, fftiles, fftiles);
+            append_g8_projection(&mut edges, &mut meta, base_id + 5, &u,
+                                 h_mid, f_base, &fmap, fftiles, fftiles);
+            append_g8_candidates(&mut candidates, base_id + 5, &uc,
+                                 h_mid, f_base, &fmap, fftiles, fftiles);
+            let h_out = next_node; next_node += htiles;
+            for &(rt, ct, conductance) in &d {
+                if let Some(&ci) = fmap.get(&ct) {
+                    edges.push(crate::electrical::Edge { u: f_base + ci, v: h_out + rt as usize,
+                        conductance: conductance.max(1.0e-18) });
+                    meta.push(Some(G8EdgeMeta { matrix_id: base_id + 6, row_tile: rt, col_tile: ct }));
+                }
+            }
+            for &(rt, ct, conductance) in &dc { if let Some(&ci) = fmap.get(&ct) {
+                candidates.push(G8Candidate { meta: G8EdgeMeta { matrix_id: base_id + 6,
+                    row_tile: rt, col_tile: ct }, u: f_base + ci, v: h_out + rt as usize,
+                    conductance });
+            }}
+            // Viscous electrical regularization: retain conductance ordering but bound the
+            // per-block dynamic range around its robust median.  A zero span disables the
+            // transform for the raw-conductance ablation.
+            if conductance_span_decades > 0.0 && edges.len() > block_edge_start {
+                let mut cs: Vec<f64> = edges[block_edge_start..].iter()
+                    .map(|e| e.conductance).collect();
+                cs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median = cs[cs.len()/2].max(1.0e-18);
+                let factor = 10.0f64.powf(conductance_span_decades / 2.0);
+                let (lo, hi) = (median / factor, median * factor);
+                for e in &mut edges[block_edge_start..] {
+                    let bounded = e.conductance.clamp(lo, hi);
+                    if bounded != e.conductance { clipped_conductance_edges += 1; }
+                    e.conductance = bounded;
+                }
+            }
+            // Residuals are real functional routes. Give them the mean measured projection
+            // tile conductance in this block, so units are comparable without a magic 1.0.
+            let mean_c = if edges.len() > block_edge_start {
+                edges[block_edge_start..].iter().map(|e| e.conductance).sum::<f64>()
+                    / (edges.len()-block_edge_start) as f64
+            } else { 1.0e-12 };
+            for ht in 0..htiles {
+                edges.push(crate::electrical::Edge { u: h_in + ht, v: h_mid + ht, conductance: mean_c }); meta.push(None);
+                edges.push(crate::electrical::Edge { u: h_mid + ht, v: h_out + ht, conductance: mean_c }); meta.push(None);
+            }
+            h_in = h_out;
+        }
+        self.perf.stop("electrical_tree");
+
+        let network = crate::electrical::Network::new(next_node, edges)?;
+        let mut demand = vec![0.0; next_node];
+        for h in 0..htiles { demand[h] = 1.0 / htiles as f64; demand[h_in + h] = -1.0 / htiles as f64; }
+        let split_merge = match electrical_solver {
+            "cg" => None,
+            "ac" => Some(None),
+            "ac2" => Some(Some(ac2_split_merge.max(1))),
+            _ => return Err(crate::electrical::Error::InvalidSolverConfig),
+        };
+        let factor_start = std::time::Instant::now();
+        if split_merge.is_some() { self.perf.start("electrical_factor"); }
+        // Derive without advancing the experiment RNG. Solver arms must see identical
+        // path draws and resistance signs; otherwise an AC-vs-CG comparison is confounded.
+        let factor_seed = rng.state() ^ 0xAC20_5EED_D15C_A11Eu64
+            ^ (next_node as u64).rotate_left(17) ^ (network.edges().len() as u64).rotate_left(41);
+        let factor = match split_merge {
+            Some(k) => Some(network.approx_chol_preconditioner(factor_seed, k)?),
+            None => None,
+        };
+        if factor.is_some() { self.perf.stop("electrical_factor"); }
+        let factor_milliseconds = if factor.is_some() {
+            factor_start.elapsed().as_secs_f64() * 1.0e3
+        } else { 0.0 };
+        let factor_steps = factor.as_ref().map(|f| f.factor_steps()).unwrap_or(0);
+        self.perf.start("electrical_solve");
+        let solve_config = crate::electrical::CgConfig {
+            relative_tolerance: 1.0e-6, max_iterations: 2_000 };
+        let solution = if let Some(f) = &factor {
+            network.solve_with_approx_chol(&demand, &vec![0.0; next_node], solve_config, f)
+        } else { network.solve(&demand, solve_config) };
+        self.perf.stop("electrical_solve");
+        let solution = solution?;
+        let support = network.sample_causal_support(&demand, &solution, path_budget, rng)?;
+        let mut by_matrix = std::collections::HashMap::<u64, Vec<(u32, u32)>>::new();
+        for (ei, &selected) in support.edge_mask.iter().enumerate() {
+            if selected { if let Some(m) = meta[ei] {
+                by_matrix.entry(m.matrix_id).or_default().push((m.row_tile, m.col_tile));
+            }}
+        }
+        let mut selected_leverage_tiles = 0usize;
+        let mut sketch_solve_iterations = 0usize;
+        if resistance_dimensions > 0 && leverage_tiles_per_matrix > 0 {
+            self.perf.start("electrical_solve");
+            let sketch_config = crate::electrical::CgConfig {
+                relative_tolerance: 1.0e-5, max_iterations: 2_000 };
+            let sketch = if let Some(f) = &factor {
+                network.resistance_sketch_with_approx_chol(resistance_dimensions,
+                    sketch_config, rng, f)
+            } else { network.resistance_sketch(resistance_dimensions, sketch_config, rng) };
+            self.perf.stop("electrical_solve");
+            let sketch = sketch?;
+            sketch_solve_iterations = sketch.total_solve_iterations;
+            let mut scored = std::collections::HashMap::<u64, Vec<(f64, (u32, u32))>>::new();
+            for c in candidates {
+                let novelty = sketch.novelty(c.u, c.v, c.conductance)?;
+                scored.entry(c.meta.matrix_id).or_default()
+                    .push((novelty, (c.meta.row_tile, c.meta.col_tile)));
+            }
+            for (matrix_id, mut xs) in scored {
+                xs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1)));
+                xs.truncate(leverage_tiles_per_matrix);
+                selected_leverage_tiles += xs.len();
+                by_matrix.entry(matrix_id).or_default().extend(xs.into_iter().map(|x| x.1));
+            }
+        }
+        for (bi, bl) in self.blocks.iter_mut().enumerate() {
+            let base = bi as u64 * PROJ_PER_BLOCK;
+            bl.each_layer_mut(|pj, w| {
+                w.s.set_path_admission_tiles(tile, by_matrix.remove(&(base + pj)).unwrap_or_default());
+            });
+        }
+        Ok(G8Stats {
+            nodes: network.node_count(), edges: network.edges().len(), paths: support.paths.len(),
+            selected_projection_tiles: support.edge_mask.iter().enumerate()
+                .filter(|&(i, x)| *x && meta[i].is_some()).count(),
+            selected_leverage_tiles,
+            clipped_conductance_edges,
+            factor_steps,
+            factor_milliseconds,
+            solve_iterations: solution.stats.iterations,
+            sketch_solve_iterations,
+            relative_residual: solution.stats.relative_residual,
+            reverse_current_fraction: network.reverse_current_fraction(&solution.edge_current),
+        })
+    }
+
+    /// G1 generational structural check + regrowth over all projections. Aggregates the
+    /// per-matrix `CollectionStats` for post-hoc analysis. Population invariants asserted
+    /// per matrix (in `collect_generational`); aggregate is left for the caller to log.
+    pub fn cml_collect_generational(
+        &mut self,
+        theta_dead: f32, cold_v: f32,
+        nursery_promote_after: u16, young_promote_after: u16,
+        young_demote_after: u16, tenured_demote_after: u16,
+        regrow_fraction: f32, guided: bool, rng: &mut Rng,
+    ) -> crate::sparse::CollectionStats {
+        self.perf.start("collector");
+        let mut total = crate::sparse::CollectionStats::default();
+        for bl in self.blocks.iter_mut() {
+            bl.each_layer_mut(|_, w| {
+                total += w.s.collect_generational(
+                    theta_dead, cold_v,
+                    nursery_promote_after, young_promote_after,
+                    young_demote_after, tenured_demote_after,
+                    regrow_fraction, guided, rng,
+                );
+            });
+        }
+        self.perf.stop("collector");
+        total
+    }
+
+    /// G2 aggregator: rank-normalized keep-score retirement over all projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cml_collect_generational_g2(
+        &mut self,
+        theta_dead: f32, eps: f32,
+        q_nursery: f32, q_young: f32, q_tenured: f32,
+        nursery_persist: u16, young_persist: u16, tenured_persist: u16,
+        cap_del: f32, cap_demy: f32, cap_demt: f32,
+        regrow_fraction: f32, guided: bool, rng: &mut Rng,
+    ) -> crate::sparse::CollectionStats {
+        self.perf.start("collector");
+        let mut total = crate::sparse::CollectionStats::default();
+        const PROJ_PER_BLOCK: u64 = 7; // must match Model::new matrix_id assignment
+        for (bi, bl) in self.blocks.iter_mut().enumerate() {
+            let base = bi as u64 * PROJ_PER_BLOCK;
+            bl.each_layer_mut(|pj, w| {
+                total += w.s.collect_generational_g2(
+                    base + pj,
+                    theta_dead, eps, q_nursery, q_young, q_tenured,
+                    nursery_persist, young_persist, tenured_persist,
+                    cap_del, cap_demy, cap_demt,
+                    regrow_fraction, guided, rng,
+                );
+            });
+        }
+        self.perf.stop("collector");
+        total
+    }
+
+    /// G3 aggregator: elastic density-biased retirement + admission hardening.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cml_collect_generational_g3(
+        &mut self,
+        theta_dead: f32, eps: f32,
+        q_nursery: f32, q_young: f32, q_tenured: f32,
+        nursery_persist: u16, young_persist: u16, tenured_persist: u16,
+        cap_del: f32, cap_demy: f32, cap_demt: f32,
+        elastic: crate::sparse::AllocPolicy, guided: bool, rng: &mut Rng,
+    ) -> crate::sparse::CollectionStats {
+        self.perf.start("collector");
+        let mut total = crate::sparse::CollectionStats::default();
+        const PROJ_PER_BLOCK: u64 = 7;
+        for (bi, bl) in self.blocks.iter_mut().enumerate() {
+            let base = bi as u64 * PROJ_PER_BLOCK;
+            bl.each_layer_mut(|pj, w| {
+                total += w.s.collect_generational_g3(
+                    base + pj,
+                    theta_dead, eps, q_nursery, q_young, q_tenured,
+                    nursery_persist, young_persist, tenured_persist,
+                    cap_del, cap_demy, cap_demt,
+                    elastic, guided, rng,
+                );
+            });
+        }
+        self.perf.stop("collector");
+        total
+    }
+
+    pub fn perf_report(&self) { self.perf.report(); }
+}
+
+/// Grad-check (finite differences on the embedding) then train the FULL ultra-sparse CML
+/// transformer: born-dense → contribution-decimated to a density budget, ring + separable
+/// regrowth firing, low-rank escape backbone. Full release.
+pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
+    let mut rng = Rng::new(seed);
+    let a: Vec<String> = std::env::args().collect();
+    let gi = |k: &str, d: i64| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
+    let gf = |k: &str, d: f32| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
+    let gs = |k: &str, d: &str| a.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()).unwrap_or_else(|| d.to_string());
+    let arm = gs("--arm", "g1");
+    assert!(matches!(arm.as_str(), "g1" | "g2" | "g3" | "g4" | "g5" | "g6" | "g8"),
+            "--arm must be one of g1, g2, g3, g4, g5, g6, g8 (got {arm})");
+    let batch = (gi("--batch", 1).max(1)) as usize;  // windows per optimizer step
+    let arch = gs("--arch", "mini");
+    assert!(matches!(arch.as_str(), "mini" | "gemma4-31b"),
+            "--arch must be mini or gemma4-31b (got {arch})");
+    let gemma4 = arch == "gemma4-31b";
+    let dm = if gemma4 { crate::budget::gemma4_31b::D_MODEL } else { gi("--d_model", 128) as usize };
+    let nl = if gemma4 { crate::budget::gemma4_31b::N_LAYER } else { gi("--n_layer", 4) as usize };
+    let nh = if gemma4 { 32 } else { gi("--n_head", 4) as usize };
+    let sl = gi("--seq_len", if gemma4 { 8 } else { 64 }) as usize;
+    assert!(gemma4 || (nh > 0 && dm % nh == 0), "d_model must divide evenly over n_head");
+    let nkh = if gemma4 { 16 } else { gi("--n_kv_head", nh as i64) as usize };
+    let dh = if gemma4 { 256 } else { gi("--d_head", (dm / nh) as i64) as usize };
+    let dff = if gemma4 { crate::budget::gemma4_31b::D_FF } else { gi("--d_ff", (dm * 2) as i64) as usize };
+    let ambient = if gemma4 {
+        crate::budget::gemma4_31b::linear_shapes().iter().map(|s| s.ambient()).sum::<usize>()
+    } else {
+        let hd = nh * dh;
+        let kv_hd = nkh * dh;
+        (hd * dm + 2 * kv_hd * dm + dm * hd + 3 * dff * dm) * nl
+    };
+    let cfg = Cfg { d_model: dm, n_layer: nl, n_head: nh, n_kv_head: nkh,
+                    d_head: dh, d_ff: dff,
+                    seq_len: sl, vocab: 256,
+                    live: {
+                        let explicit = gi("--sparse_budget", -1);
+                        if explicit >= 0 {
+                            explicit as usize
+                        } else if gemma4 {
+                            10_000_000
+                        } else {
+                            let ld = gi("--live_div", 16) as usize;
+                            if ld == 0 { ambient } else {
+                                (dm * dm / ld).max(1500).saturating_mul(7 * nl).min(ambient)
+                            }
+                        }
+                    },
+                    rank: gi("--rank", if gemma4 { 0 } else { 4 }).max(0) as usize, structured,
+                    rope_theta: gf("--rope_theta", 10_000.0), gemma4,
+                    perf_events: gi("--perf_events", 0) != 0 };
+    // CASCADE controller (GPT design). Outer proportional density loop steers the ratio
+    // setpoint; inner RatioController drives λ algebraically. Earned-dead pruning turns
+    // pressure into structural sparsity. Density is now a real regulated variable.
+    //   outer:  ratio_target = base_ratio · (density / target_density)^alpha
+    //   inner:  λ solves  λ · P_raw / L_task ≈ ratio_target
+    // By default the exact global sparse budget IS the density target. An explicit
+    // --target_density remains available for density-dynamics experiments.
+    let target_density = gf("--target_density", cfg.live as f32 / ambient as f32);
+    let (base_ratio, density_exp) = (gf("--base_ratio", 0.10), 0.5f32);        // outer P-only in log-space
+    // EMA half-life ~10 steps < churn (25) so post-prune stats settle before next event
+    let mut ctrl = crate::control::RatioController::new(1e-6, base_ratio, 0.20, 0.50, 1e-8, 10.0, 0.85);
+    // ==== G1 constants — kept together near the training config, easy to alter ====
+    let theta_dead   = 2e-3f32;
+    let cold_v       = 1e-5f32;
+    let pressure     = crate::sparse::GenerationPressure::G1;    // 4 : 1 : 0.25
+    // Generation timing (also in the collector's rules; kept here for visibility):
+    let nursery_promote_after = 4u16;
+    let young_promote_after   = 16u16;
+    let young_demote_after    = 8u16;
+    let tenured_demote_after  = 16u16;
+    let check_every           = gi("--check_every", 25).max(0) as usize; // 0 = static support (no collections)
+    let warmup_steps          = gi("--warmup_steps", if gemma4 { 100 } else { 0 }).max(0) as usize;
+    let regularization_ramp   = gi("--regularization_ramp", if gemma4 { 50 } else { 1 }).max(1) as usize;
+    let guided                = true;
+    let regrow_fraction       = 0.02f32;
+    // ==== G2 constants — rank-normalized keep-score retirement (only used when arm=g2) ====
+    let keep_eps        = 1e-8f32;
+    let q_nursery       = 0.10f32;  // bottom 10% of matrix keep-scores
+    let q_young         = 0.05f32;  // bottom 5%
+    let q_tenured       = 0.01f32;  // bottom 1%
+    let cap_del_frac    = 0.01f32;  // ≤1% of live nursery deletions per collection
+    let cap_demy_frac   = 0.01f32;  // ≤1% young demotions
+    let cap_demt_frac   = 0.0025f32;// ≤0.25% tenured demotions
+    // ==== G3 constants — elastic density bias (only used when arm=g3) ====
+    let preferred_density = target_density; // KNEE of the elastic response, not a setpoint
+    let g3_elastic = crate::sparse::AllocPolicy::Elastic {
+        preferred_density,
+        kappa: 1.0, tau: 0.5, p: 2.0,     // pressure = κ·softplus(e/τ)^p
+        beta: 1.0, gamma: 0.5,            // admission softening / retirement hardening
+        explore_frac: 0.004,              // base exploration ∝ ambient (NOT live)
+        replace_frac: 1.0,                // replace just-retired flow
+    };
+    // ==== G4 constants — deficit-driven, dimension-correct admission (arm=g4) ====
+    let g4_deficit = crate::sparse::AllocPolicy::Deficit {
+        preferred_density,
+        kappa: 1.0, tau: 0.5, p: 2.0, beta: 1.0, gamma: 0.5,
+        explore_live_frac: 0.004,         // exploration ∝ live — scale-free balance
+        replace_frac: 1.0,
+        fill_rate: 0.25,                  // recover 25% of any density deficit per event
+        reap_grace: 4, reap_rate: 0.0, reap_cap: 0.02,   // g4: reap OFF
+        k_evict: 0,
+    };
+    // ==== G5 = G4 + budget reap: newborns learn for reap_grace checks, then the
+    // population's lowest keep-scores are reaped toward target (arm=g5) ====
+    let g5_reap = crate::sparse::AllocPolicy::Deficit {
+        preferred_density,
+        kappa: 1.0, tau: 0.5, p: 2.0, beta: 1.0, gamma: 0.5,
+        explore_live_frac: 0.004, replace_frac: 1.0, fill_rate: 0.25,
+        reap_grace: 4, reap_rate: 0.25, reap_cap: 0.02,
+        k_evict: 0,                       // g5: instant reap
+    };
+    // ==== G6 = admit first, condemn lowest (old or new, post-warmup), squeeze mass
+    // into correlates via boosted L1, evict empty husks (arm=g6) ====
+    let g6_k_evict = gi("--k_evict", 4) as u16;
+    let g6_evac = crate::sparse::AllocPolicy::Deficit {
+        preferred_density,
+        kappa: 1.0, tau: 0.5, p: 2.0, beta: 1.0, gamma: 0.5,
+        explore_live_frac: 0.004, replace_frac: 1.0, fill_rate: 0.25,
+        reap_grace: gi("--grace", 12) as u16,          // 300 steps residency; closes stagger loophole
+        reap_rate: gf("--reap_rate", 0.1),             // surplus servo tau ~= 10 collections
+        reap_cap: gf("--reap_cap", 0.005),             // stream (~5k/coll at 1M), not a wave
+        k_evict: g6_k_evict,
+    };
+    let g6_evict_boost = gf("--evict_boost", 8.0);
+    let g8_tile = gi("--g8_tile", 64).max(1) as u32;
+    let g8_paths = gi("--g8_paths", 512).max(1) as usize;
+    let g8_resistance_dims = gi("--g8_resistance_dims", 4).max(0) as usize;
+    let g8_leverage_tiles = gi("--g8_leverage_tiles", 2).max(0) as usize;
+    let g8_conductance_span = gf("--g8_conductance_span", 4.0).max(0.0) as f64;
+    let g8_solver = gs("--g8_solver", "ac2");
+    let g8_ac_k = gi("--g8_ac_k", 2).max(1) as u32;
+    println!("# arch = {arch}  arm = {arm}  batch = {batch}");
+    let t = cfg.seq_len;
+    let mut m = Model::new(cfg, seed, young_promote_after, &mut rng);
+    let (nz0, tot0) = m.density();
+    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
+             env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
+             m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
+             100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
+    let n_train = (data.len() as f64 * 0.95) as usize;
+    let mut pos = Rng::new(seed ^ 0xDA7A);
+    let win = |pos: &mut Rng, lo: usize, hi: usize| -> (usize, Vec<usize>, Vec<usize>) {
+        let s = lo + (pos.next_u64() as usize) % (hi - lo - t - 2);
+        let toks: Vec<usize> = (0..t).map(|i| data[s + i] as usize).collect();
+        let tgts: Vec<usize> = (0..t).map(|i| data[s + i + 1] as usize).collect();
+        (s, toks, tgts)
+    };
+    // ---- control plane + dataset trace (ctl.rs). --ctl <sock> enables; trace always on.
+    let ctl_path = gs("--ctl", "");
+    let ctl = if ctl_path.is_empty() { None } else { crate::ctl::Ctl::bind(&ctl_path) };
+    let log_stem = gs("--stem", &format!("run_{arm}_s{seed}"));
+    let corpus_sha = {
+        let ext = gs("--corpus_sha", "");
+        if !ext.is_empty() { ext } else {
+            // In-binary content hash so provenance never depends on caller diligence.
+            let h = crate::keccak::keccak256(data);
+            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+            format!("keccak256:{hex}")
+        }
+    };
+    let mut trace = crate::ctl::Trace::new(&format!("{log_stem}.trace"),
+                                           &corpus_sha, seed, t, batch);
+    {   use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true)
+            .open(format!("{log_stem}.trace.meta"))
+        { let _ = writeln!(f, "code={}", env!("CODE_VERSION")); } }
+    let mut quit_requested = false;
+    let ckpt_every = gi("--ckpt_every", 200).max(0) as usize;
+    let ckpt_path = format!("{log_stem}.ckpt");
+    let resume = gi("--resume", 0) != 0;
+
+    // ---- finite-difference gradient check (skipped on resume) ----
+    if !resume && gi("--grad_check", if gemma4 { 0 } else { 1 }) != 0 {
+    let (_s0, tk, tg) = win(&mut pos, 0, n_train);
+    m.zero_grad();
+    let l0 = m.loss_and_grad(&tk, &tg, true);
+    let eps = 1e-3f32;
+    println!("# grad-check (analytic vs numeric, embedding entries):");
+    let mut worst = 0.0f32;
+    for &k in &[0usize, 37, 512, 999, 4000] {
+        let a = m.emb_grad(k);
+        let save = *m.emb_at(k);
+        *m.emb_at(k) = save + eps; let lp = m.loss_and_grad(&tk, &tg, false);
+        *m.emb_at(k) = save - eps; let lm = m.loss_and_grad(&tk, &tg, false);
+        *m.emb_at(k) = save;
+        let num = (lp - lm) / (2.0 * eps);
+        let rel = (a - num).abs() / (a.abs() + num.abs() + 1e-8);
+        worst = worst.max(rel);
+        println!("#   emb[{}]  analytic {:+.5}  numeric {:+.5}  rel {:.2e}", k, a, num, rel);
+    }
+    println!("# worst rel err {:.2e}  ({})   init loss {:.3} nats/tok ({:.3}/byte)",
+             worst, if worst < 1e-2 { "PASS" } else { "CHECK" }, l0 / t as f32, l0 / t as f32);
+    }
+
+    // ---- deterministic validation windows (directive fix: prev 0.6-nat swings were
+    // confounded with changing val windows). 8 fixed held-out starts, evenly spaced.
+    let n_val = data.len() - n_train;
+    let val_starts: Vec<usize> = (0..8).map(|i| n_train + (n_val - t - 2) * i / 8).collect();
+    let val_windows: Vec<(Vec<usize>, Vec<usize>)> = val_starts.iter().map(|&s| {
+        ((0..t).map(|i| data[s + i] as usize).collect(),
+         (0..t).map(|i| data[s + i + 1] as usize).collect())
+    }).collect();
+
+    println!("step\ttask\tval\tdensity%\tlambda\tratio_set\tnursery%\tyoung%\ttenured%\twall");
+    let t0 = std::time::Instant::now();
+    let mut run_l = 0.0f64;
+    let mut run_n = 0usize;
+    let mut cur_density = nz0 as f32 / tot0 as f32;
+    let mut installed_ratio_set = base_ratio;
+    let mut last_stats = crate::sparse::CollectionStats::default();
+    let mut start_step = 0usize;
+    if resume {
+        match std::fs::File::open(&ckpt_path) {
+            Ok(f) => {
+                let mut r = std::io::BufReader::new(f);
+                m.load_ckpt(&mut r).expect("model ckpt");
+                use crate::ckpt::rsc;
+                let first = rsc(&mut r);
+                let ckpt_code = if first == 0xC0DE_5161_C0DE_5161u64 {
+                    let n = rsc(&mut r) as usize;
+                    let mut b = vec![0u8; n];
+                    use std::io::Read as _; r.read_exact(&mut b).map_err(|e| e.to_string()).expect("ckpt code str");
+                    let cv = String::from_utf8_lossy(&b).to_string();
+                    start_step = rsc(&mut r) as usize;
+                    cv
+                } else {
+                    start_step = first as usize;   // legacy pre-provenance layout
+                    "pre-provenance".to_string()
+                };
+                if ckpt_code != env!("CODE_VERSION") {
+                    println!("# resume: NOTE ckpt written by code {ckpt_code}, running {}",
+                             env!("CODE_VERSION"));
+                }
+                pos = Rng::from_state(rsc(&mut r));
+                rng = Rng::from_state(rsc(&mut r));
+                let mut f4 = [0f32; 4];
+                for x in f4.iter_mut() { *x = f32::from_bits(rsc(&mut r) as u32); }
+                ctrl.ckpt_restore((f4[0], f4[1], f4[2], f4[3]));
+                installed_ratio_set = f32::from_bits(rsc(&mut r) as u32);
+                run_l = f64::from_bits(rsc(&mut r));
+                let sp = (rsc(&mut r), rsc(&mut r) as u32);
+                rng.restore_spare(sp);
+                println!("# resume: {ckpt_path} at step {start_step}");
+            }
+            Err(e) => panic!("--resume 1 but {ckpt_path}: {e}"),
+        }
+    }
+    for step in (start_step + 1)..=steps {
+        // Minibatch of `batch` windows. Per example accumulate Σg (optimizer) and Σg² (ring
+        // energy) separately; finalize normalizes both by B. One ring event per step.
+        m.zero_grad();
+        let mut l = 0.0f32;
+        for _ in 0..batch {
+            let (ws, tk, tg) = win(&mut pos, 0, n_train);
+            trace.record(ws);
+            m.mb_snapshot();
+            l += m.loss_and_grad(&tk, &tg, true);
+            m.mb_accum();
+        }
+        m.mb_finalize(batch as f32);
+        let l = l / batch as f32;
+        let in_warmup = step <= warmup_steps;
+        let reg_scale = if in_warmup { 0.0 } else {
+            ((step - warmup_steps) as f32 / regularization_ramp as f32).min(1.0)
+        };
+        let raw_pen = m.cml_pre_adam(reg_scale * ctrl.lambda(), pressure,
+            if matches!(arm.as_str(), "g6" | "g8") && !in_warmup { g6_evict_boost } else { 1.0 },
+            if matches!(arm.as_str(), "g6" | "g8") && !in_warmup { gf("--l2_spread", 1.0) } else { 0.0 });  // λ-free, generation-weighted
+        m.adam_step(gf("--lr", if gemma4 { 1e-4 } else { 3e-3 }), step as i32);
+        if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
+            m.glide_condemned(theta_dead, g6_k_evict, check_every.max(1));
+        }
+        ctrl.update(raw_pen, (l / t as f32).max(1e-6));         // inner: λ tracks ratio_set
+        run_l += (l / t as f32) as f64;
+        run_n += 1;
+
+        // ---- control plane: serviced once per step, zero-cost when idle.
+        if let Some(c) = ctl.as_ref() {
+            let wall = t0.elapsed().as_secs_f32();
+            c.poll(|cmd| match cmd {
+                crate::ctl::Cmd::Snapshot => {
+                    // Deterministic val (same fixed windows as periodic logging).
+                    let mut v = 0.0f32;
+                    for (vt, vg) in &val_windows { v += m.loss_and_grad(vt, vg, false); }
+                    let v = v / (val_windows.len() as f32 * t as f32);
+                    let (nz, tot) = m.density();
+                    let block = format!(
+                        "SNAP step={} wall={:.1} task_last={:.4} val={:.4} density={:.5} live={} \
+                         lambda={:.3e} ratio_set={:.3e} nursery={} young={} tenured={} alloc={} \
+                         delete_n={}\n",
+                        step, wall, (l / t as f32) as f64, v, nz as f32 / tot as f32, nz,
+                        ctrl.lambda(), installed_ratio_set,
+                        last_stats.nursery_after, last_stats.young_after,
+                        last_stats.tenured_after, last_stats.allocated,
+                        last_stats.deleted_nursery);
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true).append(true).open(format!("{log_stem}.snap"))
+                    { let _ = f.write_all(block.as_bytes()); }
+                    format!("OK snap step={step} val={v:.4}\n")
+                }
+                crate::ctl::Cmd::FlushTrace => {
+                    let n = trace.flush();
+                    format!("OK trace n={n}\n")
+                }
+                crate::ctl::Cmd::Quit => {
+                    quit_requested = true;
+                    format!("OK quit-after step={step}\n")
+                }
+            });
+        }
+        if quit_requested {
+            trace.flush();
+            println!("# ctl: graceful quit at step {step}");
+            break;
+        }
+
+        if check_every > 0 && step > warmup_steps && (step - warmup_steps) % check_every == 0 {
+            // Directive spec:
+            //   1) run generational collection + regrowth,
+            //   2) compute cur_density from POST-EVENT counts,
+            //   3) compute next ratio_set from that post-event density,
+            //   4) INSTALL that exact ratio_set and log the installed value.
+            if arm == "g8" {
+                match m.install_g8_path_admissions(g8_tile, g8_paths,
+                    g8_resistance_dims, g8_leverage_tiles, g8_conductance_span,
+                    &g8_solver, g8_ac_k, &mut rng) {
+                    Ok(s) => println!("G8 step={} solver={} ac_k={} nodes={} edges={} paths={} path_tiles={} leverage_tiles={} clipped_edges={} factor_ms={:.1} factor_steps={} cg_it={} sketch_it={} relres={:.3e} reverse={:.3e}",
+                        step, g8_solver, g8_ac_k, s.nodes, s.edges, s.paths, s.selected_projection_tiles,
+                        s.selected_leverage_tiles, s.clipped_conductance_edges,
+                        s.factor_milliseconds, s.factor_steps,
+                        s.solve_iterations, s.sketch_solve_iterations,
+                        s.relative_residual, s.reverse_current_fraction),
+                    Err(e) => println!("G8 step={} ERROR={}", step, e),
+                }
+            }
+            let stats = if matches!(arm.as_str(), "g6" | "g8") {
+                m.cml_collect_generational_g3(
+                    theta_dead, keep_eps, q_nursery, q_young, q_tenured,
+                    4u16, young_demote_after, tenured_demote_after,
+                    cap_del_frac, cap_demy_frac, cap_demt_frac,
+                    g6_evac, guided, &mut rng)
+            } else if arm == "g5" {
+                m.cml_collect_generational_g3(
+                    theta_dead, keep_eps, q_nursery, q_young, q_tenured,
+                    4u16, young_demote_after, tenured_demote_after,
+                    cap_del_frac, cap_demy_frac, cap_demt_frac,
+                    g5_reap, guided, &mut rng)
+            } else if arm == "g4" {
+                m.cml_collect_generational_g3(
+                    theta_dead, keep_eps, q_nursery, q_young, q_tenured,
+                    4u16, young_demote_after, tenured_demote_after,
+                    cap_del_frac, cap_demy_frac, cap_demt_frac,
+                    g4_deficit, guided, &mut rng)
+            } else if arm == "g3" {
+                m.cml_collect_generational_g3(
+                    theta_dead, keep_eps, q_nursery, q_young, q_tenured,
+                    4u16, young_demote_after, tenured_demote_after,
+                    cap_del_frac, cap_demy_frac, cap_demt_frac,
+                    g3_elastic, guided, &mut rng)
+            } else if arm == "g2" {
+                // persistence: Nursery delete after 4, Young demote after 8, Tenured demote after 16
+                m.cml_collect_generational_g2(
+                    theta_dead, keep_eps, q_nursery, q_young, q_tenured,
+                    4u16, young_demote_after, tenured_demote_after,
+                    cap_del_frac, cap_demy_frac, cap_demt_frac,
+                    regrow_fraction, guided, &mut rng)
+            } else {
+                m.cml_collect_generational(
+                    theta_dead, cold_v,
+                    nursery_promote_after, young_promote_after,
+                    young_demote_after,    tenured_demote_after,
+                    regrow_fraction, guided, &mut rng)
+            };
+            last_stats = stats;
+            cur_density = stats.live_after as f32 / stats.ambient as f32;
+            installed_ratio_set = base_ratio
+                * (cur_density / target_density).clamp(0.25, 4.0).powf(density_exp);
+            ctrl.set_target_ratio(installed_ratio_set);
+            ctrl.reset_observation_ema();
+
+            // Structural event line — prefixed for parsers.
+            println!("GC step={} live={} density={:.4} nursery={} young={} tenured={} \
+                      alloc={} delete_n={} reap={} cond={} pardon={} n2y={} y2t={} y2n={} t2y={}",
+                step, stats.live_after, cur_density,
+                stats.nursery_after, stats.young_after, stats.tenured_after,
+                stats.allocated, stats.deleted_nursery, stats.reaped, stats.condemned_marked, stats.pardoned,
+                stats.promoted_nursery_to_young, stats.promoted_young_to_tenured,
+                stats.demoted_young_to_nursery, stats.demoted_tenured_to_young);
+
+            // Gate telemetry — instrument-before-tune. Shows WHICH retirement gate is
+            // stuck: mag_cold (|w|<theta), contrib_cold (√v̂<cold_v), both (the AND that
+            // nursery deletion needs). Per generation N/Y/T. maxcold* = highest cold_checks
+            // bucket that any coord of that generation reached this collection (persistence).
+            let g = &stats;
+            let maxcold = |gen: usize| -> usize {
+                (0..crate::sparse::COLD_BUCKETS).rev()
+                    .find(|&b| g.cold_hist[gen][b] > 0).unwrap_or(0)
+            };
+            println!("GATE step={} \
+                      magcold_NYT={},{},{} contribcold_NYT={},{},{} both_NYT={},{},{} \
+                      maxcold_NYT={},{},{} \
+                      elig_delN={} elig_demY={} elig_promY={} elig_demT={}",
+                step,
+                g.gate_mag_cold[0], g.gate_mag_cold[1], g.gate_mag_cold[2],
+                g.gate_contrib_cold[0], g.gate_contrib_cold[1], g.gate_contrib_cold[2],
+                g.gate_both_cold[0], g.gate_both_cold[1], g.gate_both_cold[2],
+                maxcold(0), maxcold(1), maxcold(2),
+                g.eligible_delete_nursery, g.eligible_demote_young,
+                g.eligible_promote_young, g.eligible_demote_tenured);
+
+            if matches!(arm.as_str(), "g2" | "g3" | "g4" | "g5" | "g6" | "g8") {
+                // keep-score quantiles by generation (mean across matrices), and the
+                // eligible-vs-retired-under-cap audit (plots #4 and #6).
+                let nm = g.n_matrices.max(1) as f32;
+                let q = |gen: usize| -> [f32; 5] {
+                    let r = g.keepq_by_gen[gen];
+                    [r[0]/nm, r[1]/nm, r[2]/nm, r[3]/nm, r[4]/nm]
+                };
+                let (qn, qy, qt) = (q(0), q(1), q(2));
+                println!("KEEPQ step={} \
+                          N_p01p05p10medp90={:.3e},{:.3e},{:.3e},{:.3e},{:.3e} \
+                          Y_p01p05p10medp90={:.3e},{:.3e},{:.3e},{:.3e},{:.3e} \
+                          T_p01p05p10medp90={:.3e},{:.3e},{:.3e},{:.3e},{:.3e}",
+                    step, qn[0],qn[1],qn[2],qn[3],qn[4],
+                    qy[0],qy[1],qy[2],qy[3],qy[4], qt[0],qt[1],qt[2],qt[3],qt[4]);
+                println!("CAP step={} eligN={} retN={} eligY={} retY={} eligT={} retT={}",
+                    step, g.eligible_delete_nursery, g.deleted_nursery,
+                    g.eligible_demote_young, g.demoted_young_to_nursery,
+                    g.eligible_demote_tenured, g.demoted_tenured_to_young);
+            }
+            if matches!(arm.as_str(), "g3" | "g4" | "g5" | "g6" | "g8") {
+                // elastic flow telemetry: density error, pressure, scales, admission budget.
+                let nm = g.n_matrices.max(1) as f64;
+                let retired = g.deleted_nursery;
+                let net_delta = g.allocated as i64 - retired as i64;
+                println!("FLOW step={} density_err={:.4} pressure={:.4} adm_scale={:.4} \
+                          ret_scale={:.4} eligible_retire={} actual_retire={} \
+                          requested_alloc={} actual_alloc={} net_delta={}",
+                    step, g.density_err/nm, g.pressure/nm, g.adm_scale/nm, g.ret_scale/nm,
+                    g.eligible_delete_nursery, retired,
+                    g.requested_alloc, g.allocated, net_delta);
+            }
+        }
+
+        if ckpt_every > 0 && step % ckpt_every == 0 {
+            trace.flush();
+            let tmp = format!("{ckpt_path}.tmp");
+            {
+                let mut wtr = std::io::BufWriter::new(std::fs::File::create(&tmp).unwrap());
+                m.save_ckpt(&mut wtr);
+                // provenance: sentinel + length-prefixed code version string. The
+                // sentinel lets the loader distinguish this from legacy (step-first)
+                // loop-state layouts unambiguously — a step count can never collide.
+                crate::ckpt::wsc(&mut wtr, 0xC0DE_5161_C0DE_5161u64);
+                let cv = env!("CODE_VERSION").as_bytes();
+                crate::ckpt::wsc(&mut wtr, cv.len() as u64);
+                use std::io::Write as _; wtr.write_all(cv).unwrap();
+                use crate::ckpt::wsc;
+                wsc(&mut wtr, step as u64);
+                wsc(&mut wtr, pos.state());
+                wsc(&mut wtr, rng.state());
+                let cs = ctrl.ckpt_state();
+                for x in [cs.0, cs.1, cs.2, cs.3, installed_ratio_set] {
+                    wsc(&mut wtr, x.to_bits() as u64);
+                }
+                wsc(&mut wtr, run_l.to_bits());
+                let sp = rng.spare_state();
+                wsc(&mut wtr, sp.0); wsc(&mut wtr, sp.1 as u64);
+            }
+            // rotate: keep one previous generation so a recycle mid-write or a corrupt
+            // latest never loses everything.
+            let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
+            std::fs::rename(&tmp, &ckpt_path).unwrap();
+            let _ = std::fs::write(format!("{ckpt_path}.meta"), format!(
+                "step={}\ncode={}\narm={}\nseed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={}\n\
+                 corpus_sha256={}\nwall_s={:.1}\n",
+                step, env!("CODE_VERSION"), arm, seed, m.cfg.d_model, m.cfg.n_layer,
+                m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
+                corpus_sha, t0.elapsed().as_secs_f32()));
+        }
+
+        if step % 50 == 0 || step == steps {
+            // deterministic val: fixed 8 windows, no per-step RNG draw
+            let mut vl = 0.0f64;
+            for (vk, vg) in val_windows.iter() {
+                vl += (m.loss_and_grad(vk, vg, false) / t as f32) as f64;
+            }
+            vl /= val_windows.len() as f64;
+            // generation fractions from last collection (or zeros if no collection yet)
+            let live = last_stats.live_after.max(1) as f32;
+            let (nf, yf, tf) = (
+                100.0 * last_stats.nursery_after as f32 / live,
+                100.0 * last_stats.young_after   as f32 / live,
+                100.0 * last_stats.tenured_after as f32 / live,
+            );
+            println!("{}\t{:.4}\t{:.4}\t{:.2}\t{:.2e}\t{:.2e}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                step, run_l / run_n.max(1) as f64, vl,
+                100.0 * cur_density, ctrl.lambda(), installed_ratio_set,
+                nf, yf, tf, t0.elapsed().as_secs_f32());
+            run_l = 0.0;
+            run_n = 0;
+        }
+    }
+    let (nz, tot) = m.density();
+    trace.flush();
+    println!("# FINAL density {:.5}% ({} / {})  target {:.5}%  lambda {:.2e}",
+             100.0 * nz as f32 / tot as f32, nz, tot, 100.0 * target_density, ctrl.lambda());
+    m.perf_report();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_query_hand_adjoint_matches_finite_difference() {
+        let cfg = Cfg {
+            d_model: 32,
+            n_layer: 1,
+            n_head: 4,
+            n_kv_head: 2,
+            d_head: 8,
+            d_ff: 64,
+            seq_len: 4,
+            vocab: 256,
+            live: 9_216,
+            rank: 0,
+            structured: false,
+            rope_theta: 10_000.0,
+            gemma4: false,
+            perf_events: false,
+        };
+        let mut rng = Rng::new(11);
+        let mut model = Model::new(cfg, 11, 16, &mut rng);
+        let tokens = [1usize, 2, 3, 4];
+        let targets = [2usize, 3, 4, 5];
+        model.zero_grad();
+        model.loss_and_grad(&tokens, &targets, true);
+        let eps = 1.0e-2f32;
+        for &index in &[32usize, 65, 99, 160] {
+            let analytic = model.emb_grad(index);
+            let saved = *model.emb_at(index);
+            *model.emb_at(index) = saved + eps;
+            let plus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved - eps;
+            let minus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved;
+            let numeric = (plus - minus) / (2.0 * eps);
+            let relative = (analytic - numeric).abs()
+                / (analytic.abs() + numeric.abs() + 1.0e-6);
+            assert!(relative < 2.0e-2,
+                    "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}");
+        }
+    }
+
+    fn dummy_gemma_cfg() -> Cfg {
+        Cfg { d_model: 5_376, n_layer: 60, n_head: 32, n_kv_head: 16,
+            d_head: 256, d_ff: 21_504, seq_len: 8, vocab: 256, live: 10_000_000,
+            rank: 0, structured: false, rope_theta: 10_000.0, gemma4: true,
+            perf_events: false }
+    }
+
+    #[test]
+    fn gemma4_layer_schedule_and_projection_semantics_match_config() {
+        let cfg = dummy_gemma_cfg();
+        for layer in 0..60 {
+            let s = layer_spec(&cfg, layer);
+            if (layer + 1) % 6 == 0 {
+                assert_eq!((s.d_head, s.n_kv_head, s.rotary_dim), (512, 4, 128));
+                assert!(s.shared_kv_projection && s.window.is_none());
+            } else {
+                assert_eq!((s.d_head, s.n_kv_head, s.rotary_dim), (256, 16, 256));
+                assert!(!s.shared_kv_projection && s.window == Some(1_024));
+            }
+        }
+    }
+
+    #[test]
+    fn proportional_rope_rotates_prefix_and_leaves_suffix_exactly_untouched() {
+        let spec = layer_spec(&dummy_gemma_cfg(), 5);
+        let mut x: Vec<f32> = (0..spec.d_head).map(|i| i as f32 * 0.01 - 1.0).collect();
+        let original = x.clone();
+        Model::rope(&mut x, 7, spec);
+        assert_ne!(&x[..spec.rotary_dim], &original[..spec.rotary_dim]);
+        assert_eq!(&x[spec.rotary_dim..], &original[spec.rotary_dim..]);
+        Model::rope_bwd(&mut x, 7, spec);
+        for (a, b) in x.iter().zip(original) { assert!((a - b).abs() < 2.0e-6); }
+    }
+
+    #[test]
+    fn g8_builds_and_samples_complete_model_wide_paths() {
+        let cfg = Cfg { d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2,
+            d_head: 8, d_ff: 64, seq_len: 2, vocab: 256, live: 2_000,
+            rank: 0, structured: true, rope_theta: 10_000.0, gemma4: false,
+            perf_events: false };
+        let mut rng = Rng::new(0x6838);
+        let mut model = Model::new(cfg, 0x6838, 16, &mut rng);
+        model.zero_grad();
+        model.loss_and_grad(&[1, 2], &[2, 3], true);
+        model.mb_accum(); model.mb_finalize(1.0);
+        let stats = model.install_g8_path_admissions(4, 64, 3, 2, 4.0,
+            "ac2", 2, &mut rng).unwrap();
+        assert_eq!(stats.paths, 64);
+        assert!(stats.nodes > 5 * ceil_tiles(cfg.d_model, 4));
+        assert!(stats.selected_projection_tiles > 0);
+        assert!(stats.selected_leverage_tiles > 0);
+        assert!(stats.relative_residual <= 1.0e-6);
+    }
+}

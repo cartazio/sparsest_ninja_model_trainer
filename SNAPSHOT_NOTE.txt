@@ -1,0 +1,15 @@
+Nightroad source checkpoint.
+
+The exact Git commit and clean/dirty state are recorded by the enclosing artifact
+MANIFEST. The executable also embeds CODE_VERSION, and every run prints both that
+identifier and its arm identifier.
+
+Current executable model: official 60-layer Gemma 4 31B-shaped text body with 410
+sparse projection maps and 29,286,727,680 ambient body coordinates. Embeddings and
+normalization vectors remain dense and are outside the sparse-body budget.
+
+Implemented arm family: G1--G8. G8 constructs a model-wide tiled functional graph,
+solves electrical terminal demand, samples complete causal paths, estimates effective
+resistance with a Johnson--Lindenstrauss sketch, admits path and leverage tiles, then
+uses G6 overlap/settle/transfer/reap dynamics. The artifact MANIFEST names every arm
+run included in the checkpoint; no long 20M-active G8 trajectory is claimed.

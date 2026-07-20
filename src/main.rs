@@ -1,0 +1,236 @@
+//! sparse_cml — never-materialise sparse CML1 byte-LM, bare-metal Rust.
+//! W = U Vᵀ + S per layer (low-rank escape backbone + contribution-guided sparse spikes),
+//! AD written as explicit split/merge duals (see layer.rs / AD_AS_DUALITY.md).
+
+mod autodiff;
+mod control;
+mod ctl;
+mod tiled;
+mod ckpt;
+mod keccak;
+mod layer;
+mod layout;
+mod lowrank;
+mod sparse;
+mod transformer;
+
+pub use sparse_cml::{budget, electrical, perf, rng};
+
+use ckpt::{rf32, rsc, wf32, wsc};
+use layer::{embed_gather, relu, relu_bwd, Layer};
+use rng::Rng;
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::time::Instant;
+
+const V: usize = 256;
+
+struct Cfg {
+    t: usize, de: usize, h: u32,
+    live1: usize, live2: usize, rank: usize,
+    lr: f32, steps: usize, churn_every: usize, regrow: usize,
+    lam: f32, seed: u64, guided: bool,
+    stride: usize,
+    structured: bool,
+}
+
+/// In-place Fisher–Yates shuffle (for sans-replacement epoch sampling).
+fn shuffle(v: &mut [u32], rng: &mut Rng) {
+    for i in (1..v.len()).rev() {
+        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+        v.swap(i, j);
+    }
+}
+
+fn softmax_ce(logits: &mut [f32], target: usize) -> f32 {
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut s = 0.0f32;
+    for l in logits.iter() { s += (l - mx).exp(); }
+    let logz = mx + s.ln();
+    let loss = logz - logits[target];
+    for l in logits.iter_mut() { *l = (*l - logz).exp(); }
+    loss
+}
+
+/// The ONE forward. Used by train and val alike, so no branch (low-rank/sparse) can be
+/// present in one path and missing in the other. Returns the intermediates the adjoint needs.
+fn forward(l1: &mut Layer, l2: &mut Layer, emb: &[f32], ctx: &[u8], cfg: &Cfg)
+    -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let x = embed_gather(emb, ctx, cfg.de);        // gather (dup)
+    let hpre = l1.forward(&x, cfg.h as usize);     // MERGE: UVᵀx + Sx
+    let h = relu(&hpre);
+    let logits = l2.forward(&h, V);                // MERGE
+    (x, hpre, h, logits)
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let gf = |k: &str, d: f32| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
+    let gi = |k: &str, d: i64| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
+    let gs = |k: &str, d: &str| a.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()).unwrap_or_else(|| d.to_string());
+    let data_path = gs("--data", "corpus.bin");
+    if gi("--exactcheck", 0) != 0 {
+        let mut worst = 0.0f32;
+        for s in 0..8 { let e = autodiff::check_layer(s); println!("seed {} worst rel err {:.3e}", s, e); worst = worst.max(e); }
+        println!("EXACT reverse-mode AD vs hand grads: worst {:.3e}  ({})",
+                 worst, if worst < 1e-4 { "PASS — finite diff retired" } else { "FAIL" });
+        return;
+    }
+    if gi("--transformer", 0) != 0 {
+        let data = std::fs::read(&data_path).unwrap_or_else(|_| panic!("{} missing", data_path));
+        transformer::run(&data, gi("--seed", 0) as u64, gi("--steps", 2000) as usize, gi("--structured", 0) != 0);
+        return;
+    }
+    let cfg = Cfg {
+        t: gi("--t", 8) as usize, de: gi("--de", 24) as usize, h: gi("--h", 8192) as u32,
+        live1: gi("--live1", 60000) as usize, live2: gi("--live2", 60000) as usize,
+        rank: gi("--rank", 16) as usize, lr: gf("--lr", 3e-3), steps: gi("--steps", 3000) as usize,
+        churn_every: gi("--churn_every", 50) as usize, regrow: gi("--regrow", 4000) as usize,
+        lam: gf("--lam", 1e-3), seed: gi("--seed", 0) as u64, guided: gi("--guided", 1) != 0,
+        stride: gi("--stride", 1) as usize,
+        structured: gi("--structured", 0) != 0,
+    };
+    let din = cfg.t * cfg.de;
+    let ambient = cfg.h as u64 * din as u64 + V as u64 * cfg.h as u64;
+
+    let data = std::fs::read(&data_path).unwrap_or_else(|_| panic!("{} missing", data_path));
+    let n_train = (data.len() as f64 * 0.95) as usize;
+    // sans-replacement epoch sampling: shuffled pool of train start positions
+    let mut starts: Vec<u32> = (0..(n_train - cfg.t - 1)).step_by(cfg.stride.max(1))
+        .map(|x| x as u32).collect();
+    let epoch_len = starts.len();
+
+    let mut rng = Rng::new(cfg.seed);
+    let mut emb: Vec<f32> = (0..V * cfg.de).map(|_| rng.next_normal() * 0.02).collect();
+    let mut emb_m = vec![0f32; V * cfg.de];
+    let mut emb_v = vec![0f32; V * cfg.de];
+
+    let std1 = 0.02 / (cfg.live1 as f32 / (cfg.h as f32 * din as f32)).max(1e-9).sqrt();
+    let std2 = 0.02 / (cfg.live2 as f32 / (V as f32 * cfg.h as f32)).max(1e-9).sqrt();
+    let mut l1 = Layer::new(cfg.h, din as u32, cfg.live1, cfg.rank, std1, cfg.structured, &mut rng);
+    let mut l2 = Layer::new(V as u32, cfg.h, cfg.live2, cfg.rank, std2, cfg.structured, &mut rng);
+
+    let live = || cfg.live1 + cfg.live2;
+    println!("# sparse_cml  ambient {:.3e}  live {}  ({:.1} bps, {:.1}x)  rank {}",
+             ambient as f64, live(), 1e4 * live() as f64 / ambient as f64,
+             ambient as f64 / live() as f64, cfg.rank);
+    println!("step\twall\ttask\tval\tlive\tbps");
+
+    let ckpt_path = gs("--ckpt", "");
+    let ckpt_every = gi("--ckpt_every", 2000) as usize;
+    let mut dpos = Rng::new(cfg.seed ^ 0xDA7A);
+    let mut shuf = Rng::new(cfg.seed ^ 0x5EED);
+    let mut shuf_epoch_state = shuf.state(); // shuf state BEFORE the current epoch's shuffle
+    shuffle(&mut starts, &mut shuf);
+    let mut cursor = 0usize;
+    let mut epoch = 0u32;
+    let mut start_step = 0usize;
+
+    // resume: reproduce the exact sampler permutation from the saved epoch RNG state
+    if !ckpt_path.is_empty() && std::path::Path::new(&ckpt_path).exists() {
+        let mut f = BufReader::new(File::open(&ckpt_path).unwrap());
+        start_step = rsc(&mut f) as usize;
+        epoch = rsc(&mut f) as u32;
+        cursor = rsc(&mut f) as usize;
+        shuf_epoch_state = rsc(&mut f);
+        dpos.set_state(rsc(&mut f));
+        rng.set_state(rsc(&mut f));
+        emb = rf32(&mut f); emb_m = rf32(&mut f); emb_v = rf32(&mut f);
+        l1.load_into(&mut f); l2.load_into(&mut f);
+        shuf.set_state(shuf_epoch_state);
+        shuffle(&mut starts, &mut shuf);      // regenerate current-epoch permutation exactly
+        eprintln!("# resumed from {} at step {} epoch {}", ckpt_path, start_step, epoch);
+    }
+
+    let save = |step: usize, epoch: u32, cursor: usize, shuf_epoch_state: u64,
+                dpos: &Rng, rng: &Rng, emb: &[f32], emb_m: &[f32], emb_v: &[f32],
+                l1: &Layer, l2: &Layer, path: &str| {
+        let tmp = format!("{}.tmp", path);
+        {
+            let mut w = BufWriter::new(File::create(&tmp).unwrap());
+            wsc(&mut w, step as u64); wsc(&mut w, epoch as u64); wsc(&mut w, cursor as u64);
+            wsc(&mut w, shuf_epoch_state); wsc(&mut w, dpos.state()); wsc(&mut w, rng.state());
+            wf32(&mut w, emb); wf32(&mut w, emb_m); wf32(&mut w, emb_v);
+            l1.save(&mut w); l2.save(&mut w);
+        }
+        std::fs::rename(&tmp, path).unwrap();   // atomic
+    };
+
+    println!("# corpus {} ({:.2}M bytes)  epoch = {} windows (stride {})",
+             data_path, data.len() as f64 / 1e6, epoch_len, cfg.stride);
+    let t0 = Instant::now();
+    let (b1, b2, ae) = (0.9f32, 0.999f32, 1e-8f32);
+    let mut run_task = 0.0f64;
+
+    for step in (start_step + 1)..=cfg.steps {
+        // sans-replacement draw; reshuffle at epoch boundary
+        if cursor >= starts.len() {
+            shuf_epoch_state = shuf.state();
+            shuffle(&mut starts, &mut shuf); cursor = 0; epoch += 1;
+        }
+        let s = starts[cursor] as usize; cursor += 1;
+        let ctx = &data[s..s + cfg.t];
+        let target = data[s + cfg.t] as usize;
+
+        let (x, hpre, h, mut logits) = forward(&mut l1, &mut l2, &emb, ctx, &cfg);
+        let task = softmax_ce(&mut logits, target); // -> probs
+        run_task += task as f64;
+
+        // ---- adjoint: split/merge duals ----
+        let mut dlogits = logits;
+        dlogits[target] -= 1.0;
+        let mut dh = l2.backward(&h, &dlogits, cfg.h as usize); // dual of MERGE
+        relu_bwd(&mut dh, &hpre);
+        let dx = l1.backward(&x, &dh, din);
+
+        // CML1 penalty gradient into the sparse parts before Adam. G1: uniform pressure
+        // (nursery = young = tenured = 1.0) on this MLP path — nothing generational here.
+        let uniform = sparse::GenerationPressure { nursery: 1.0, young: 1.0, tenured: 1.0 };
+        l1.s.add_penalty_grad(cfg.lam, uniform, 1e-4, 1e3, 1e-4, 1.0, 0.0);
+        l2.s.add_penalty_grad(cfg.lam, uniform, 1e-4, 1e3, 1e-4, 1.0, 0.0);
+        l1.s.write_ring(); l2.s.write_ring();
+
+        let t = step as i32;
+        l1.adam(cfg.lr, b1, b2, ae, t);
+        l2.adam(cfg.lr, b1, b2, ae, t);
+
+        // embed scatter-merge (dual of gather) + Adam on touched rows
+        for t_ in 0..cfg.t {
+            let e = ctx[t_] as usize * cfg.de;
+            for j in 0..cfg.de {
+                let g = dx[t_ * cfg.de + j];
+                emb_m[e + j] = b1 * emb_m[e + j] + (1.0 - b1) * g;
+                emb_v[e + j] = b2 * emb_v[e + j] + (1.0 - b2) * g * g;
+                emb[e + j] -= cfg.lr * (emb_m[e + j] / (1.0 - b1.powi(t)))
+                    / ((emb_v[e + j] / (1.0 - b2.powi(t))).sqrt() + ae);
+            }
+        }
+
+        if step % cfg.churn_every == 0 {
+            l1.s.regrow_prune(cfg.live1, cfg.regrow, 1e-4, cfg.guided, &mut rng);
+            l2.s.regrow_prune(cfg.live2, cfg.regrow, 1e-4, cfg.guided, &mut rng);
+        }
+
+        if !ckpt_path.is_empty() && (step % ckpt_every == 0 || step == cfg.steps) {
+            save(step, epoch, cursor, shuf_epoch_state, &dpos, &rng,
+                 &emb, &emb_m, &emb_v, &l1, &l2, &ckpt_path);
+        }
+
+        if step % 200 == 0 || step == cfg.steps {
+            let mut vl = 0.0f64;
+            let nb = 32;
+            for _ in 0..nb {
+                let vs = n_train + (dpos.next_u64() as usize) % (data.len() - n_train - cfg.t - 1);
+                let vctx = &data[vs..vs + cfg.t];
+                let vt = data[vs + cfg.t] as usize;
+                let (_, _, _, mut lg) = forward(&mut l1, &mut l2, &emb, vctx, &cfg); // SAME forward
+                vl += softmax_ce(&mut lg, vt) as f64;
+            }
+            println!("{}\t{:.1}\t{:.4}\t{:.4}\t{}\t{:.1}",
+                     step, t0.elapsed().as_secs_f32(), run_task / 200.0, vl / nb as f64,
+                     live(), 1e4 * live() as f64 / ambient as f64);
+            run_task = 0.0;
+        }
+    }
+    println!("# done {:.1}s", t0.elapsed().as_secs_f32());
+}

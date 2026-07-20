@@ -1,0 +1,15 @@
+/target/
+/target-*/
+/*.ckpt
+/*.ckpt.meta
+/*.ckpt.prev
+/*.log
+/*.snap
+/*.trace
+/*.trace.meta
+/*.sock
+/.run/
+/output/
+/data/
+/.corpus-cache/
+/tmp/
