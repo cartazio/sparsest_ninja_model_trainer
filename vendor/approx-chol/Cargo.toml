@@ -26,22 +26,6 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 proptest = "1.6"
 serde_json = "1"
 
-[[bench]]
-name = "factorization"
-harness = false
-
-[[bench]]
-name = "sampling"
-harness = false
-
-[[bench]]
-name = "smoke"
-harness = false
-
-[[bench]]
-name = "solve"
-harness = false
-
-[[bench]]
-name = "conversion"
-harness = false
+# The upstream benchmark sources are not included in this vendored snapshot.
+# Do not declare dangling explicit bench targets: Cargo validates them even
+# when approx-chol is consumed only as a library dependency.

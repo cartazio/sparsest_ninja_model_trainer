@@ -1,0 +1,9 @@
+[package]
+name = "numerical-layout"
+version = "0.1.0"
+edition = "2021"
+authors = ["Carter Schonwald <carter@cstheory.net>"]
+description = "Address-centric, compositional layouts for NightRoad ML experiments"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
