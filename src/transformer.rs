@@ -3,7 +3,7 @@
 //! Block (pre-norm): a = x + Attn(RMSNorm(x)); y = a + SwiGLU(RMSNorm(a)).
 //! RoPE on q,k. Tied embedding (input gather + output projection). Verified by finite-diff.
 
-use crate::layer::Layer;
+use crate::layer::{Layer, SequenceKernel};
 use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +21,7 @@ pub struct Cfg {
     pub gemma4: bool,
     pub perf_events: bool,
     pub attention_impl: AttentionImpl,
+    pub sequence_kernel: SequenceKernel,
 }
 
 fn silu(z: f32) -> f32 { z / (1.0 + (-z).exp()) }
@@ -478,14 +479,25 @@ impl Model {
             self.perf.start("linear_fwd");
             for t in 0..t_len {
                 let (xn, r) = self.blocks[bi].n1.forward(&h[t]);
-                let mut qr = vec![0f32; hd];
-                let mut kr = vec![0f32; kv_hd];
-                self.blocks[bi].wq.s.forward_add(&xn, &mut qr); self.blocks[bi].wq.lr.forward_add(&xn, &mut qr);
-                self.blocks[bi].wk.s.forward_add(&xn, &mut kr); self.blocks[bi].wk.lr.forward_add(&xn, &mut kr);
-                let mut vr = if spec.shared_kv_projection { kr.clone() } else { vec![0f32; kv_hd] };
-                if let Some(wv) = self.blocks[bi].wv.as_mut() {
-                    wv.s.forward_add(&xn, &mut vr); wv.lr.forward_add(&xn, &mut vr);
-                }
+                xn1.push(xn);
+                r1.push(r);
+            }
+            let mut q_projection = self.blocks[bi].wq.forward_sequence(
+                &xn1, hd, self.cfg.sequence_kernel,
+            );
+            let mut k_projection = self.blocks[bi].wk.forward_sequence(
+                &xn1, kv_hd, self.cfg.sequence_kernel,
+            );
+            let mut v_projection = if spec.shared_kv_projection {
+                k_projection.clone()
+            } else {
+                self.blocks[bi].wv.as_mut().expect("mini/sliding V projection")
+                    .forward_sequence(&xn1, kv_hd, self.cfg.sequence_kernel)
+            };
+            for t in 0..t_len {
+                let qr = std::mem::take(&mut q_projection[t]);
+                let kr = std::mem::take(&mut k_projection[t]);
+                let vr = std::mem::take(&mut v_projection[t]);
                 // Gemma needs both raw projections and normalized/rotated values for
                 // its adjoint. Mini has no q/k normalization, so transfer ownership
                 // directly instead of cloning three model-width vectors per token.
@@ -508,7 +520,6 @@ impl Model {
                     (qr, kr, vr, None, Vec::new(), Vec::new(), Vec::new())
                 };
                 Self::rope(&mut qt, t, spec); Self::rope(&mut kt, t, spec);
-                xn1.push(xn); r1.push(r);
                 if let Some((qr, kr, vr)) = raw {
                     q_raw.push(qr); k_raw.push(kr); v_raw.push(vr);
                 }
@@ -522,9 +533,58 @@ impl Model {
                 .then(|| vec![vec![vec![]; t_len]; nh]);
             let mut lse = vec![vec![0.0f32; t_len]; nh];
             let mut ah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len]; // concat heads output (pre wo)
+            let mut accelerated_panels = (p.is_some() && crate::dense_kernels::accelerated()).then(|| (
+                crate::dense_kernels::HeadPanel::from_token_rows(&q, nh, dhd),
+                crate::dense_kernels::HeadPanel::from_token_rows(&k, spec.n_kv_head, dhd),
+                crate::dense_kernels::HeadPanel::from_token_rows(&v, spec.n_kv_head, dhd),
+                crate::dense_kernels::HeadPanel::zeros(nh, t_len, dhd),
+            ));
             for head in 0..nh {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
+                if let Some((q_panel, k_panel, v_panel, output_panel)) = accelerated_panels.as_mut() {
+                    let kv_head = head / heads_per_kv;
+                    let mut probability = vec![0.0f32; t_len * t_len];
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::No,
+                        crate::dense_kernels::Transpose::Yes,
+                        t_len,
+                        t_len,
+                        dhd,
+                        scale,
+                        q_panel.head(head),
+                        k_panel.head(kv_head),
+                        0.0,
+                        &mut probability,
+                    );
+                    let materialized = p.as_mut().expect("accelerated path requires materialized attention");
+                    for i in 0..t_len {
+                        let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                        let row = &mut probability[i * t_len..(i + 1) * t_len];
+                        let mx = row[first..=i].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sc: Vec<f32> = row[first..=i]
+                            .iter().map(|score| (*score - mx).exp()).collect();
+                        let den: f32 = sc.iter().sum();
+                        lse[head][i] = mx + den.ln();
+                        for value in &mut sc { *value /= den; }
+                        row.fill(0.0);
+                        row[first..=i].copy_from_slice(&sc);
+                        materialized[head][i] = sc;
+                    }
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::No,
+                        crate::dense_kernels::Transpose::No,
+                        t_len,
+                        dhd,
+                        t_len,
+                        1.0,
+                        &probability,
+                        v_panel.head(kv_head),
+                        0.0,
+                        output_panel.head_mut(head),
+                    );
+                    continue;
+                }
                 for i in 0..t_len {
                     let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
                     if let Some(materialized) = p.as_mut() {
@@ -565,6 +625,9 @@ impl Model {
                         lse[head][i] = mx + den.ln();
                     }
                 }
+            }
+            if let Some((_, _, _, output_panel)) = accelerated_panels {
+                output_panel.write_token_rows(&mut ah);
             }
             if let Some(ref probe) = active_attention_probe {
                 if probe.layer.is_none() || probe.layer == Some(bi) {
@@ -707,9 +770,10 @@ impl Model {
             let mut r_post_attn = Vec::with_capacity(t_len);
             let mut attn_out: Vec<Vec<f32>> = Vec::with_capacity(t_len);
             self.perf.start("linear_fwd");
-            for t in 0..t_len {
-                let mut o = vec![0f32; d];
-                self.blocks[bi].wo.s.forward_add(&ah[t], &mut o); self.blocks[bi].wo.lr.forward_add(&ah[t], &mut o);
+            let projected_attention = self.blocks[bi].wo.forward_sequence(
+                &ah, d, self.cfg.sequence_kernel,
+            );
+            for o in projected_attention {
                 if self.cfg.gemma4 {
                     let (z, r) = self.blocks[bi].post_attn.forward(&o);
                     attn_raw.push(o); r_post_attn.push(r); attn_out.push(z);
@@ -722,7 +786,6 @@ impl Model {
 
             // --- FFN (SwiGLU) ---
             let (mut xn2, mut r2) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
-            let (mut gs, mut us) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
             let mut ff_raw = Vec::with_capacity(t_len);
             let mut r_post_ff = Vec::with_capacity(t_len);
             let mut y: Vec<Vec<f32>> = Vec::with_capacity(t_len);
@@ -730,20 +793,29 @@ impl Model {
             self.perf.start("linear_fwd");
             for t in 0..t_len {
                 let (xn, r) = self.blocks[bi].n2.forward(&a[t]);
-                let mut gt = vec![0f32; self.cfg.d_ff]; let mut ut = vec![0f32; self.cfg.d_ff];
-                self.blocks[bi].wg.s.forward_add(&xn, &mut gt); self.blocks[bi].wg.lr.forward_add(&xn, &mut gt);
-                self.blocks[bi].wu.s.forward_add(&xn, &mut ut); self.blocks[bi].wu.lr.forward_add(&xn, &mut ut);
-                let act: Vec<f32> = (0..self.cfg.d_ff).map(|i| {
+                xn2.push(xn);
+                r2.push(r);
+            }
+            let gs = self.blocks[bi].wg.forward_sequence(
+                &xn2, self.cfg.d_ff, self.cfg.sequence_kernel,
+            );
+            let us = self.blocks[bi].wu.forward_sequence(
+                &xn2, self.cfg.d_ff, self.cfg.sequence_kernel,
+            );
+            let acts: Vec<Vec<f32>> = gs.iter().zip(&us).map(|(gt, ut)| {
+                (0..self.cfg.d_ff).map(|i| {
                     (if self.cfg.gemma4 { gelu_tanh(gt[i]) } else { silu(gt[i]) }) * ut[i]
-                }).collect();
-                let mut raw = vec![0f32; d];
-                self.blocks[bi].wd.s.forward_add(&act, &mut raw); self.blocks[bi].wd.lr.forward_add(&act, &mut raw);
+                }).collect()
+            }).collect();
+            let projected_ff = self.blocks[bi].wd.forward_sequence(
+                &acts, d, self.cfg.sequence_kernel,
+            );
+            for (t, raw) in projected_ff.into_iter().enumerate() {
                 let (mut yt, rpost, raw_cache) = if self.cfg.gemma4 {
                     let (yt, rpost) = self.blocks[bi].post_ff.forward(&raw);
                     (yt, rpost, Some(raw))
                 } else { (raw, 1.0, None) };
                 for i in 0..d { yt[i] += a[t][i]; } // residual
-                xn2.push(xn); r2.push(r); gs.push(gt); us.push(ut);
                 if let Some(raw) = raw_cache { ff_raw.push(raw); }
                 r_post_ff.push(rpost); y.push(yt);
             }
@@ -829,67 +901,169 @@ impl Model {
             let heads_per_kv = nh / spec.n_kv_head;
             let scale = if self.cfg.gemma4 { 1.0 } else { 1.0 / (dhd as f32).sqrt() };
             // y = a + ffn(n2(a));  dh is grad wrt y
-            let mut da: Vec<Vec<f32>> = c.a.iter().map(|_| vec![0f32; d]).collect();
+            let mut da = dh.clone();
             self.perf.start("mlp_bwd");
-            for t in 0..t_len {
-                // residual: da += dh ; dffn_out = dh
-                for i in 0..d { da[t][i] += dh[t][i]; }
-                // wd.backward: x = act, dy = dh[t] -> d_act
-                let dff_out = if self.cfg.gemma4 {
+            let dff_out: Vec<Vec<f32>> = (0..t_len).map(|t| {
+                if self.cfg.gemma4 {
                     self.blocks[bi].post_ff.backward(&c.ff_raw[t], c.r_post_ff[t], &dh[t])
-                } else { dh[t].clone() };
-                let act: Vec<f32> = (0..self.cfg.d_ff).map(|i| {
-                    (if self.cfg.gemma4 { gelu_tanh(c.g[t][i]) } else { silu(c.g[t][i]) }) * c.u[t][i]
-                }).collect();
-                let mut d_act = vec![0f32; self.cfg.d_ff];
-                self.blocks[bi].wd.s.backward(&act, &dff_out, &mut d_act);
-                self.blocks[bi].wd.lr.backward(&act, &dff_out, &mut d_act);
+                } else {
+                    dh[t].clone()
+                }
+            }).collect();
+            let acts: Vec<Vec<f32>> = (0..t_len).map(|t| {
+                (0..self.cfg.d_ff).map(|i| {
+                    (if self.cfg.gemma4 { gelu_tanh(c.g[t][i]) } else { silu(c.g[t][i]) })
+                        * c.u[t][i]
+                }).collect()
+            }).collect();
+            let d_act = self.blocks[bi].wd.backward_sequence(
+                &acts, &dff_out, self.cfg.d_ff, self.cfg.sequence_kernel,
+            );
+            let mut dg = vec![vec![0.0f32; self.cfg.d_ff]; t_len];
+            let mut du = vec![vec![0.0f32; self.cfg.d_ff]; t_len];
+            for t in 0..t_len {
                 // swiglu: a_i = silu(g_i)*u_i
-                // `act` is dead after wd.backward and `d_act` is consumed elementwise.
-                // Reuse both buffers for dg/du instead of allocating two more d_ff vectors.
-                let mut dg = act;
-                let mut du = d_act;
                 for i in 0..self.cfg.d_ff {
                     let (act_g, dact_g) = if self.cfg.gemma4 {
                         (gelu_tanh(c.g[t][i]), dgelu_tanh(c.g[t][i]))
                     } else { (silu(c.g[t][i]), dsilu(c.g[t][i])) };
-                    let d = du[i];
-                    du[i] = d * act_g;
-                    dg[i] = d * c.u[t][i] * dact_g;
+                    du[t][i] = d_act[t][i] * act_g;
+                    dg[t][i] = d_act[t][i] * c.u[t][i] * dact_g;
                 }
-                let mut dxn2 = vec![0f32; d];
-                self.blocks[bi].wg.s.backward(&c.xn2[t], &dg, &mut dxn2);
-                self.blocks[bi].wg.lr.backward(&c.xn2[t], &dg, &mut dxn2);
-                self.blocks[bi].wu.s.backward(&c.xn2[t], &du, &mut dxn2);
-                self.blocks[bi].wu.lr.backward(&c.xn2[t], &du, &mut dxn2);
-                let dn2 = self.blocks[bi].n2.backward(&c.a[t], c.r2[t], &dxn2);
+            }
+            let mut dxn2 = self.blocks[bi].wg.backward_sequence(
+                &c.xn2, &dg, d, self.cfg.sequence_kernel,
+            );
+            let dxn2_up = self.blocks[bi].wu.backward_sequence(
+                &c.xn2, &du, d, self.cfg.sequence_kernel,
+            );
+            for t in 0..t_len {
+                for i in 0..d { dxn2[t][i] += dxn2_up[t][i]; }
+                let dn2 = self.blocks[bi].n2.backward(&c.a[t], c.r2[t], &dxn2[t]);
                 for i in 0..d { da[t][i] += dn2[i]; }
             }
             self.perf.stop("mlp_bwd");
             // a = h_in + attn(n1(h_in)); da is grad wrt a
-            let mut dh_in: Vec<Vec<f32>> = (0..t_len).map(|_| vec![0f32; d]).collect();
+            let mut dh_in = da.clone();
             // wo backward -> dah
-            let mut dah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
             self.perf.start("projection_bwd");
-            for t in 0..t_len {
-                for i in 0..d { dh_in[t][i] += da[t][i]; } // residual identity
-                let datt = if self.cfg.gemma4 {
+            let datt: Vec<Vec<f32>> = (0..t_len).map(|t| {
+                if self.cfg.gemma4 {
                     self.blocks[bi].post_attn.backward(&c.attn_raw[t], c.r_post_attn[t], &da[t])
-                } else { da[t].clone() };
-                let mut daht = vec![0f32; hd];
-                self.blocks[bi].wo.s.backward(&c.ah[t], &datt, &mut daht);
-                self.blocks[bi].wo.lr.backward(&c.ah[t], &datt, &mut daht);
-                dah[t] = daht;
-            }
+                } else {
+                    da[t].clone()
+                }
+            }).collect();
+            let dah = self.blocks[bi].wo.backward_sequence(
+                &c.ah, &datt, hd, self.cfg.sequence_kernel,
+            );
             self.perf.stop("projection_bwd");
             // attention backward -> dq,dk,dv
             let mut dq: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
             let mut dk: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
             let mut dv: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
             self.perf.start("attention_bwd");
+            let mut accelerated_panels = (c.p.is_some() && crate::dense_kernels::accelerated()).then(|| (
+                crate::dense_kernels::HeadPanel::from_token_rows(&c.q, nh, dhd),
+                crate::dense_kernels::HeadPanel::from_token_rows(&c.k, spec.n_kv_head, dhd),
+                crate::dense_kernels::HeadPanel::from_token_rows(&c.v, spec.n_kv_head, dhd),
+                crate::dense_kernels::HeadPanel::from_token_rows(&dah, nh, dhd),
+                crate::dense_kernels::HeadPanel::zeros(nh, t_len, dhd),
+                crate::dense_kernels::HeadPanel::zeros(spec.n_kv_head, t_len, dhd),
+                crate::dense_kernels::HeadPanel::zeros(spec.n_kv_head, t_len, dhd),
+            ));
             for head in 0..nh {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
+                if let Some((q_panel, k_panel, v_panel, dah_panel, dq_panel, dk_panel, dv_panel)) =
+                    accelerated_panels.as_mut()
+                {
+                    let kv_head = head / heads_per_kv;
+                    let materialized = c.p.as_ref().expect("accelerated path requires materialized attention");
+                    let mut probability = vec![0.0f32; t_len * t_len];
+                    for i in 0..t_len {
+                        let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                        probability[i * t_len + first..i * t_len + i + 1]
+                            .copy_from_slice(&materialized[head][i]);
+                    }
+
+                    let mut score_adjoint = vec![0.0f32; t_len * t_len];
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::No,
+                        crate::dense_kernels::Transpose::Yes,
+                        t_len,
+                        t_len,
+                        dhd,
+                        1.0,
+                        dah_panel.head(head),
+                        v_panel.head(kv_head),
+                        0.0,
+                        &mut score_adjoint,
+                    );
+                    for i in 0..t_len {
+                        let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                        let row_start = i * t_len;
+                        let probability_row = &probability[row_start + first..row_start + i + 1];
+                        let adjoint_row = &score_adjoint[row_start + first..row_start + i + 1];
+                        let probability_dot: f32 = probability_row.iter().zip(adjoint_row)
+                            .map(|(probability, adjoint)| probability * adjoint).sum();
+                        for column in 0..t_len {
+                            let index = row_start + column;
+                            score_adjoint[index] = if (first..=i).contains(&column) {
+                                probability[index] * (score_adjoint[index] - probability_dot) * scale
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+
+                    let mut value_adjoint = vec![0.0f32; t_len * dhd];
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::Yes,
+                        crate::dense_kernels::Transpose::No,
+                        t_len,
+                        dhd,
+                        t_len,
+                        1.0,
+                        &probability,
+                        dah_panel.head(head),
+                        0.0,
+                        &mut value_adjoint,
+                    );
+                    for (destination, source) in dv_panel.head_mut(kv_head).iter_mut().zip(value_adjoint) {
+                        *destination += source;
+                    }
+
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::No,
+                        crate::dense_kernels::Transpose::No,
+                        t_len,
+                        dhd,
+                        t_len,
+                        1.0,
+                        &score_adjoint,
+                        k_panel.head(kv_head),
+                        0.0,
+                        dq_panel.head_mut(head),
+                    );
+                    let mut key_adjoint = vec![0.0f32; t_len * dhd];
+                    crate::dense_kernels::sgemm(
+                        crate::dense_kernels::Transpose::Yes,
+                        crate::dense_kernels::Transpose::No,
+                        t_len,
+                        dhd,
+                        t_len,
+                        1.0,
+                        &score_adjoint,
+                        q_panel.head(head),
+                        0.0,
+                        &mut key_adjoint,
+                    );
+                    for (destination, source) in dk_panel.head_mut(kv_head).iter_mut().zip(key_adjoint) {
+                        *destination += source;
+                    }
+                    continue;
+                }
                 for i in 0..t_len {
                     let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
                     if let Some(materialized) = c.p.as_ref() {
@@ -942,9 +1116,17 @@ impl Model {
                     }
                 }
             }
+            if let Some((_, _, _, _, dq_panel, dk_panel, dv_panel)) = accelerated_panels {
+                dq_panel.write_token_rows(&mut dq);
+                dk_panel.write_token_rows(&mut dk);
+                dv_panel.write_token_rows(&mut dv);
+            }
             self.perf.stop("attention_bwd");
             // rope backward on dq,dk then projections
             self.perf.start("projection_bwd");
+            let mut dq_raw_rows = Vec::with_capacity(t_len);
+            let mut dk_raw_rows = Vec::with_capacity(t_len);
+            let mut dv_raw_rows = Vec::with_capacity(t_len);
             for t in 0..t_len {
                 Self::rope_bwd(&mut dq[t], t, spec); Self::rope_bwd(&mut dk[t], t, spec);
                 let (mut dq_raw, mut dk_raw, mut dv_raw) = (dq[t].clone(), dk[t].clone(), dv[t].clone());
@@ -963,21 +1145,31 @@ impl Model {
                             &c.v_raw[t][b..b + dhd], c.v_r[t][head], &dv[t][b..b + dhd]));
                     }
                 }
-                let mut dxn1 = vec![0f32; d];
-                self.blocks[bi].wq.s.backward(&c.xn1[t], &dq_raw, &mut dxn1);
-                self.blocks[bi].wq.lr.backward(&c.xn1[t], &dq_raw, &mut dxn1);
                 if spec.shared_kv_projection {
                     for i in 0..dk_raw.len() { dk_raw[i] += dv_raw[i]; }
-                    self.blocks[bi].wk.s.backward(&c.xn1[t], &dk_raw, &mut dxn1);
-                    self.blocks[bi].wk.lr.backward(&c.xn1[t], &dk_raw, &mut dxn1);
-                } else {
-                    self.blocks[bi].wk.s.backward(&c.xn1[t], &dk_raw, &mut dxn1);
-                    self.blocks[bi].wk.lr.backward(&c.xn1[t], &dk_raw, &mut dxn1);
-                    let wv = self.blocks[bi].wv.as_mut().expect("sliding/mini V projection");
-                    wv.s.backward(&c.xn1[t], &dv_raw, &mut dxn1);
-                    wv.lr.backward(&c.xn1[t], &dv_raw, &mut dxn1);
                 }
-                let dn1 = self.blocks[bi].n1.backward(&c.hin[t], c.r1[t], &dxn1);
+                dq_raw_rows.push(dq_raw);
+                dk_raw_rows.push(dk_raw);
+                dv_raw_rows.push(dv_raw);
+            }
+            let mut dxn1 = self.blocks[bi].wq.backward_sequence(
+                &c.xn1, &dq_raw_rows, d, self.cfg.sequence_kernel,
+            );
+            let dxn1_k = self.blocks[bi].wk.backward_sequence(
+                &c.xn1, &dk_raw_rows, d, self.cfg.sequence_kernel,
+            );
+            for t in 0..t_len {
+                for i in 0..d { dxn1[t][i] += dxn1_k[t][i]; }
+            }
+            if !spec.shared_kv_projection {
+                let dxn1_v = self.blocks[bi].wv.as_mut().expect("sliding/mini V projection")
+                    .backward_sequence(&c.xn1, &dv_raw_rows, d, self.cfg.sequence_kernel);
+                for t in 0..t_len {
+                    for i in 0..d { dxn1[t][i] += dxn1_v[t][i]; }
+                }
+            }
+            for t in 0..t_len {
+                let dn1 = self.blocks[bi].n1.backward(&c.hin[t], c.r1[t], &dxn1[t]);
                 for i in 0..d { dh_in[t][i] += dn1[i]; }
             }
             self.perf.stop("projection_bwd");
@@ -1692,6 +1884,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         "online" => AttentionImpl::Online,
         _ => panic!("--attention_impl must be materialized or online (got {attention_impl_name})"),
     };
+    let projection_impl_name = gs("--projection_impl", "panel");
+    let sequence_kernel = match projection_impl_name.as_str() {
+        "scalar" => SequenceKernel::Scalar,
+        "panel" => SequenceKernel::Panel,
+        _ => panic!("--projection_impl must be scalar or panel (got {projection_impl_name})"),
+    };
     let dm = if gemma4 { crate::budget::gemma4_31b::D_MODEL } else { gi("--d_model", 128) as usize };
     let nl = if gemma4 { crate::budget::gemma4_31b::N_LAYER } else { gi("--n_layer", 4) as usize };
     let nh = if gemma4 { 32 } else { gi("--n_head", 4) as usize };
@@ -1726,7 +1924,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                     rank: gi("--rank", if gemma4 { 0 } else { 4 }).max(0) as usize, structured,
                     rope_theta: gf("--rope_theta", 10_000.0), gemma4,
                     perf_events: gi("--perf_events", 0) != 0,
-                    attention_impl };
+                    attention_impl, sequence_kernel };
     // CASCADE controller (GPT design). Outer proportional density loop steers the ratio
     // setpoint; inner RatioController drives λ algebraically. Earned-dead pruning turns
     // pressure into structural sparsity. Density is now a real regulated variable.
@@ -1864,9 +2062,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     #[cfg(feature = "alloc-profile")]
     alloc_model.report_since("model.new");
     let (nz0, tot0) = m.density();
-    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {} attention_impl {:?}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
+    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {} attention_impl {:?} projection_impl {:?}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
              env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
              m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len, m.cfg.attention_impl,
+             m.cfg.sequence_kernel,
              100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
     let n_train = (data.len() as f64 * 0.95) as usize;
     let mut pos = Rng::new(data_seed);
@@ -2307,6 +2506,7 @@ mod tests {
             gemma4: false,
             perf_events: false,
             attention_impl: AttentionImpl::Materialized,
+            sequence_kernel: SequenceKernel::Panel,
         };
         for attention_impl in [AttentionImpl::Materialized, AttentionImpl::Online] {
             let mut cfg = cfg;
@@ -2342,6 +2542,7 @@ mod tests {
             d_ff: 64, seq_len: 7, vocab: 256, live: 18_000, rank: 0,
             structured: false, rope_theta: 10_000.0, gemma4: false,
             perf_events: false, attention_impl: AttentionImpl::Materialized,
+            sequence_kernel: SequenceKernel::Panel,
         };
         let mut online = base;
         online.attention_impl = AttentionImpl::Online;
@@ -2365,11 +2566,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn projection_panel_matches_scalar_loss_and_embedding_adjoint() {
+        let panel_cfg = Cfg {
+            d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2, d_head: 8,
+            d_ff: 64, seq_len: 17, vocab: 256, live: 18_000, rank: 0,
+            structured: false, rope_theta: 10_000.0, gemma4: false,
+            perf_events: false, attention_impl: AttentionImpl::Materialized,
+            sequence_kernel: SequenceKernel::Panel,
+        };
+        let mut scalar_cfg = panel_cfg;
+        scalar_cfg.sequence_kernel = SequenceKernel::Scalar;
+        let mut panel_rng = Rng::new(0x51ca_1ab1_e);
+        let mut scalar_rng = Rng::new(0x51ca_1ab1_e);
+        let mut panel = Model::new(panel_cfg, 0x51ca_1ab1_e, 16, &mut panel_rng);
+        let mut scalar = Model::new(scalar_cfg, 0x51ca_1ab1_e, 16, &mut scalar_rng);
+        let tokens: Vec<usize> = (0..17).map(|index| (index * 31 + 7) % 256).collect();
+        let targets: Vec<usize> = (0..17).map(|index| (index * 43 + 11) % 256).collect();
+        panel.zero_grad();
+        scalar.zero_grad();
+        let panel_loss = panel.loss_and_grad(&tokens, &targets, true);
+        let scalar_loss = scalar.loss_and_grad(&tokens, &targets, true);
+        assert!((panel_loss - scalar_loss).abs() <= 2.0e-4,
+                "panel={panel_loss} scalar={scalar_loss}");
+        for (index, (&panel_grad, &scalar_grad)) in
+            panel.emb_g.iter().zip(&scalar.emb_g).enumerate()
+        {
+            let tolerance = 2.0e-4 * (1.0 + panel_grad.abs().max(scalar_grad.abs()));
+            assert!((panel_grad - scalar_grad).abs() <= tolerance,
+                    "embedding grad {index}: panel={panel_grad} scalar={scalar_grad} tolerance={tolerance}");
+        }
+    }
+
     fn dummy_gemma_cfg() -> Cfg {
         Cfg { d_model: 5_376, n_layer: 60, n_head: 32, n_kv_head: 16,
             d_head: 256, d_ff: 21_504, seq_len: 8, vocab: 256, live: 10_000_000,
             rank: 0, structured: false, rope_theta: 10_000.0, gemma4: true,
-            perf_events: false, attention_impl: AttentionImpl::Materialized }
+            perf_events: false, attention_impl: AttentionImpl::Materialized,
+            sequence_kernel: SequenceKernel::Panel }
     }
 
     #[test]
@@ -2404,7 +2638,8 @@ mod tests {
         let cfg = Cfg { d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2,
             d_head: 8, d_ff: 64, seq_len: 2, vocab: 256, live: 2_000,
             rank: 0, structured: true, rope_theta: 10_000.0, gemma4: false,
-            perf_events: false, attention_impl: AttentionImpl::Materialized };
+            perf_events: false, attention_impl: AttentionImpl::Materialized,
+            sequence_kernel: SequenceKernel::Panel };
         let mut rng = Rng::new(0x6838);
         let mut model = Model::new(cfg, 0x6838, 16, &mut rng);
         model.zero_grad();

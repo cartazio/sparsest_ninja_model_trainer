@@ -1,0 +1,376 @@
+//! Narrow dense-kernel boundary for attention panels.
+//!
+//! Apple builds use Accelerate directly, without adding a crate dependency.
+//! Other targets retain a scalar oracle for tests and portability.
+
+use numerical_layout::{Dense, Layout, PaddedDense};
+
+/// Flat head-major attention storage with logical XYZ axes
+/// `[lane, token, head]`. Lanes are unit-stride and an entire head panel is
+/// contiguous for GEMM. Token-major model vectors are an explicit reformat,
+/// not a second interpretation of the same addresses.
+pub struct HeadPanel {
+    layout: Dense<3>,
+    data: Vec<f32>,
+    lanes: usize,
+    tokens: usize,
+    heads: usize,
+}
+
+/// Feature-major storage for a batch of token rows. The physical token axis is
+/// rounded to a whole 16-lane kernel panel; `logical_tokens` remains exact and
+/// padding is a property of this representation, not of the model shape.
+pub struct FeaturePanel {
+    layout: PaddedDense<2>,
+    data: Vec<f32>,
+}
+
+impl FeaturePanel {
+    pub const TOKEN_BLOCK: usize = 16;
+
+    pub fn zeros(features: usize, logical_tokens: usize) -> Self {
+        let physical_tokens = logical_tokens.div_ceil(Self::TOKEN_BLOCK) * Self::TOKEN_BLOCK;
+        let layout = PaddedDense::row(
+            [logical_tokens, features],
+            [physical_tokens, features],
+        )
+        .expect("rounded feature-panel allocation covers its logical shape");
+        Self {
+            data: vec![0.0; layout.allocation_len()],
+            layout,
+        }
+    }
+
+    pub fn from_token_rows(rows: &[Vec<f32>]) -> Self {
+        let features = rows.first().map_or(0, Vec::len);
+        assert!(rows.iter().all(|row| row.len() == features));
+        let mut panel = Self::zeros(features, rows.len());
+        for (token, row) in rows.iter().enumerate() {
+            for (feature, &value) in row.iter().enumerate() {
+                let address = panel.layout.to_address([token, feature])
+                    .expect("valid feature-panel coordinate");
+                panel.data[address] = value;
+            }
+        }
+        panel
+    }
+
+    pub fn feature(&self, feature: usize) -> &[f32] {
+        let start = self.layout.to_address([0, feature])
+            .expect("valid feature-panel coordinate");
+        &self.data[start..start + self.physical_tokens()]
+    }
+
+    pub fn feature_mut(&mut self, feature: usize) -> &mut [f32] {
+        let start = self.layout.to_address([0, feature])
+            .expect("valid feature-panel coordinate");
+        let physical_tokens = self.physical_tokens();
+        &mut self.data[start..start + physical_tokens]
+    }
+
+    pub fn logical_tokens(&self) -> usize { self.layout.logical_shape()[0] }
+    pub fn physical_tokens(&self) -> usize { self.layout.allocation_shape()[0] }
+    pub fn features(&self) -> usize { self.layout.logical_shape()[1] }
+
+    pub fn into_token_rows(self) -> Vec<Vec<f32>> {
+        let [logical_tokens, features] = self.layout.logical_shape();
+        let mut rows = vec![vec![0.0; features]; logical_tokens];
+        for (token, row) in rows.iter_mut().enumerate() {
+            for (feature, value) in row.iter_mut().enumerate() {
+                let address = self.layout.to_address([token, feature])
+                    .expect("valid feature-panel coordinate");
+                *value = self.data[address];
+            }
+        }
+        rows
+    }
+}
+
+#[inline]
+pub fn panel_axpy(scale: f32, input: &[f32], output: &mut [f32]) {
+    assert_eq!(input.len(), output.len());
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut index = 0;
+        while index + 4 <= input.len() {
+            let x = vld1q_f32(input.as_ptr().add(index));
+            let y = vld1q_f32(output.as_ptr().add(index));
+            vst1q_f32(output.as_mut_ptr().add(index), vfmaq_n_f32(y, x, scale));
+            index += 4;
+        }
+        for index in index..input.len() {
+            output[index] += scale * input[index];
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (output, input) in output.iter_mut().zip(input) {
+        *output += scale * input;
+    }
+}
+
+#[inline]
+pub fn panel_dot(left: &[f32], right: &[f32]) -> f32 {
+    assert_eq!(left.len(), right.len());
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut sums = vdupq_n_f32(0.0);
+        let mut index = 0;
+        while index + 4 <= left.len() {
+            let a = vld1q_f32(left.as_ptr().add(index));
+            let b = vld1q_f32(right.as_ptr().add(index));
+            sums = vfmaq_f32(sums, a, b);
+            index += 4;
+        }
+        let mut result = vaddvq_f32(sums);
+        for index in index..left.len() {
+            result += left[index] * right[index];
+        }
+        return result;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    left.iter().zip(right).map(|(left, right)| left * right).sum()
+}
+
+impl HeadPanel {
+    pub fn zeros(heads: usize, tokens: usize, lanes: usize) -> Self {
+        let layout = Dense::row([lanes, tokens, heads]);
+        Self {
+            data: vec![0.0; layout.len()],
+            layout,
+            lanes,
+            tokens,
+            heads,
+        }
+    }
+
+    pub fn from_token_rows(rows: &[Vec<f32>], heads: usize, lanes: usize) -> Self {
+        assert_eq!(rows.first().map_or(0, Vec::len), heads * lanes);
+        assert!(rows.iter().all(|row| row.len() == heads * lanes));
+        let mut panel = Self::zeros(heads, rows.len(), lanes);
+        for (token, row) in rows.iter().enumerate() {
+            for head in 0..heads {
+                let destination = panel
+                    .layout
+                    .to_address([0, token, head])
+                    .expect("valid head-panel coordinate");
+                let source = head * lanes;
+                panel.data[destination..destination + lanes]
+                    .copy_from_slice(&row[source..source + lanes]);
+            }
+        }
+        panel
+    }
+
+    pub fn head(&self, head: usize) -> &[f32] {
+        let start = self
+            .layout
+            .to_address([0, 0, head])
+            .expect("valid head-panel coordinate");
+        &self.data[start..start + self.tokens * self.lanes]
+    }
+
+    pub fn head_mut(&mut self, head: usize) -> &mut [f32] {
+        let start = self
+            .layout
+            .to_address([0, 0, head])
+            .expect("valid head-panel coordinate");
+        &mut self.data[start..start + self.tokens * self.lanes]
+    }
+
+    pub fn write_token_rows(&self, rows: &mut [Vec<f32>]) {
+        assert_eq!(rows.len(), self.tokens);
+        assert!(rows.iter().all(|row| row.len() == self.heads * self.lanes));
+        for (token, row) in rows.iter_mut().enumerate() {
+            for head in 0..self.heads {
+                let source = self
+                    .layout
+                    .to_address([0, token, head])
+                    .expect("valid head-panel coordinate");
+                let destination = head * self.lanes;
+                row[destination..destination + self.lanes]
+                    .copy_from_slice(&self.data[source..source + self.lanes]);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Transpose {
+    No,
+    Yes,
+}
+
+pub const fn accelerated() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_sgemm(
+        order: i32,
+        transpose_a: i32,
+        transpose_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        leading_a: i32,
+        b: *const f32,
+        leading_b: i32,
+        beta: f32,
+        c: *mut f32,
+        leading_c: i32,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm(
+    transpose_a: Transpose,
+    transpose_b: Transpose,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+) {
+    let a_elements = match transpose_a {
+        Transpose::No => m * k,
+        Transpose::Yes => k * m,
+    };
+    let b_elements = match transpose_b {
+        Transpose::No => k * n,
+        Transpose::Yes => n * k,
+    };
+    assert_eq!(a.len(), a_elements);
+    assert_eq!(b.len(), b_elements);
+    assert_eq!(c.len(), m * n);
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        const ROW_MAJOR: i32 = 101;
+        const NO_TRANSPOSE: i32 = 111;
+        const TRANSPOSE: i32 = 112;
+        let ta = match transpose_a {
+            Transpose::No => NO_TRANSPOSE,
+            Transpose::Yes => TRANSPOSE,
+        };
+        let tb = match transpose_b {
+            Transpose::No => NO_TRANSPOSE,
+            Transpose::Yes => TRANSPOSE,
+        };
+        let leading_a = match transpose_a {
+            Transpose::No => k,
+            Transpose::Yes => m,
+        };
+        let leading_b = match transpose_b {
+            Transpose::No => n,
+            Transpose::Yes => k,
+        };
+        cblas_sgemm(
+            ROW_MAJOR,
+            ta,
+            tb,
+            m.try_into().unwrap(),
+            n.try_into().unwrap(),
+            k.try_into().unwrap(),
+            alpha,
+            a.as_ptr(),
+            leading_a.try_into().unwrap(),
+            b.as_ptr(),
+            leading_b.try_into().unwrap(),
+            beta,
+            c.as_mut_ptr(),
+            n.try_into().unwrap(),
+        );
+        return;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    for row in 0..m {
+        for column in 0..n {
+            let mut sum = 0.0f32;
+            for inner in 0..k {
+                let av = match transpose_a {
+                    Transpose::No => a[row * k + inner],
+                    Transpose::Yes => a[inner * m + row],
+                };
+                let bv = match transpose_b {
+                    Transpose::No => b[inner * n + column],
+                    Transpose::Yes => b[column * k + inner],
+                };
+                sum += av * bv;
+            }
+            c[row * n + column] = alpha * sum + beta * c[row * n + column];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgemm_transpose_combinations_match_hand_products() {
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        let mut nn = [0.0; 4];
+        sgemm(Transpose::No, Transpose::No, 2, 2, 3, 1.0, &a, &b, 0.0, &mut nn);
+        assert_eq!(nn, [58.0, 64.0, 139.0, 154.0]);
+
+        let mut nt = [0.0; 4];
+        sgemm(Transpose::No, Transpose::Yes, 2, 2, 3, 1.0, &a, &b, 0.0, &mut nt);
+        assert_eq!(nt, [50.0, 68.0, 122.0, 167.0]);
+
+        let left = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0];
+        let mut tn = [1.0; 4];
+        sgemm(Transpose::Yes, Transpose::No, 2, 2, 3, 1.0, &left, &b, 2.0, &mut tn);
+        assert_eq!(tn, [60.0, 66.0, 141.0, 156.0]);
+    }
+
+    #[test]
+    fn head_panel_reformats_without_changing_logical_values() {
+        let rows = vec![
+            vec![0.0, 1.0, 10.0, 11.0],
+            vec![2.0, 3.0, 12.0, 13.0],
+            vec![4.0, 5.0, 14.0, 15.0],
+        ];
+        let panel = HeadPanel::from_token_rows(&rows, 2, 2);
+        assert_eq!(panel.head(0), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(panel.head(1), &[10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+        let mut round_trip = vec![vec![0.0; 4]; 3];
+        panel.write_token_rows(&mut round_trip);
+        assert_eq!(round_trip, rows);
+    }
+
+    #[test]
+    fn feature_panel_preserves_exact_rows_and_zeroes_physical_edge() {
+        let rows = vec![vec![1.0, 10.0], vec![2.0, 20.0], vec![3.0, 30.0]];
+        let panel = FeaturePanel::from_token_rows(&rows);
+        assert_eq!(panel.logical_tokens(), 3);
+        assert_eq!(panel.physical_tokens(), 16);
+        assert_eq!(&panel.feature(0)[..3], &[1.0, 2.0, 3.0]);
+        assert!(panel.feature(0)[3..].iter().all(|value| *value == 0.0));
+        assert_eq!(panel.into_token_rows(), rows);
+    }
+
+    #[test]
+    fn panel_axpy_and_dot_match_scalar_values() {
+        let left: Vec<f32> = (0..16).map(|x| x as f32 - 3.0).collect();
+        let right: Vec<f32> = (0..16).map(|x| 0.25 * x as f32).collect();
+        let expected_dot: f32 = left.iter().zip(&right).map(|(a, b)| a * b).sum();
+        assert!((panel_dot(&left, &right) - expected_dot).abs() < 1.0e-4);
+        let mut output = right.clone();
+        panel_axpy(0.5, &left, &mut output);
+        for ((actual, original), addend) in output.iter().zip(&right).zip(&left) {
+            assert!((*actual - (*original + 0.5 * *addend)).abs() < 1.0e-6);
+        }
+    }
+}

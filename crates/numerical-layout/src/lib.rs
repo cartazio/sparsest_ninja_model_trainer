@@ -7,6 +7,7 @@
 mod csr;
 mod dense;
 mod nest;
+mod padded_dense;
 pub mod slice;
 
 use std::cmp::Ordering;
@@ -15,6 +16,7 @@ use std::fmt::Debug;
 pub use csr::{Csr, CsrAddress, CsrBuildError, CsrIndex, EmptyRowRun};
 pub use dense::{Dense, DenseOrder};
 pub use nest::{Nest, NestError};
+pub use padded_dense::{PaddedDense, PaddedDenseError};
 
 pub type Index<const R: usize> = [usize; R];
 

@@ -1261,6 +1261,34 @@ impl SparseMat {
         }
     }
 
+    /// Apply the same sparse operator to a whole physical token panel. The
+    /// support remains scalar CSR; only the activation traversal is blocked.
+    pub fn forward_panel(
+        &self,
+        input: &crate::dense_kernels::FeaturePanel,
+        output: &mut crate::dense_kernels::FeaturePanel,
+    ) {
+        assert_eq!(input.features(), self.cols as usize);
+        assert_eq!(output.features(), self.rows as usize);
+        assert_eq!(input.logical_tokens(), output.logical_tokens());
+        assert_eq!(input.physical_tokens(), output.physical_tokens());
+        for row in 0..self.rows as usize {
+            let (lo, hi) = (
+                self.csr.row_ptr[row] as usize,
+                self.csr.row_ptr[row + 1] as usize,
+            );
+            let destination = output.feature_mut(row);
+            for off in lo..hi {
+                let column = self.csr.col_idx[off] as usize;
+                crate::dense_kernels::panel_axpy(
+                    self.val[off],
+                    input.feature(column),
+                    destination,
+                );
+            }
+        }
+    }
+
     /// Given dy (len rows), fill self.grad[off] = dy[row]*x[col] and accumulate
     /// dx[col] += w*dy[row]. Returns nothing; dx is the caller's buffer.
     pub fn zero_grad(&mut self) {
@@ -1306,6 +1334,47 @@ impl SparseMat {
         // input side energy x_j^2 (EMA) — the other factor of G_ij = delta_i * x_j
         for c in 0..self.cols as usize {
             self.side_col[c] = 0.9 * self.side_col[c] + 0.1 * x[c] * x[c];
+        }
+    }
+
+    /// Panel adjoint for [`Self::forward_panel`]. Gradient reduction includes
+    /// only logical tokens because the physical edge is zero-filled. Side
+    /// energy keeps the scalar trainer's exact chronological EMA recurrence.
+    pub fn backward_panel(
+        &mut self,
+        input: &crate::dense_kernels::FeaturePanel,
+        output_adjoint: &crate::dense_kernels::FeaturePanel,
+        input_adjoint: &mut crate::dense_kernels::FeaturePanel,
+    ) {
+        assert_eq!(input.features(), self.cols as usize);
+        assert_eq!(output_adjoint.features(), self.rows as usize);
+        assert_eq!(input_adjoint.features(), self.cols as usize);
+        assert_eq!(input.logical_tokens(), output_adjoint.logical_tokens());
+        assert_eq!(input.logical_tokens(), input_adjoint.logical_tokens());
+        for row in 0..self.rows as usize {
+            let dy = output_adjoint.feature(row);
+            let (lo, hi) = (
+                self.csr.row_ptr[row] as usize,
+                self.csr.row_ptr[row + 1] as usize,
+            );
+            for off in lo..hi {
+                let column = self.csr.col_idx[off] as usize;
+                let x = input.feature(column);
+                self.grad[off] += crate::dense_kernels::panel_dot(dy, x);
+                crate::dense_kernels::panel_axpy(
+                    self.val[off],
+                    dy,
+                    input_adjoint.feature_mut(column),
+                );
+            }
+            for &value in &dy[..output_adjoint.logical_tokens()] {
+                self.side_row[row] = 0.9 * self.side_row[row] + 0.1 * value * value;
+            }
+        }
+        for column in 0..self.cols as usize {
+            for &value in &input.feature(column)[..input.logical_tokens()] {
+                self.side_col[column] = 0.9 * self.side_col[column] + 0.1 * value * value;
+            }
         }
     }
 
@@ -1550,6 +1619,110 @@ impl SparseMat {
 #[cfg(test)]
 mod g1_tests {
     use super::*;
+
+    #[test]
+    fn feature_panel_matches_scalar_csr_at_prime_token_count() {
+        const TOKENS: usize = 17;
+        const ROWS: usize = 11;
+        const COLS: usize = 13;
+
+        let mut scalar = SparseMat::new_random(
+            ROWS as u32,
+            COLS as u32,
+            47,
+            0.3,
+            &mut Rng::new(0x51ca_1ab1_e),
+        );
+        let mut panel = SparseMat::new_random(
+            ROWS as u32,
+            COLS as u32,
+            47,
+            0.3,
+            &mut Rng::new(0x51ca_1ab1_e),
+        );
+        let input: Vec<Vec<f32>> = (0..TOKENS)
+            .map(|token| {
+                (0..COLS)
+                    .map(|feature| ((token * 31 + feature * 17 + 3) as f32 * 0.019).sin())
+                    .collect()
+            })
+            .collect();
+        let output_adjoint: Vec<Vec<f32>> = (0..TOKENS)
+            .map(|token| {
+                (0..ROWS)
+                    .map(|feature| ((token * 23 + feature * 29 + 5) as f32 * 0.013).cos())
+                    .collect()
+            })
+            .collect();
+
+        scalar.zero_grad();
+        let mut scalar_output = vec![vec![0.0; ROWS]; TOKENS];
+        for token in 0..TOKENS {
+            scalar.forward_add(&input[token], &mut scalar_output[token]);
+        }
+        let mut scalar_input_adjoint = vec![vec![0.0; COLS]; TOKENS];
+        for token in 0..TOKENS {
+            scalar.backward(
+                &input[token],
+                &output_adjoint[token],
+                &mut scalar_input_adjoint[token],
+            );
+        }
+
+        panel.zero_grad();
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(&input);
+        assert_eq!(input_panel.logical_tokens(), TOKENS);
+        assert_eq!(input_panel.physical_tokens(), 32);
+        let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(ROWS, TOKENS);
+        panel.forward_panel(&input_panel, &mut output_panel);
+        let panel_output = output_panel.into_token_rows();
+        let output_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::from_token_rows(&output_adjoint);
+        let mut input_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
+        panel.backward_panel(
+            &input_panel,
+            &output_adjoint_panel,
+            &mut input_adjoint_panel,
+        );
+        let panel_input_adjoint = input_adjoint_panel.into_token_rows();
+
+        let close = |left: f32, right: f32| {
+            let scale = 1.0_f32.max(left.abs()).max(right.abs());
+            (left - right).abs() <= 2.0e-5 * scale
+        };
+        for token in 0..TOKENS {
+            for row in 0..ROWS {
+                assert!(
+                    close(scalar_output[token][row], panel_output[token][row]),
+                    "forward mismatch at token {token}, row {row}: {} vs {}",
+                    scalar_output[token][row],
+                    panel_output[token][row],
+                );
+            }
+            for column in 0..COLS {
+                assert!(
+                    close(
+                        scalar_input_adjoint[token][column],
+                        panel_input_adjoint[token][column],
+                    ),
+                    "input adjoint mismatch at token {token}, column {column}: {} vs {}",
+                    scalar_input_adjoint[token][column],
+                    panel_input_adjoint[token][column],
+                );
+            }
+        }
+        for off in 0..scalar.nnz() {
+            assert!(
+                close(scalar.grad[off], panel.grad[off]),
+                "weight adjoint mismatch at offset {off}: {} vs {}",
+                scalar.grad[off],
+                panel.grad[off],
+            );
+        }
+        assert_eq!(scalar.side_row, panel.side_row);
+        assert_eq!(scalar.side_col, panel.side_col);
+    }
 
     /// Build a tiny SparseMat with `live` known coords and a fresh rng.
     fn tiny(live: usize) -> (SparseMat, Rng) {

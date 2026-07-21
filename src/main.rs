@@ -21,6 +21,7 @@ mod attention_probe;
 mod autodiff;
 mod control;
 mod ctl;
+mod dense_kernels;
 mod tiled;
 mod ckpt;
 mod layer;

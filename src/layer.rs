@@ -15,6 +15,12 @@ use crate::rng::Rng;
 use crate::sparse::SparseMat;
 use std::io::{Read, Write};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceKernel {
+    Scalar,
+    Panel,
+}
+
 pub struct Layer {
     pub lr: LowRank,   // low-rank escape backbone U Vᵀ
     pub s: SparseMat,  // sparse contribution spikes
@@ -47,12 +53,67 @@ impl Layer {
         y
     }
 
+    /// Sequence-batched form of [`Self::forward`]. Scalar CSR coordinates are
+    /// broadcast across a whole physical token panel; low-rank remains an
+    /// independent branch and preserves the same merge law.
+    pub fn forward_sequence(
+        &mut self,
+        inputs: &[Vec<f32>],
+        rows: usize,
+        kernel: SequenceKernel,
+    ) -> Vec<Vec<f32>> {
+        if kernel == SequenceKernel::Scalar {
+            return inputs.iter().map(|input| self.forward(input, rows)).collect();
+        }
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(inputs);
+        let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(rows, inputs.len());
+        self.s.forward_panel(&input_panel, &mut output_panel);
+        let mut outputs = output_panel.into_token_rows();
+        for (input, output) in inputs.iter().zip(&mut outputs) {
+            self.lr.forward_add(input, output);
+        }
+        outputs
+    }
+
     /// Dual: SPLIT dy into both branches, MERGE (accumulate) their dx contributions.
     pub fn backward(&mut self, x: &[f32], dy: &[f32], cols: usize) -> Vec<f32> {
         let mut dx = vec![0f32; cols];
         self.s.backward(x, dy, &mut dx);   // dy → A ; dx += A†
         self.lr.backward(x, dy, &mut dx);  // dy → B ; dx += B†   (merge of grads)
         dx
+    }
+
+    /// Sequence-batched dual of [`Self::forward_sequence`].
+    pub fn backward_sequence(
+        &mut self,
+        inputs: &[Vec<f32>],
+        output_adjoints: &[Vec<f32>],
+        cols: usize,
+        kernel: SequenceKernel,
+    ) -> Vec<Vec<f32>> {
+        assert_eq!(inputs.len(), output_adjoints.len());
+        if kernel == SequenceKernel::Scalar {
+            return inputs
+                .iter()
+                .zip(output_adjoints)
+                .map(|(input, output_adjoint)| self.backward(input, output_adjoint, cols))
+                .collect();
+        }
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(inputs);
+        let output_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::from_token_rows(output_adjoints);
+        let mut input_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::zeros(cols, inputs.len());
+        self.s.backward_panel(&input_panel, &output_adjoint_panel, &mut input_adjoint_panel);
+        let mut input_adjoints = input_adjoint_panel.into_token_rows();
+        for ((input, output_adjoint), input_adjoint) in inputs
+            .iter()
+            .zip(output_adjoints)
+            .zip(&mut input_adjoints)
+        {
+            self.lr.backward(input, output_adjoint, input_adjoint);
+        }
+        input_adjoints
     }
 
     pub fn zero_grad(&mut self) { self.s.zero_grad(); self.lr.zero_grad(); }
