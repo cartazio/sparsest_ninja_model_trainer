@@ -17,6 +17,7 @@ static GLOBAL: alloc_profile::CountingAllocator = alloc_profile::CountingAllocat
 static GLOBAL: tracy_client::ProfiledAllocator<std::alloc::System> =
     tracy_client::ProfiledAllocator::new(std::alloc::System, 0);
 
+mod attention_probe;
 mod autodiff;
 mod control;
 mod ctl;

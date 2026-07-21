@@ -158,6 +158,15 @@ pub struct Model {
     blocks: Vec<Block>,
     norm_f: Rms,
     perf: crate::perf::Profiler,
+    attention_probe: Option<AttentionProbeSpec>,
+    attention_probe_emitted: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttentionProbeSpec {
+    layer: Option<usize>,
+    head: Option<usize>,
+    query: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -311,7 +320,27 @@ impl Model {
         debug_assert!(live_by_matrix.next().is_none());
         let emb_n = emb.len();
         Model { cfg, emb, emb_g: vec![0.0; emb_n], emb_m: vec![0.0; emb_n], emb_v: vec![0.0; emb_n],
-                blocks, norm_f: Rms::new(d), perf: crate::perf::Profiler::new(cfg.perf_events) }
+                blocks, norm_f: Rms::new(d), perf: crate::perf::Profiler::new(cfg.perf_events),
+                attention_probe: None, attention_probe_emitted: false }
+    }
+
+    fn configure_attention_probe(
+        &mut self,
+        layer: Option<usize>,
+        head: Option<usize>,
+        query: Option<usize>,
+    ) {
+        if let Some(layer) = layer {
+            assert!(layer < self.cfg.n_layer, "attention probe layer {layer} is out of range");
+        }
+        if let Some(head) = head {
+            assert!(head < self.cfg.n_head, "attention probe head {head} is out of range");
+        }
+        if let Some(query) = query {
+            assert!(query < self.cfg.seq_len, "attention probe query {query} is out of range");
+        }
+        self.attention_probe = Some(AttentionProbeSpec { layer, head, query });
+        self.attention_probe_emitted = false;
     }
 
     fn rope(v: &mut [f32], t: usize, spec: AttnSpec) {
@@ -396,6 +425,12 @@ impl Model {
         self.perf.start("end_to_end");
         let t_len = tokens.len();
         let d = self.cfg.d_model;
+        let active_attention_probe = if self.attention_probe_emitted {
+            None
+        } else {
+            self.attention_probe
+        };
+        let mut attention_probe_records = Vec::<String>::new();
 
         // ---- forward, caching everything the adjoint needs ----
         // h: T×d
@@ -524,6 +559,45 @@ impl Model {
                     }
                 }
             }
+            if let Some(probe) = active_attention_probe {
+                if probe.layer.is_none() || probe.layer == Some(bi) {
+                    let query = probe.query.unwrap_or(t_len - 1);
+                    assert!(
+                        query < t_len,
+                        "attention probe query {query} exceeds runtime sequence length {t_len}"
+                    );
+                    for head in 0..nh {
+                        if probe.head.is_some() && probe.head != Some(head) {
+                            continue;
+                        }
+                        let first = spec
+                            .window
+                            .map(|w| (query + 1).saturating_sub(w))
+                            .unwrap_or(0);
+                        let reconstructed;
+                        let probabilities: &[f32] = if let Some(materialized) = p.as_ref() {
+                            &materialized[head][query]
+                        } else {
+                            let off = head * dhd;
+                            let kv_off = (head / heads_per_kv) * dhd;
+                            reconstructed = (first..=query)
+                                .map(|j| {
+                                    let mut score = 0.0;
+                                    for e in 0..dhd {
+                                        score += q[query][off + e] * k[j][kv_off + e];
+                                    }
+                                    (score * scale - lse[head][query]).exp()
+                                })
+                                .collect::<Vec<_>>();
+                            &reconstructed
+                        };
+                        let metrics = crate::attention_probe::analyze(probabilities);
+                        attention_probe_records.push(crate::attention_probe::record(
+                            bi, head, query, first, &metrics,
+                        ));
+                    }
+                }
+            }
             self.perf.stop("attention_core");
             // wo
             let mut attn_raw: Vec<Vec<f32>> = Vec::with_capacity(t_len);
@@ -576,6 +650,14 @@ impl Model {
                 q, k, v, p, lse, ah, attn_raw, r_post_attn, a, xn2, r2, g: gs, u: us,
                 ff_raw, r_post_ff });
             h = y;
+        }
+
+        if active_attention_probe.is_some() {
+            println!("{}", crate::attention_probe::header());
+            for record in attention_probe_records {
+                println!("{record}");
+            }
+            self.attention_probe_emitted = true;
         }
 
         // ---- final norm + tied output + loss ----
@@ -1623,6 +1705,19 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     println!("# seeds run={} init={} data={} dynamics={} electrical={}",
         seed, init_seed, data_seed, dynamics_seed, electrical_root_seed);
     let t = cfg.seq_len;
+    let attention_probe_spec = if gi("--attention_probe", 0) != 0 {
+        let selector = |name: &str| {
+            let value = gi(name, -1);
+            (value >= 0).then_some(value as usize)
+        };
+        Some((
+            selector("--attention_probe_layer"),
+            selector("--attention_probe_head"),
+            selector("--attention_probe_query"),
+        ))
+    } else {
+        None
+    };
     #[cfg(feature = "alloc-profile")]
     let alloc_model = crate::alloc_profile::Snapshot::now();
     let mut m = Model::new(cfg, init_seed, young_promote_after, &mut init_rng);
@@ -1756,6 +1851,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             }
             Err(e) => panic!("--resume 1 but {ckpt_path}: {e}"),
         }
+    }
+    if let Some((probe_layer, probe_head, probe_query)) = attention_probe_spec {
+        m.configure_attention_probe(probe_layer, probe_head, probe_query);
+        println!("# attention probe once on first training example layer={probe_layer:?} head={probe_head:?} query={probe_query:?} (None means all layers/heads or final query)");
     }
     for step in (start_step + 1)..=steps {
         // Minibatch of `batch` windows. Per example accumulate Σg (optimizer) and Σg² (ring
