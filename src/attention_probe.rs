@@ -26,40 +26,67 @@ struct HaarDetail {
     coefficient: f64,
 }
 
-/// Exact rectilinear interval-tree Haar basis. Odd intervals split into adjacent
-/// floor/ceiling children; no padded leaves or cleanup trailer exist.
-fn haar_tree(probabilities: &[f32]) -> (f64, Vec<HaarDetail>) {
+/// Exact rectilinear interval-tree basis. Each node uses weighted Helmert
+/// contrasts among 2..=fanout adjacent real children. No padded child or cleanup
+/// trailer exists, and every length-N tree has one DC plus N-1 details.
+fn interval_tree(probabilities: &[f32], fanout: usize) -> (f64, Vec<HaarDetail>) {
     fn visit(
         probabilities: &[f32],
         first: usize,
         end: usize,
+        fanout: usize,
         details: &mut Vec<HaarDetail>,
     ) -> f64 {
         if end - first == 1 {
             return probabilities[first] as f64;
         }
-        let middle = first + (end - first) / 2;
-        let left_mean = visit(probabilities, first, middle, details);
-        let right_mean = visit(probabilities, middle, end, details);
-        let left = (middle - first) as f64;
-        let right = (end - middle) as f64;
-        let total = left + right;
-        details.push(HaarDetail {
-            first,
-            middle,
-            end,
-            coefficient: (left * right / total).sqrt() * (left_mean - right_mean),
-        });
-        (left * left_mean + right * right_mean) / total
+        let length = end - first;
+        let children = fanout.min(length);
+        let base = length / children;
+        let extra = length % children;
+        let extra_from = children - extra;
+        let mut ranges = Vec::with_capacity(children);
+        let mut cursor = first;
+        for child in 0..children {
+            let child_length = base + usize::from(child >= extra_from);
+            ranges.push((cursor, cursor + child_length));
+            cursor += child_length;
+        }
+        debug_assert_eq!(cursor, end);
+
+        let means: Vec<f64> = ranges.iter().map(|&(child_first, child_end)| {
+            visit(probabilities, child_first, child_end, fanout, details)
+        }).collect();
+        let mut prefix_weight = (ranges[0].1 - ranges[0].0) as f64;
+        let mut prefix_mean = means[0];
+        for child in 1..children {
+            let middle = ranges[child].0;
+            let child_end = ranges[child].1;
+            let child_weight = (child_end - middle) as f64;
+            let total = prefix_weight + child_weight;
+            details.push(HaarDetail {
+                first,
+                middle,
+                end: child_end,
+                coefficient: (prefix_weight * child_weight / total).sqrt()
+                    * (prefix_mean - means[child]),
+            });
+            prefix_mean = (prefix_weight * prefix_mean + child_weight * means[child]) / total;
+            prefix_weight = total;
+        }
+        prefix_mean
     }
 
+    assert!(fanout >= 2, "interval-tree fanout must be at least two");
     let mut details = Vec::with_capacity(probabilities.len().saturating_sub(1));
-    let mean = visit(probabilities, 0, probabilities.len(), &mut details);
+    let mean = visit(probabilities, 0, probabilities.len(), fanout, &mut details);
+    debug_assert_eq!(details.len(), probabilities.len() - 1);
     (mean, details)
 }
 
 fn haar_detail_coefficients(probabilities: &[f32]) -> Vec<f64> {
-    haar_tree(probabilities).1.into_iter().map(|detail| detail.coefficient).collect()
+    interval_tree(probabilities, 2).1.into_iter()
+        .map(|detail| detail.coefficient).collect()
 }
 
 fn project_probability(raw: &[f64], support: usize) -> (Vec<f32>, f64) {
@@ -74,9 +101,13 @@ fn project_probability(raw: &[f64], support: usize) -> (Vec<f32>, f64) {
     (probabilities, negative_mass)
 }
 
-pub fn reconstruct_haar(probabilities: &[f32], budget: usize) -> (Vec<f32>, f64) {
+pub fn reconstruct_interval_tree(
+    probabilities: &[f32],
+    budget: usize,
+    fanout: usize,
+) -> (Vec<f32>, f64) {
     assert!(budget > 0, "attention reconstruction budget must be positive");
-    let (mean, details) = haar_tree(probabilities);
+    let (mean, details) = interval_tree(probabilities, fanout);
     let keep_details = budget.saturating_sub(1).min(details.len());
     let mut detail_order: Vec<usize> = (0..details.len()).collect();
     detail_order.sort_by(|&a, &b| {
@@ -99,6 +130,38 @@ pub fn reconstruct_haar(probabilities: &[f32], budget: usize) -> (Vec<f32>, f64)
         }
     }
     project_probability(&raw, probabilities.len())
+}
+
+pub fn reconstruct_haar(probabilities: &[f32], budget: usize) -> (Vec<f32>, f64) {
+    reconstruct_interval_tree(probabilities, budget, 2)
+}
+
+/// Preserve exact attention inside the causal frontier microsegment and spend
+/// the remaining scalar budget on the far field's interval-tree coordinates.
+pub fn reconstruct_local_interval_tree(
+    probabilities: &[f32],
+    budget: usize,
+    local_width: usize,
+    fanout: usize,
+) -> (Vec<f32>, f64) {
+    assert!(local_width > 0, "local microsegment width must be positive");
+    let local = local_width.min(probabilities.len());
+    if local == probabilities.len() {
+        return (probabilities.to_vec(), 0.0);
+    }
+    assert!(budget > local,
+        "local-tree budget needs exact local values plus at least one far-field DC");
+    let far_end = probabilities.len() - local;
+    let far_mass: f64 = probabilities[..far_end].iter().map(|&x| x as f64).sum();
+    let far_normalized: Vec<f32> = probabilities[..far_end].iter()
+        .map(|&x| (x as f64 / far_mass) as f32).collect();
+    let (far, negative_mass) = reconstruct_interval_tree(
+        &far_normalized, budget - local, fanout,
+    );
+    let mut result = Vec::with_capacity(probabilities.len());
+    result.extend(far.into_iter().map(|x| (x as f64 * far_mass) as f32));
+    result.extend_from_slice(&probabilities[far_end..]);
+    (result, negative_mass * far_mass)
 }
 
 fn retained_support(probabilities: &[f32], indices: &[usize]) -> Vec<f32> {
@@ -400,6 +463,29 @@ mod tests {
         for (a, b) in probabilities.iter().zip(reconstructed) {
             assert!((*a - b).abs() < 1.0e-6, "{a} != {b}");
         }
+    }
+
+    #[test]
+    fn every_fanout_round_trips_prime_length_without_padding() {
+        let probabilities = [0.03, 0.07, 0.11, 0.13, 0.17, 0.19, 0.3];
+        for fanout in [2, 3, 4, 7] {
+            let (reconstructed, negative_mass) =
+                reconstruct_interval_tree(&probabilities, probabilities.len(), fanout);
+            assert!(negative_mass < 1.0e-12, "fanout={fanout}");
+            for (a, b) in probabilities.iter().zip(reconstructed) {
+                assert!((*a - b).abs() < 1.0e-6, "fanout={fanout}: {a} != {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_tree_preserves_microsegment_exactly() {
+        let probabilities = [0.03, 0.07, 0.11, 0.13, 0.17, 0.19, 0.3];
+        let (reconstructed, _) = reconstruct_local_interval_tree(
+            &probabilities, 5, 3, 3,
+        );
+        assert_eq!(&reconstructed[4..], &probabilities[4..]);
+        assert!((reconstructed.iter().sum::<f32>() - 1.0).abs() < 1.0e-6);
     }
 
     #[test]

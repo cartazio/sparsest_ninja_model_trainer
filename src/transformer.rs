@@ -618,6 +618,14 @@ impl Model {
                             for &budget in &probe.reconstruction_budgets {
                                 let (haar, negative_mass) =
                                     crate::attention_probe::reconstruct_haar(probabilities, budget);
+                                let (tree_f3, tree_f3_negative_mass) =
+                                    crate::attention_probe::reconstruct_interval_tree(
+                                        probabilities, budget, 3,
+                                    );
+                                let (tree_f4, tree_f4_negative_mass) =
+                                    crate::attention_probe::reconstruct_interval_tree(
+                                        probabilities, budget, 4,
+                                    );
                                 let top = crate::attention_probe::reconstruct_top_k(probabilities, budget);
                                 let local = crate::attention_probe::reconstruct_local(probabilities, budget);
                                 let random_support = crate::attention_probe::reconstruct_random(
@@ -625,12 +633,34 @@ impl Model {
                                     budget,
                                     |bound| random.uniform_below(bound as u64) as usize,
                                 );
-                                for (method, approximation, negative_mass) in [
+                                let mut reconstructions = vec![
                                     ("haar", &haar, negative_mass),
+                                    ("tree_f3", &tree_f3, tree_f3_negative_mass),
+                                    ("tree_f4", &tree_f4, tree_f4_negative_mass),
                                     ("top_k", &top, 0.0),
                                     ("local", &local, 0.0),
                                     ("random", &random_support, 0.0),
-                                ] {
+                                ];
+                                let local_tree_f2;
+                                let local_tree_f3;
+                                let local_tree_f4;
+                                if budget > 16 && probabilities.len() > 16 {
+                                    local_tree_f2 = crate::attention_probe::reconstruct_local_interval_tree(
+                                        probabilities, budget, 16, 2,
+                                    );
+                                    local_tree_f3 = crate::attention_probe::reconstruct_local_interval_tree(
+                                        probabilities, budget, 16, 3,
+                                    );
+                                    local_tree_f4 = crate::attention_probe::reconstruct_local_interval_tree(
+                                        probabilities, budget, 16, 4,
+                                    );
+                                    reconstructions.extend([
+                                        ("local16_tree_f2", &local_tree_f2.0, local_tree_f2.1),
+                                        ("local16_tree_f3", &local_tree_f3.0, local_tree_f3.1),
+                                        ("local16_tree_f4", &local_tree_f4.0, local_tree_f4.1),
+                                    ]);
+                                }
+                                for (method, approximation, negative_mass) in reconstructions {
                                     let comparison = crate::attention_probe::compare_reconstruction(
                                         probabilities, approximation, &values, dhd, upstream,
                                     );
