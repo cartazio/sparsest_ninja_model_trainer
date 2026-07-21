@@ -136,8 +136,10 @@ is not merely loading weights.
   allocator.
 - `src/attention_probe.rs`: exact attention-row compressibility metrics.
 - `scripts/capture_tracy_profile.sh`: Tracy capture workflow.
-- `scripts/mlx_tensor_exchange.py`: pending MLX GGUF/SafeTensors inspection and
-  exchange utility; keep independent of Rust checkpoint semantics.
+- `scripts/mlx_tensor_exchange.py`: PEP 723 MLX inspection and exact selected-
+  tensor export from MLX-readable GGUF/SafeTensors into verified SafeTensors.
+  Quantized GGUF encodings unsupported by MLX remain unsupported here. Keep
+  tensor exchange independent of Rust checkpoint semantics.
 
 The Cargo features `tracy` and `alloc-profile` both install a global allocator
 and are intentionally mutually exclusive.
