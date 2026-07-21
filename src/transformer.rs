@@ -2249,6 +2249,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     // Profiling sweeps may request zero so a nominal one-step run measures exactly
     // one training forward/backward rather than one train plus eight val forwards.
     let val_count = gi("--val_windows", 8).max(0) as usize;
+    let report_every = gi("--report_every", 50).max(1) as usize;
+    let val_every = gi("--val_every", report_every as i64).max(1) as usize;
     let val_starts = if val_count == 0 { Vec::new() } else { val_spans.fixed_starts(val_count) };
     let val_windows: Vec<(Vec<usize>, Vec<usize>)> = val_starts.iter().map(|&s| {
         corpus_window(data, s, t)
@@ -2561,13 +2563,17 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 m.cfg.attention_impl, corpus_sha, t0.elapsed().as_secs_f32()));
         }
 
-        if step % 50 == 0 || step == steps {
+        let report_due = step % report_every == 0 || step == steps;
+        let val_due = !val_windows.is_empty() && (step % val_every == 0 || step == steps);
+        if report_due || val_due {
             // deterministic val: fixed 8 windows, no per-step RNG draw
             let mut vl = 0.0f64;
-            for (vk, vg) in val_windows.iter() {
-                vl += (m.loss_and_grad(vk, vg, false) / t as f32) as f64;
+            if val_due {
+                for (vk, vg) in val_windows.iter() {
+                    vl += (m.loss_and_grad(vk, vg, false) / t as f32) as f64;
+                }
             }
-            vl = if val_windows.is_empty() { f64::NAN }
+            vl = if !val_due { f64::NAN }
                 else { vl / val_windows.len() as f64 };
             // generation fractions from last collection (or zeros if no collection yet)
             let live = last_stats.live_after.max(1) as f32;
@@ -2580,6 +2586,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 step, run_l / run_n.max(1) as f64, vl,
                 100.0 * cur_density, ctrl.lambda(), installed_ratio_set,
                 nf, yf, tf, t0.elapsed().as_secs_f32());
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
             run_l = 0.0;
             run_n = 0;
         }
