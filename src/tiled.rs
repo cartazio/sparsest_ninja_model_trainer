@@ -18,6 +18,8 @@
 //! Layout (axis_b RaggedTiles, specialized to B=8): block-CSR over an
 //! (rows/8)×(cols/8) tile grid; payload = colidx-parallel [64]f32 blocks.
 
+use numerical_layout::{Dense, Layout};
+
 pub const B: usize = 8;          // legacy/default tile edge
 pub const BB: usize = B * B;     // scalars per default tile
 pub const TOKEN_PANEL: usize = 16;
@@ -26,42 +28,6 @@ pub const TOKEN_PANEL: usize = 16;
 /// layout tiles; kernels never execute a remainder traversal.
 pub fn padded_token_extent(logical: usize) -> usize {
     logical.div_ceil(TOKEN_PANEL) * TOKEN_PANEL
-}
-
-// ---------------------------------------------------------------------------
-// Lawful layout layer (Carter: "tiles using arch in my hs shit").
-// The addressing semantics follow the Numerical Haskell Layout discipline:
-// a layout is (Idx, Addr, lookup: Idx ⇀ Addr, decode: Addr → Idx, first/next)
-// obeying the retraction law  lookup(i) = Some(a) ⇒ decode(a) = i,  and the
-// enumeration law (first/next visit each address exactly once ⇔ decode
-// injective). TiledMat is the PRODUCT layout  BlockCsrOuter ⊗ DenseInner8:
-//   decode(a_o, a_i) = decode_o(a_o) ⊙ (8,8) + decode_i(a_i)
-// and the product round-trip law holds wherever both component laws hold
-// (notes Prop 1.5). Kernels stay free to exploit the concrete representation;
-// the laws govern addressing, conversion, and every future transaction.
-// ---------------------------------------------------------------------------
-pub trait Layout {
-    type Idx: Copy + PartialEq + std::fmt::Debug;
-    type Addr: Copy;
-    fn lookup(&self, i: Self::Idx) -> Option<Self::Addr>;
-    fn decode(&self, a: Self::Addr) -> Self::Idx;
-    fn first(&self) -> Option<Self::Addr>;
-    fn next(&self, a: Self::Addr) -> Option<Self::Addr>;
-}
-
-/// Inner: dense row-major B×B tile. Total lookup; trivially lawful.
-pub struct DenseInner8;
-impl Layout for DenseInner8 {
-    type Idx = (u32, u32);
-    type Addr = u32;
-    fn lookup(&self, (r, c): (u32, u32)) -> Option<u32> {
-        if (r as usize) < B && (c as usize) < B { Some(r * B as u32 + c) } else { None }
-    }
-    fn decode(&self, a: u32) -> (u32, u32) { (a / B as u32, a % B as u32) }
-    fn first(&self) -> Option<u32> { Some(0) }
-    fn next(&self, a: u32) -> Option<u32> {
-        if (a as usize) + 1 < BB { Some(a + 1) } else { None }
-    }
 }
 
 impl<const TILE: usize> TiledMatN<TILE> {
@@ -629,8 +595,15 @@ mod tests {
             assert!(seen.insert(m.outer_decode(slot)), "duplicate outer decode");
         }
         // Inner layout total-order walk covers BB addresses once.
-        let (mut n, mut a) = (0usize, DenseInner8.first());
-        while let Some(x) = a { n += 1; a = DenseInner8.next(x); }
+        let inner = Dense::row([B, B]);
+        let (mut n, mut a) = (
+            0usize,
+            inner.address_range().map(|range| range.least),
+        );
+        while let Some(x) = a {
+            n += 1;
+            a = inner.next_addr(&x);
+        }
         assert_eq!(n, BB);
     }
 
