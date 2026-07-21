@@ -2,6 +2,21 @@
 //! W = U Vᵀ + S per layer (low-rank escape backbone + contribution-guided sparse spikes),
 //! AD written as explicit split/merge duals (see layer.rs / AD_AS_DUALITY.md).
 
+#[cfg(all(feature = "tracy", feature = "alloc-profile"))]
+compile_error!("features `tracy` and `alloc-profile` both install a global allocator; choose one");
+
+#[cfg(feature = "alloc-profile")]
+mod alloc_profile;
+
+#[cfg(feature = "alloc-profile")]
+#[global_allocator]
+static GLOBAL: alloc_profile::CountingAllocator = alloc_profile::CountingAllocator;
+
+#[cfg(all(feature = "tracy", not(feature = "alloc-profile")))]
+#[global_allocator]
+static GLOBAL: tracy_client::ProfiledAllocator<std::alloc::System> =
+    tracy_client::ProfiledAllocator::new(std::alloc::System, 0);
+
 mod autodiff;
 mod control;
 mod ctl;
@@ -12,18 +27,28 @@ mod layer;
 mod layout;
 mod lowrank;
 mod sparse;
+mod sme2;
 mod transformer;
 
 pub use sparse_cml::{budget, electrical, perf, rng};
 
 use ckpt::{rf32, rsc, wf32, wsc};
 use layer::{embed_gather, relu, relu_bwd, Layer};
+use memmap2::{Mmap, MmapOptions};
 use rng::Rng;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::time::Instant;
 
 const V: usize = 256;
+
+fn map_corpus(path: &str) -> Mmap {
+    let file = File::open(path).unwrap_or_else(|_| panic!("{} missing", path));
+    // SAFETY: the corpus is treated as immutable for the process lifetime. Corpus builders
+    // publish by atomic rename, so the mapped inode is never modified underneath this map.
+    unsafe { MmapOptions::new().map(&file) }
+        .unwrap_or_else(|e| panic!("cannot mmap {}: {}", path, e))
+}
 
 struct Cfg {
     t: usize, de: usize, h: u32,
@@ -64,6 +89,15 @@ fn forward(l1: &mut Layer, l2: &mut Layer, emb: &[f32], ctx: &[u8], cfg: &Cfg)
 }
 
 fn main() {
+    #[cfg(feature = "tracy")]
+    let _tracy_client = {
+        let client = tracy_client::Client::start();
+        client.set_thread_name("nightroad-main");
+        client
+    };
+    #[cfg(feature = "tracy")]
+    let _tracy_process = tracy_client::span!("nightroad process");
+
     let a: Vec<String> = std::env::args().collect();
     let gf = |k: &str, d: f32| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
     let gi = |k: &str, d: i64| a.windows(2).find(|w| w[0] == k).map(|w| w[1].parse().unwrap()).unwrap_or(d);
@@ -79,7 +113,7 @@ fn main() {
         return;
     }
     if gi("--transformer", 0) != 0 {
-        let data = std::fs::read(&data_path).unwrap_or_else(|_| panic!("{} missing", data_path));
+        let data = map_corpus(&data_path);
         transformer::run(&data, gu("--seed", 0), gi("--steps", 2000) as usize, gi("--structured", 0) != 0);
         return;
     }
@@ -95,7 +129,9 @@ fn main() {
     let din = cfg.t * cfg.de;
     let ambient = cfg.h as u64 * din as u64 + V as u64 * cfg.h as u64;
 
-    let data = std::fs::read(&data_path).unwrap_or_else(|_| panic!("{} missing", data_path));
+    let data = map_corpus(&data_path);
+    assert!(data.len() <= u32::MAX as usize,
+            "the legacy sans-replacement MLP sampler supports corpora up to 4 GiB; use --transformer for the large-corpus path");
     let n_train = (data.len() as f64 * 0.95) as usize;
     // sans-replacement epoch sampling: shuffled pool of train start positions
     let mut starts: Vec<u32> = (0..(n_train - cfg.t - 1)).step_by(cfg.stride.max(1))

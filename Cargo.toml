@@ -6,6 +6,22 @@ authors = ["Carter Schonwald <carter@cstheory.net>"]
 
 [dependencies]
 approx-chol = { path = "vendor/approx-chol" }
+memmap2 = "0.9"
+tracy-client = { version = "=0.18.4", optional = true, default-features = false, features = [
+  "enable",
+  "system-tracing",
+  "context-switch-tracing",
+  "sampling",
+  "code-transfer",
+  "callstack-inlines",
+  "only-localhost",
+  "flush-on-exit",
+] }
+
+[features]
+default = []
+tracy = ["dep:tracy-client"]
+alloc-profile = []
 
 [[bin]]
 name = "sparse_cml"
@@ -14,3 +30,11 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Optimized native-profiling build. Keep the release optimizer and LTO while
+# preserving symbolized stacks for Instruments/xctrace and `sample(1)`.
+[profile.profiling]
+inherits = "release"
+debug = 2
+strip = "none"
+split-debuginfo = "packed"

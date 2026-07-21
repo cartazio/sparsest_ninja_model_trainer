@@ -34,12 +34,22 @@ use std::io::{Read, Write};
 pub fn initial_young_age(seed: u64, matrix_id: u64, row: u32, col: u32, promote_after: u16) -> u16 {
     if promote_after == 0 { return 0; }
     const DOMAIN: &[u8] = b"cml/generation/young-initial-age/v1";
-    let mut buf = Vec::with_capacity(DOMAIN.len() + 8 + 8 + 4 + 4);
-    buf.extend_from_slice(DOMAIN);
-    buf.extend_from_slice(&seed.to_le_bytes());
-    buf.extend_from_slice(&matrix_id.to_le_bytes());
-    buf.extend_from_slice(&row.to_le_bytes());
-    buf.extend_from_slice(&col.to_le_bytes());
+    // This runs once per born-live coordinate. A heap Vec here caused one 64-byte
+    // malloc per coordinate (10,000,019 calls in the mini profiling workload).
+    // The preimage has a compile-time-fixed width, so keep it on the stack.
+    const PREIMAGE_LEN: usize = DOMAIN.len() + 8 + 8 + 4 + 4;
+    let mut buf = [0u8; PREIMAGE_LEN];
+    let mut off = 0;
+    for bytes in [
+        DOMAIN,
+        &seed.to_le_bytes(),
+        &matrix_id.to_le_bytes(),
+        &row.to_le_bytes(),
+        &col.to_le_bytes(),
+    ] {
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+        off += bytes.len();
+    }
     let d = keccak256(&buf);
     let x = u64::from_le_bytes(d[..8].try_into().unwrap());
     (x % promote_after as u64) as u16

@@ -113,7 +113,7 @@ impl Drop for Ctl {
 
 /// Append-only dataset trace: window start offsets in sampling order.
 pub struct Trace {
-    pub starts: Vec<u32>,
+    pub starts: Vec<u64>,
     flushed: usize,
     path: String,
 }
@@ -122,13 +122,13 @@ impl Trace {
     pub fn new(path: &str, corpus_sha_hex: &str, seed: u64, t: usize, batch: usize) -> Trace {
         let meta = format!(
             "corpus_sha256={corpus_sha_hex}\nseed={seed}\nwindow_t={t}\nbatch={batch}\n\
-             format=u32le window start offsets, one per (step,batch-slot), sampling order\n");
+             format=u64le window start offsets, one per (step,batch-slot), sampling order\n");
         let _ = std::fs::write(format!("{path}.meta"), meta);
         Trace { starts: Vec::new(), flushed: 0, path: path.to_string() }
     }
 
     #[inline]
-    pub fn record(&mut self, start: usize) { self.starts.push(start as u32); }
+    pub fn record(&mut self, start: usize) { self.starts.push(start as u64); }
 
     /// Append unflushed entries (atomic-enough: single append write of the delta).
     pub fn flush(&mut self) -> usize {
@@ -138,7 +138,7 @@ impl Trace {
                 .create(true).append(true).open(&self.path)
             {
                 let delta = &self.starts[self.flushed..];
-                let mut buf = Vec::with_capacity(delta.len() * 4);
+                let mut buf = Vec::with_capacity(delta.len() * 8);
                 for &s in delta { buf.extend_from_slice(&s.to_le_bytes()); }
                 if f.write_all(&buf).is_ok() { self.flushed = self.starts.len(); }
             }
@@ -218,8 +218,8 @@ mod tests {
         tr.record(44);
         assert_eq!(tr.flush(), 4);
         let bytes = std::fs::read(&tp).unwrap();
-        assert_eq!(bytes.len(), 16);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 44);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 44);
         let _ = std::fs::remove_file(&tp);
         let _ = std::fs::remove_file(format!("{tp_s}.meta"));
     }

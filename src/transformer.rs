@@ -384,6 +384,8 @@ impl Model {
 
     /// Full forward+backward for one sequence; returns mean cross-entropy loss and fills grads.
     pub fn loss_and_grad(&mut self, tokens: &[usize], targets: &[usize], grad: bool) -> f32 {
+        #[cfg(feature = "alloc-profile")]
+        let alloc_forward = crate::alloc_profile::Snapshot::now();
         self.perf.start("end_to_end");
         let t_len = tokens.len();
         let d = self.cfg.d_model;
@@ -416,7 +418,9 @@ impl Model {
             let nh = spec.n_head;
             let heads_per_kv = nh / spec.n_kv_head;
             let scale = if self.cfg.gemma4 { 1.0 } else { 1.0 / (dhd as f32).sqrt() };
-            let hin = h.clone(); // block input, needed by n1 backward
+            // Block input is needed only by n1 backward. Validation has no adjoint,
+            // so retaining a second Txd copy there is pure allocation churn.
+            let hin = if grad { h.clone() } else { Vec::new() };
             // --- attention ---
             let (mut xn1, mut r1) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len));
             let (mut q_raw, mut k_raw, mut v_raw) = (Vec::with_capacity(t_len), Vec::with_capacity(t_len), Vec::with_capacity(t_len));
@@ -433,10 +437,12 @@ impl Model {
                 if let Some(wv) = self.blocks[bi].wv.as_mut() {
                     wv.s.forward_add(&xn, &mut vr); wv.lr.forward_add(&xn, &mut vr);
                 }
-                let mut qt = qr.clone(); let mut kt = kr.clone(); let mut vt = vr.clone();
-                let (mut qrt, mut krt, mut vrt) = (Vec::new(), Vec::new(), Vec::new());
-                if self.cfg.gemma4 {
-                    qt.clear(); kt.clear(); vt.clear();
+                // Gemma needs both raw projections and normalized/rotated values for
+                // its adjoint. Mini has no q/k normalization, so transfer ownership
+                // directly instead of cloning three model-width vectors per token.
+                let (mut qt, mut kt, vt, raw, qrt, krt, vrt) = if self.cfg.gemma4 {
+                    let (mut qt, mut kt, mut vt) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut qrt, mut krt, mut vrt) = (Vec::new(), Vec::new(), Vec::new());
                     for head in 0..nh {
                         let b = head * dhd;
                         let (z, rr) = self.blocks[bi].q_norm.forward(&qr[b..b + dhd]);
@@ -448,10 +454,15 @@ impl Model {
                         let (zv, rv) = unit_rms_forward(&vr[b..b + dhd], 1e-6);
                         kt.extend(zk); vt.extend(zv); krt.push(rk); vrt.push(rv);
                     }
-                }
+                    (qt, kt, vt, Some((qr, kr, vr)), qrt, krt, vrt)
+                } else {
+                    (qr, kr, vr, None, Vec::new(), Vec::new(), Vec::new())
+                };
                 Self::rope(&mut qt, t, spec); Self::rope(&mut kt, t, spec);
                 xn1.push(xn); r1.push(r);
-                q_raw.push(qr); k_raw.push(kr); v_raw.push(vr);
+                if let Some((qr, kr, vr)) = raw {
+                    q_raw.push(qr); k_raw.push(kr); v_raw.push(vr);
+                }
                 q_r.push(qrt); k_r.push(krt); v_r.push(vrt);
                 q.push(qt); k.push(kt); v.push(vt);
             }
@@ -493,7 +504,7 @@ impl Model {
                     let (z, r) = self.blocks[bi].post_attn.forward(&o);
                     attn_raw.push(o); r_post_attn.push(r); attn_out.push(z);
                 } else {
-                    attn_raw.push(o.clone()); r_post_attn.push(1.0); attn_out.push(o);
+                    r_post_attn.push(1.0); attn_out.push(o);
                 }
             }
             self.perf.stop("linear_fwd");
@@ -517,12 +528,14 @@ impl Model {
                 }).collect();
                 let mut raw = vec![0f32; d];
                 self.blocks[bi].wd.s.forward_add(&act, &mut raw); self.blocks[bi].wd.lr.forward_add(&act, &mut raw);
-                let (mut yt, rpost) = if self.cfg.gemma4 {
-                    self.blocks[bi].post_ff.forward(&raw)
-                } else { (raw.clone(), 1.0) };
+                let (mut yt, rpost, raw_cache) = if self.cfg.gemma4 {
+                    let (yt, rpost) = self.blocks[bi].post_ff.forward(&raw);
+                    (yt, rpost, Some(raw))
+                } else { (raw, 1.0, None) };
                 for i in 0..d { yt[i] += a[t][i]; } // residual
                 xn2.push(xn); r2.push(r); gs.push(gt); us.push(ut);
-                ff_raw.push(raw); r_post_ff.push(rpost); y.push(yt);
+                if let Some(raw) = raw_cache { ff_raw.push(raw); }
+                r_post_ff.push(rpost); y.push(yt);
             }
             self.perf.stop("linear_fwd");
             self.perf.stop("mlp_core");
@@ -573,8 +586,12 @@ impl Model {
             hf.push(h_n);
         }
 
+        #[cfg(feature = "alloc-profile")]
+        alloc_forward.report_since(if grad { "train.forward" } else { "val.forward" });
         if !grad { self.perf.stop("end_to_end"); return loss; }
         // ---- backward through stack ----
+        #[cfg(feature = "alloc-profile")]
+        let alloc_backward = crate::alloc_profile::Snapshot::now();
         self.perf.start("linear_bwd");
         let mut dh: Vec<Vec<f32>> = (0..t_len).map(|t| self.norm_f.backward(&h[t], rf[t], &dhf[t])).collect();
 
@@ -589,6 +606,7 @@ impl Model {
             let scale = if self.cfg.gemma4 { 1.0 } else { 1.0 / (dhd as f32).sqrt() };
             // y = a + ffn(n2(a));  dh is grad wrt y
             let mut da: Vec<Vec<f32>> = c.a.iter().map(|_| vec![0f32; d]).collect();
+            self.perf.start("mlp_bwd");
             for t in 0..t_len {
                 // residual: da += dh ; dffn_out = dh
                 for i in 0..d { da[t][i] += dh[t][i]; }
@@ -603,13 +621,17 @@ impl Model {
                 self.blocks[bi].wd.s.backward(&act, &dff_out, &mut d_act);
                 self.blocks[bi].wd.lr.backward(&act, &dff_out, &mut d_act);
                 // swiglu: a_i = silu(g_i)*u_i
-                let mut dg = vec![0f32; self.cfg.d_ff]; let mut du = vec![0f32; self.cfg.d_ff];
+                // `act` is dead after wd.backward and `d_act` is consumed elementwise.
+                // Reuse both buffers for dg/du instead of allocating two more d_ff vectors.
+                let mut dg = act;
+                let mut du = d_act;
                 for i in 0..self.cfg.d_ff {
                     let (act_g, dact_g) = if self.cfg.gemma4 {
                         (gelu_tanh(c.g[t][i]), dgelu_tanh(c.g[t][i]))
                     } else { (silu(c.g[t][i]), dsilu(c.g[t][i])) };
-                    du[i] = d_act[i] * act_g;
-                    dg[i] = d_act[i] * c.u[t][i] * dact_g;
+                    let d = du[i];
+                    du[i] = d * act_g;
+                    dg[i] = d * c.u[t][i] * dact_g;
                 }
                 let mut dxn2 = vec![0f32; d];
                 self.blocks[bi].wg.s.backward(&c.xn2[t], &dg, &mut dxn2);
@@ -619,10 +641,12 @@ impl Model {
                 let dn2 = self.blocks[bi].n2.backward(&c.a[t], c.r2[t], &dxn2);
                 for i in 0..d { da[t][i] += dn2[i]; }
             }
+            self.perf.stop("mlp_bwd");
             // a = h_in + attn(n1(h_in)); da is grad wrt a
             let mut dh_in: Vec<Vec<f32>> = (0..t_len).map(|_| vec![0f32; d]).collect();
             // wo backward -> dah
             let mut dah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
+            self.perf.start("projection_bwd");
             for t in 0..t_len {
                 for i in 0..d { dh_in[t][i] += da[t][i]; } // residual identity
                 let datt = if self.cfg.gemma4 {
@@ -633,10 +657,12 @@ impl Model {
                 self.blocks[bi].wo.lr.backward(&c.ah[t], &datt, &mut daht);
                 dah[t] = daht;
             }
+            self.perf.stop("projection_bwd");
             // attention backward -> dq,dk,dv
             let mut dq: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len];
             let mut dk: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
             let mut dv: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
+            self.perf.start("attention_bwd");
             for head in 0..nh {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
@@ -662,7 +688,9 @@ impl Model {
                     }
                 }
             }
+            self.perf.stop("attention_bwd");
             // rope backward on dq,dk then projections
+            self.perf.start("projection_bwd");
             for t in 0..t_len {
                 Self::rope_bwd(&mut dq[t], t, spec); Self::rope_bwd(&mut dk[t], t, spec);
                 let (mut dq_raw, mut dk_raw, mut dv_raw) = (dq[t].clone(), dk[t].clone(), dv[t].clone());
@@ -698,12 +726,15 @@ impl Model {
                 let dn1 = self.blocks[bi].n1.backward(&c.hin[t], c.r1[t], &dxn1);
                 for i in 0..d { dh_in[t][i] += dn1[i]; }
             }
+            self.perf.stop("projection_bwd");
             dh = dh_in;
         }
         // embedding input grads
         for t in 0..t_len { let tok = tokens[t]; for i in 0..d { self.emb_g[tok * d + i] += embed_scale * dh[t][i]; } }
         self.perf.stop("linear_bwd");
         self.perf.stop("end_to_end");
+        #[cfg(feature = "alloc-profile")]
+        alloc_backward.report_since("train.backward");
         loss
     }
 
@@ -1301,6 +1332,82 @@ impl Model {
     pub fn perf_report(&self) { self.perf.report(); }
 }
 
+#[derive(Debug)]
+struct CorpusSpans {
+    spans: Vec<(usize, usize)>,
+    cumulative_starts: Vec<u64>,
+    total_starts: u64,
+}
+
+impl CorpusSpans {
+    fn from_ranges(ranges: impl IntoIterator<Item = (usize, usize)>,
+                   seq_len: usize, data_len: usize) -> Result<Self, String> {
+        let mut spans = Vec::new();
+        let mut cumulative_starts = Vec::new();
+        let mut total_starts = 0u64;
+        for (start, end) in ranges {
+            if start >= end || end > data_len {
+                return Err(format!("invalid corpus span [{start},{end}) for {data_len} bytes"));
+            }
+            let count = end.saturating_sub(start).saturating_sub(seq_len) as u64;
+            if count == 0 { continue; }
+            total_starts = total_starts.checked_add(count)
+                .ok_or_else(|| "corpus window count overflow".to_string())?;
+            spans.push((start, end));
+            cumulative_starts.push(total_starts);
+        }
+        if spans.is_empty() {
+            return Err(format!("no corpus span is longer than seq_len={seq_len}"));
+        }
+        Ok(Self { spans, cumulative_starts, total_starts })
+    }
+
+    fn from_tsv(path: &str, wanted_split: &str, seq_len: usize,
+                data_len: usize) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut ranges = Vec::new();
+        for (line_no, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let mut fields = line.split('\t');
+            let split = fields.next().unwrap_or("");
+            let start = fields.next().ok_or_else(|| format!("{path}:{} missing start", line_no + 1))?
+                .parse::<usize>().map_err(|e| format!("{path}:{} bad start: {e}", line_no + 1))?;
+            let end = fields.next().ok_or_else(|| format!("{path}:{} missing end", line_no + 1))?
+                .parse::<usize>().map_err(|e| format!("{path}:{} bad end: {e}", line_no + 1))?;
+            if split == wanted_split { ranges.push((start, end)); }
+        }
+        Self::from_ranges(ranges, seq_len, data_len)
+            .map_err(|e| format!("{path} split={wanted_split}: {e}"))
+    }
+
+    fn start_at(&self, logical: u64) -> usize {
+        debug_assert!(logical < self.total_starts);
+        let span = self.cumulative_starts.partition_point(|&end| end <= logical);
+        let prior = if span == 0 { 0 } else { self.cumulative_starts[span - 1] };
+        self.spans[span].0 + (logical - prior) as usize
+    }
+
+    fn sample_start(&self, rng: &mut Rng) -> usize {
+        self.start_at(rng.next_u64() % self.total_starts)
+    }
+
+    fn fixed_starts(&self, count: usize) -> Vec<usize> {
+        assert!(count > 0);
+        (0..count).map(|i| {
+            let logical = if count == 1 { 0 } else {
+                (self.total_starts - 1) * i as u64 / (count - 1) as u64
+            };
+            self.start_at(logical)
+        }).collect()
+    }
+}
+
+fn corpus_window(data: &[u8], start: usize, seq_len: usize) -> (Vec<usize>, Vec<usize>) {
+    let toks = (0..seq_len).map(|i| data[start + i] as usize).collect();
+    let tgts = (0..seq_len).map(|i| data[start + i + 1] as usize).collect();
+    (toks, tgts)
+}
+
 /// Grad-check (finite differences on the embedding) then train the FULL ultra-sparse CML
 /// transformer: born-dense → contribution-decimated to a density budget, ring + separable
 /// regrowth firing, low-rank escape backbone. Full release.
@@ -1446,7 +1553,11 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     println!("# seeds run={} init={} data={} dynamics={} electrical={}",
         seed, init_seed, data_seed, dynamics_seed, electrical_root_seed);
     let t = cfg.seq_len;
+    #[cfg(feature = "alloc-profile")]
+    let alloc_model = crate::alloc_profile::Snapshot::now();
     let mut m = Model::new(cfg, init_seed, young_promote_after, &mut init_rng);
+    #[cfg(feature = "alloc-profile")]
+    alloc_model.report_since("model.new");
     let (nz0, tot0) = m.density();
     println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
              env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
@@ -1454,10 +1565,21 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
              100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
     let n_train = (data.len() as f64 * 0.95) as usize;
     let mut pos = Rng::new(data_seed);
-    let win = |pos: &mut Rng, lo: usize, hi: usize| -> (usize, Vec<usize>, Vec<usize>) {
-        let s = lo + (pos.next_u64() as usize) % (hi - lo - t - 2);
-        let toks: Vec<usize> = (0..t).map(|i| data[s + i] as usize).collect();
-        let tgts: Vec<usize> = (0..t).map(|i| data[s + i + 1] as usize).collect();
+    let span_path = gs("--corpus_spans", "");
+    let (train_spans, val_spans) = if span_path.is_empty() {
+        (CorpusSpans::from_ranges([(0, n_train)], t, data.len()).unwrap(),
+         CorpusSpans::from_ranges([(n_train, data.len())], t, data.len()).unwrap())
+    } else {
+        (CorpusSpans::from_tsv(&span_path, "train", t, data.len()).unwrap_or_else(|e| panic!("{e}")),
+         CorpusSpans::from_tsv(&span_path, "val", t, data.len()).unwrap_or_else(|e| panic!("{e}")))
+    };
+    println!("# corpus spans train_docs={} train_windows={} val_docs={} val_windows={} index={}",
+             train_spans.spans.len(), train_spans.total_starts,
+             val_spans.spans.len(), val_spans.total_starts,
+             if span_path.is_empty() { "legacy-95/5" } else { &span_path });
+    let win = |pos: &mut Rng, spans: &CorpusSpans| -> (usize, Vec<usize>, Vec<usize>) {
+        let s = spans.sample_start(pos);
+        let (toks, tgts) = corpus_window(data, s, t);
         (s, toks, tgts)
     };
     // ---- control plane + dataset trace (ctl.rs). --ctl <sock> enables; trace always on.
@@ -1490,7 +1612,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
 
     // ---- finite-difference gradient check (skipped on resume) ----
     if !resume && gi("--grad_check", if gemma4 { 0 } else { 1 }) != 0 {
-    let (_s0, tk, tg) = win(&mut pos, 0, n_train);
+    let (_s0, tk, tg) = win(&mut pos, &train_spans);
     m.zero_grad();
     let l0 = m.loss_and_grad(&tk, &tg, true);
     let eps = 1e-3f32;
@@ -1512,12 +1634,13 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     }
 
     // ---- deterministic validation windows (directive fix: prev 0.6-nat swings were
-    // confounded with changing val windows). 8 fixed held-out starts, evenly spaced.
-    let n_val = data.len() - n_train;
-    let val_starts: Vec<usize> = (0..8).map(|i| n_train + (n_val - t - 2) * i / 8).collect();
+    // confounded with changing val windows). Defaults to 8 fixed held-out starts.
+    // Profiling sweeps may request zero so a nominal one-step run measures exactly
+    // one training forward/backward rather than one train plus eight val forwards.
+    let val_count = gi("--val_windows", 8).max(0) as usize;
+    let val_starts = if val_count == 0 { Vec::new() } else { val_spans.fixed_starts(val_count) };
     let val_windows: Vec<(Vec<usize>, Vec<usize>)> = val_starts.iter().map(|&s| {
-        ((0..t).map(|i| data[s + i] as usize).collect(),
-         (0..t).map(|i| data[s + i + 1] as usize).collect())
+        corpus_window(data, s, t)
     }).collect();
 
     println!("step\ttask\tval\tdensity%\tlambda\tratio_set\tnursery%\tyoung%\ttenured%\twall");
@@ -1570,7 +1693,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         m.zero_grad();
         let mut l = 0.0f32;
         for _ in 0..batch {
-            let (ws, tk, tg) = win(&mut pos, 0, n_train);
+            let (ws, tk, tg) = win(&mut pos, &train_spans);
             trace.record(ws);
             m.mb_snapshot();
             l += m.loss_and_grad(&tk, &tg, true);
@@ -1601,7 +1724,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                     // Deterministic val (same fixed windows as periodic logging).
                     let mut v = 0.0f32;
                     for (vt, vg) in &val_windows { v += m.loss_and_grad(vt, vg, false); }
-                    let v = v / (val_windows.len() as f32 * t as f32);
+                    let v = if val_windows.is_empty() { f32::NAN }
+                        else { v / (val_windows.len() as f32 * t as f32) };
                     let (nz, tot) = m.density();
                     let block = format!(
                         "SNAP step={} wall={:.1} task_last={:.4} val={:.4} density={:.5} live={} \
@@ -1819,7 +1943,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             for (vk, vg) in val_windows.iter() {
                 vl += (m.loss_and_grad(vk, vg, false) / t as f32) as f64;
             }
-            vl /= val_windows.len() as f64;
+            vl = if val_windows.is_empty() { f64::NAN }
+                else { vl / val_windows.len() as f64 };
             // generation fractions from last collection (or zeros if no collection yet)
             let live = last_stats.live_after.max(1) as f32;
             let (nf, yf, tf) = (
