@@ -170,6 +170,41 @@ across all arms. Repeat the entire matched block with independently generated
 seeds to measure robustness. Never switch between paired and unpaired reporting
 according to which makes an arm look better.
 
+### RNG hygiene
+
+The experiment root, stream topology, and leaf generator are distinct objects:
+
+1. Draw one 256-bit experiment root from the operating-system CSPRNG. Record it
+   in full. Omitting a seed means a new experiment, not an implicit all-zero
+   seed.
+2. Derive consumer roots with a versioned cryptographic hash over an
+   unambiguous typed preimage such as `(protocol, domain, logical key, root)`.
+   Current target domains include parameter initialization, training data,
+   dynamics, evaluation, electrical collection, and worker/event identity.
+   XOR constants and packed magic integers are not a derivation protocol.
+3. Use a statistically strong, fast local engine for hot draws. The current M4
+   candidate is L64X128Mix; engine choice remains an empirical parameter until
+   end-to-end trainer measurements are recorded.
+4. Give optional or control-flow-sensitive consumers independent derived
+   streams. Enabling a resistance sketch, ablation, logger, or alternate solver
+   must not shift the training-data or collector stream.
+5. A matched comparison reuses the root only when this denotes the same logical
+   random objects. If arm control flow would consume a shared stream
+   differently, isolate typed substreams or materialize the sampled example IDs
+   before running the arms.
+6. A checkpoint stores the complete engine state plus any distribution-local
+   cache such as the Box--Muller spare. Algorithm name and protocol version are
+   part of the schema. Incompatible legacy states fail loudly.
+7. Sampling an integer below a bound uses rejection or another proven unbiased
+   mapping. Do not write `next_u64() % bound` in experiment code.
+
+Follow Orange's separation of concerns: stream topology is composed explicitly;
+distribution algorithms ask only for narrow capabilities such as random bits,
+an unbiased bounded integer, a unit float, or a Bernoulli draw. In Rust, name
+split composition explicitly (`zip_split`, `and_then_split`) or interpret a
+sampler syntax tree. Do not disguise split-state behavior as an ordinary lawful
+state monad.
+
 Headline metrics need standard reference mechanisms. For the bidirectional
 reinterpretation work, the minimum comparison set is:
 
