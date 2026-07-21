@@ -1,0 +1,9 @@
+# Deep real-text corpus from the local Project Gutenberg pulp-SF snapshot.
+# The builder records the archive member, byte span, split, and payload hash for
+# every document. The source archive itself remains outside Git.
+
+[[source]]
+kind = "zip_text"
+path = "~/Library/Mobile Documents/com~apple~CloudDocs/2026 generative docs/pulpsf corpus v1 20260711T2153NYC 1a5c83498fe1.zip"
+member_glob = "pulpsf_corpus_v1_20260711T2153NYC_1a5c83498fe1/text/*.txt"
+tags = ["project-gutenberg", "science-fiction", "pulp"]
