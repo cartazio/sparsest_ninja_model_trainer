@@ -13,3 +13,4 @@
 /data/
 /.corpus-cache/
 /tmp/
+notes/*.log
