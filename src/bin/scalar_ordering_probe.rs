@@ -9,6 +9,23 @@ fn shuffle(values: &mut [u32], rng: &mut Stream<ScalarOrderingTopology>) {
     }
 }
 
+fn matching(
+    width: usize,
+    used_targets: &[Vec<u32>],
+    allow_overlap: bool,
+    rng: &mut Stream<ScalarOrderingTopology>,
+) -> Vec<u32> {
+    loop {
+        let mut permutation: Vec<u32> = (0..width as u32).collect();
+        shuffle(&mut permutation, rng);
+        if allow_overlap || permutation.iter().enumerate()
+            .all(|(source, target)| !used_targets[source].contains(target))
+        {
+            return permutation;
+        }
+    }
+}
+
 /// Estimate the second singular value of D_l^-1/2 A D_r^-1/2.  The trivial
 /// degree-weighted singular vector is projected out after every Gram iteration.
 fn normalized_second_singular(
@@ -77,14 +94,19 @@ fn main() {
     };
     let stages = integer("--stages", 33);
     let width = integer("--width", 257);
-    let strand_families = integer("--strand-families", 1);
+    let path_covers = arguments.windows(2)
+        .find(|pair| pair[0] == "--path-covers")
+        .or_else(|| arguments.windows(2).find(|pair| pair[0] == "--strand-families"))
+        .map(|pair| pair[1].parse().expect("invalid path-cover count"))
+        .unwrap_or(1usize);
     let crosslinks_per_cut = integer("--crosslinks-per-cut", 0);
+    let allow_overlap = arguments.iter().any(|argument| argument == "--allow-overlap");
     let tile_widths_text = arguments.windows(2)
         .find(|pair| pair[0] == "--tile-widths").map(|pair| pair[1].as_str())
         .unwrap_or("4,7,8,16,17,31,32,61,64,67");
     let tile_widths: Vec<usize> = tile_widths_text.split(',')
         .map(|text| text.parse().expect("invalid tile width")).collect();
-    assert!(stages >= 2 && width > 0 && strand_families > 0);
+    assert!(stages >= 2 && width > 0 && path_covers > 0 && path_covers <= width);
     assert!(tile_widths.iter().all(|&tile| tile > 0));
 
     let supplied_seed = arguments.windows(2).find(|pair| pair[0] == "--seed")
@@ -99,13 +121,14 @@ fn main() {
     let node_count = stages * width;
     assert!(node_count <= u32::MAX as usize);
     let mut edges = Vec::<(u32, u32)>::with_capacity(
-        (stages - 1) * (strand_families * width + crosslinks_per_cut));
+        (stages - 1) * (path_covers * width + crosslinks_per_cut));
     let mut cut_edges = vec![Vec::<(usize, usize)>::new(); stages - 1];
     for stage in 0..stages - 1 {
-        for _ in 0..strand_families {
-            let mut permutation: Vec<u32> = (0..width as u32).collect();
-            shuffle(&mut permutation, &mut rng);
+        let mut used_targets = vec![Vec::<u32>::with_capacity(path_covers); width];
+        for _ in 0..path_covers {
+            let permutation = matching(width, &used_targets, allow_overlap, &mut rng);
             for source in 0..width {
+                used_targets[source].push(permutation[source]);
                 cut_edges[stage].push((source, permutation[source] as usize));
                 edges.push(((stage * width + source) as u32,
                             ((stage + 1) * width + permutation[source] as usize) as u32));
@@ -123,8 +146,10 @@ fn main() {
         std::iter::repeat_n(stage as u32, width)
     }).collect();
     let graph = Graph::from_namespaced_edges(node_count, edges, namespaces);
-    println!("STRAND_ORDER_PROBE schema=1 experiment_seed={} seed_origin={} stages={} width={} strand_families={} crosslinks_per_cut={}",
-        root.to_hex(), seed_origin, stages, width, strand_families, crosslinks_per_cut);
+    println!("STRAND_ORDER_PROBE schema=3 experiment_seed={} seed_origin={} stages={} width={} path_covers={} strands_per_cover={} total_strands={} matching_overlap={} simple_regular_per_cut={} crosslinks_per_cut={}",
+        root.to_hex(), seed_origin, stages, width, path_covers, width,
+        path_covers * width, if allow_overlap { "allowed" } else { "forbidden" },
+        !allow_overlap, crosslinks_per_cut);
     let mut lambda2: Vec<f64> = cut_edges.iter().map(|cut| {
         normalized_second_singular(width, cut, &mut measurement_rng)
     }).collect();

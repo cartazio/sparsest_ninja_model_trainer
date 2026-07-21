@@ -11,16 +11,35 @@ fn shuffle(values: &mut [usize], rng: &mut Stream<TokenAttentionTopology>) {
     }
 }
 
-fn expander_support(
+fn matching(
     tokens: usize,
-    families: usize,
+    used_sources: &[Vec<usize>],
+    allow_overlap: bool,
     rng: &mut Stream<TokenAttentionTopology>,
-) -> Vec<Vec<usize>> {
-    let mut incoming = vec![Vec::with_capacity(families); tokens];
-    for _ in 0..families {
+) -> Vec<usize> {
+    loop {
         let mut destination: Vec<usize> = (0..tokens).collect();
         shuffle(&mut destination, rng);
-        for source in 0..tokens { incoming[destination[source]].push(source); }
+        let mut source_for_target = vec![0usize; tokens];
+        for source in 0..tokens { source_for_target[destination[source]] = source; }
+        if allow_overlap || source_for_target.iter().enumerate()
+            .all(|(target, source)| !used_sources[target].contains(source))
+        {
+            return source_for_target;
+        }
+    }
+}
+
+fn expander_support(
+    tokens: usize,
+    path_covers: usize,
+    allow_overlap: bool,
+    rng: &mut Stream<TokenAttentionTopology>,
+) -> Vec<Vec<usize>> {
+    let mut incoming = vec![Vec::with_capacity(path_covers); tokens];
+    for _ in 0..path_covers {
+        let source_for_target = matching(tokens, &incoming, allow_overlap, rng);
+        for target in 0..tokens { incoming[target].push(source_for_target[target]); }
     }
     for sources in &mut incoming { sources.sort_unstable(); sources.dedup(); }
     incoming
@@ -210,14 +229,20 @@ fn main() {
     };
     let tokens = integer("--tokens", 257);
     let lanes = integer("--lanes", 64);
-    let families = integer("--families", 4);
+    let path_covers = arguments.windows(2)
+        .find(|pair| pair[0] == "--path-covers")
+        .or_else(|| arguments.windows(2).find(|pair| pair[0] == "--families"))
+        .map(|pair| pair[1].parse().expect("invalid path-cover count"))
+        .unwrap_or(4usize);
     let local_radius = integer("--local-radius", 4);
     let iterations = integer("--iterations", 7);
+    let allow_overlap = arguments.iter().any(|argument| argument == "--allow-overlap");
     let selected_pattern = arguments.windows(2).find(|pair| pair[0] == "--pattern")
         .map(|pair| pair[1].as_str()).unwrap_or("all");
     assert!(["all", "dense", "local", "expander", "local_expander"]
         .contains(&selected_pattern), "invalid --pattern {selected_pattern:?}");
-    assert!(tokens > 1 && lanes > 0 && families > 0 && iterations > 0);
+    assert!(tokens > 1 && lanes > 0 && path_covers > 0
+        && path_covers <= tokens && iterations > 0);
     let supplied_seed = arguments.windows(2).find(|pair| pair[0] == "--seed")
         .map(|pair| ExperimentSeed::from_hex(&pair[1]).expect("invalid --seed value"));
     let (root, seed_origin) = match supplied_seed {
@@ -227,7 +252,7 @@ fn main() {
     };
     let mut topology_rng = root.stream::<TokenAttentionTopology>(0);
     let mut value_rng = root.stream::<TokenAttentionValues>(0);
-    let expander = expander_support(tokens, families, &mut topology_rng);
+    let expander = expander_support(tokens, path_covers, allow_overlap, &mut topology_rng);
     let local = local_support(tokens, local_radius);
     let combined = support_union(&local, &expander);
     let values = tokens * lanes;
@@ -243,9 +268,11 @@ fn main() {
     let mut k_adjoint = vec![0.0f32; values];
     let mut v_adjoint = vec![0.0f32; values];
     let mut scores = Vec::<f32>::new();
-    println!("TOKEN_ATTN_MICROBENCH schema=1 experiment_seed={} seed_origin={} tokens={} lanes={} families={} local_radius={} iterations={} selected_pattern={} dense_score_mib={:.3}",
-        root.to_hex(), seed_origin, tokens, lanes, families, local_radius, iterations,
-        selected_pattern, (tokens * tokens * size_of::<f32>()) as f64 / 1_048_576.0);
+    println!("TOKEN_ATTN_MICROBENCH schema=3 experiment_seed={} seed_origin={} tokens={} lanes={} path_covers={} strands_per_cover={} total_strands={} matching_overlap={} simple_regular_per_cut={} local_radius={} iterations={} selected_pattern={} dense_score_mib={:.3}",
+        root.to_hex(), seed_origin, tokens, lanes, path_covers, tokens,
+        path_covers * tokens, if allow_overlap { "allowed" } else { "forbidden" },
+        !allow_overlap, local_radius, iterations, selected_pattern,
+        (tokens * tokens * size_of::<f32>()) as f64 / 1_048_576.0);
     if matches!(selected_pattern, "all" | "dense") {
         let mut probability = vec![0.0f32; tokens * tokens];
         dense_attention(&q, &k, &v, tokens, lanes, &mut probability, &mut output);

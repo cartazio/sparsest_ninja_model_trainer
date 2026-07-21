@@ -9,20 +9,37 @@ fn shuffle(values: &mut [usize], rng: &mut Stream<TokenAttentionTopology>) {
     }
 }
 
+fn matching(
+    tokens: usize,
+    used_sources: &[Vec<usize>],
+    allow_overlap: bool,
+    rng: &mut Stream<TokenAttentionTopology>,
+) -> Vec<usize> {
+    loop {
+        let mut destination: Vec<usize> = (0..tokens).collect();
+        shuffle(&mut destination, rng);
+        let mut source_for_target = vec![0usize; tokens];
+        for source in 0..tokens { source_for_target[destination[source]] = source; }
+        if allow_overlap || source_for_target.iter().enumerate()
+            .all(|(target, source)| !used_sources[target].contains(source))
+        {
+            return source_for_target;
+        }
+    }
+}
+
 fn expander_support(
     layers: usize,
     tokens: usize,
-    families: usize,
+    path_covers: usize,
+    allow_overlap: bool,
     rng: &mut Stream<TokenAttentionTopology>,
 ) -> Incoming {
-    let mut result = vec![vec![Vec::with_capacity(families); tokens]; layers];
+    let mut result = vec![vec![Vec::with_capacity(path_covers); tokens]; layers];
     for layer in &mut result {
-        for _ in 0..families {
-            let mut destination: Vec<usize> = (0..tokens).collect();
-            shuffle(&mut destination, rng);
-            for source in 0..tokens {
-                layer[destination[source]].push(source);
-            }
+        for _ in 0..path_covers {
+            let source_for_target = matching(tokens, layer, allow_overlap, rng);
+            for target in 0..tokens { layer[target].push(source_for_target[target]); }
         }
         for sources in layer {
             sources.sort_unstable();
@@ -102,9 +119,14 @@ fn main() {
     };
     let tokens = integer("--tokens", 257);
     let layers = integer("--layers", 8);
-    let families = integer("--families", 4);
+    let path_covers = arguments.windows(2)
+        .find(|pair| pair[0] == "--path-covers")
+        .or_else(|| arguments.windows(2).find(|pair| pair[0] == "--families"))
+        .map(|pair| pair[1].parse().expect("invalid path-cover count"))
+        .unwrap_or(4usize);
     let local_radius = integer("--local-radius", 4);
-    assert!(tokens > 1 && layers > 0 && families > 0);
+    let allow_overlap = arguments.iter().any(|argument| argument == "--allow-overlap");
+    assert!(tokens > 1 && layers > 0 && path_covers > 0 && path_covers <= tokens);
     let supplied_seed = arguments.windows(2).find(|pair| pair[0] == "--seed")
         .map(|pair| ExperimentSeed::from_hex(&pair[1]).expect("invalid --seed value"));
     let (root, seed_origin) = match supplied_seed {
@@ -113,11 +135,13 @@ fn main() {
             .expect("operating system CSPRNG unavailable"), "system-csprng"),
     };
     let mut rng = root.stream::<TokenAttentionTopology>(0);
-    let expander = expander_support(layers, tokens, families, &mut rng);
+    let expander = expander_support(layers, tokens, path_covers, allow_overlap, &mut rng);
     let local = local_support(layers, tokens, local_radius);
     let combined = support_union(&local, &expander);
-    println!("TOKEN_EXPANDER_SMOKE schema=1 experiment_seed={} seed_origin={} tokens={} layers={} families={} local_radius={}",
-        root.to_hex(), seed_origin, tokens, layers, families, local_radius);
+    println!("TOKEN_EXPANDER_SMOKE schema=3 experiment_seed={} seed_origin={} tokens={} layers={} path_covers={} strands_per_cover={} total_strands={} matching_overlap={} simple_regular_per_cut={} local_radius={}",
+        root.to_hex(), seed_origin, tokens, layers, path_covers, tokens,
+        path_covers * tokens, if allow_overlap { "allowed" } else { "forbidden" },
+        !allow_overlap, local_radius);
     report("local", &local, tokens);
     report("expander", &expander, tokens);
     report("local_expander", &combined, tokens);
@@ -128,14 +152,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_permutation_family_supplies_one_source_per_target() {
+    fn edge_disjoint_path_covers_supply_strict_degree_per_target() {
         let root = ExperimentSeed::from_u64(0x70ce_5eed);
         let support = expander_support(
-            3, 17, 4, &mut root.stream::<TokenAttentionTopology>(0));
+            3, 17, 4, false, &mut root.stream::<TokenAttentionTopology>(0));
         for layer in support {
-            assert!(layer.iter().all(|sources| (1..=4).contains(&sources.len())));
+            assert!(layer.iter().all(|sources| sources.len() == 4));
             let edge_count: usize = layer.iter().map(Vec::len).sum();
-            assert!(edge_count <= 4 * 17);
+            assert_eq!(edge_count, 4 * 17);
         }
     }
 
