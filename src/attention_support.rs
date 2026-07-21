@@ -1,0 +1,128 @@
+//! Exact regular token-attention supports built as colored path covers.
+
+use crate::rng::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
+
+#[derive(Clone, Debug)]
+pub struct RegularSupport {
+    pub incoming: Vec<Vec<usize>>,
+    pub proposed_switches: usize,
+    pub accepted_switches: usize,
+}
+
+fn shuffle(values: &mut [usize], rng: &mut Stream<TokenAttentionTopology>) {
+    for index in (1..values.len()).rev() {
+        let other = rng.uniform_below((index + 1) as u64) as usize;
+        values.swap(index, other);
+    }
+}
+
+/// Build a simple directed `degree`-regular matrix as an edge-disjoint union of
+/// colored perfect matchings. Degree-preserving endpoint switches mix each cover while
+/// retaining its complete-strand identity and rejecting collisions with other covers.
+pub fn strict_regular_path_covers(
+    tokens: usize,
+    degree: usize,
+    switches_per_edge: usize,
+    root: ExperimentSeed,
+    logical_layer: u64,
+) -> RegularSupport {
+    assert!(tokens > 0, "attention support needs at least one token");
+    assert!(degree > 0 && degree <= tokens,
+        "attention degree {degree} must be in 1..={tokens}");
+    let mut rng = root.stream::<TokenAttentionTopology>(logical_layer);
+    let mut targets: Vec<usize> = (0..tokens).collect();
+    let mut sources: Vec<usize> = (0..tokens).collect();
+    let mut shifts: Vec<usize> = (0..tokens).collect();
+    shuffle(&mut targets, &mut rng);
+    shuffle(&mut sources, &mut rng);
+    shuffle(&mut shifts, &mut rng);
+
+    // covers[cover][target] = source. Distinct cyclic shifts give an exact simple
+    // regular union before the switch chain starts.
+    let mut covers = vec![vec![0usize; tokens]; degree];
+    for cover in 0..degree {
+        let shift = shifts[cover];
+        for ordinal in 0..tokens {
+            covers[cover][targets[ordinal]] = sources[(ordinal + shift) % tokens];
+        }
+    }
+
+    let proposed_switches = switches_per_edge
+        .saturating_mul(tokens)
+        .saturating_mul(degree);
+    let mut accepted_switches = 0usize;
+    for _ in 0..proposed_switches {
+        let cover = rng.uniform_below(degree as u64) as usize;
+        let left = rng.uniform_below(tokens as u64) as usize;
+        let mut right = rng.uniform_below((tokens - 1).max(1) as u64) as usize;
+        if tokens == 1 { break; }
+        if right >= left { right += 1; }
+        let left_source = covers[cover][left];
+        let right_source = covers[cover][right];
+        let collides = (0..degree).any(|other| {
+            other != cover
+                && (covers[other][left] == right_source
+                    || covers[other][right] == left_source)
+        });
+        if collides { continue; }
+        covers[cover][left] = right_source;
+        covers[cover][right] = left_source;
+        accepted_switches += 1;
+    }
+
+    let mut incoming = vec![Vec::with_capacity(degree); tokens];
+    for cover in &covers {
+        for target in 0..tokens {
+            incoming[target].push(cover[target]);
+        }
+    }
+    for row in &mut incoming {
+        row.sort_unstable();
+        debug_assert_eq!(row.len(), degree);
+        debug_assert!(row.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+    RegularSupport { incoming, proposed_switches, accepted_switches }
+}
+
+pub fn add_local_radius(incoming: &mut [Vec<usize>], radius: usize) {
+    if radius == 0 { return; }
+    let tokens = incoming.len();
+    for (target, row) in incoming.iter_mut().enumerate() {
+        let first = target.saturating_sub(radius);
+        let end = (target + radius + 1).min(tokens);
+        row.extend(first..end);
+        row.sort_unstable();
+        row.dedup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colored_switch_chain_preserves_exact_regular_simple_support() {
+        let support = strict_regular_path_covers(
+            257, 10, 8, ExperimentSeed([0x51; 32]), 3,
+        );
+        assert_eq!(support.incoming.len(), 257);
+        assert!(support.accepted_switches > 0);
+        let mut outgoing_degree = vec![0usize; 257];
+        for row in &support.incoming {
+            assert_eq!(row.len(), 10);
+            assert!(row.windows(2).all(|pair| pair[0] < pair[1]));
+            for &source in row { outgoing_degree[source] += 1; }
+        }
+        assert!(outgoing_degree.into_iter().all(|degree| degree == 10));
+    }
+
+    #[test]
+    fn layer_domain_replays_locally_and_separates_layers() {
+        let root = ExperimentSeed([0xa7; 32]);
+        let a = strict_regular_path_covers(17, 4, 2, root, 8);
+        let replay = strict_regular_path_covers(17, 4, 2, root, 8);
+        let other = strict_regular_path_covers(17, 4, 2, root, 9);
+        assert_eq!(a.incoming, replay.incoming);
+        assert_ne!(a.incoming, other.incoming);
+    }
+}

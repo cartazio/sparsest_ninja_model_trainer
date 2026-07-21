@@ -31,7 +31,7 @@ mod sparse;
 mod sme2;
 mod transformer;
 
-pub use sparse_cml::{budget, electrical, keccak, perf, rng};
+pub use sparse_cml::{attention_support, budget, electrical, keccak, perf, rng};
 
 use ckpt::{rf32, rsc, wf32, wsc};
 use layer::{embed_gather, relu, relu_bwd, Layer};

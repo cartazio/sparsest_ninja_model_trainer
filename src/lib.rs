@@ -1,6 +1,7 @@
 //! Reusable kernels extracted from the sparse CML experimental binary.
 
 pub mod budget;
+pub mod attention_support;
 pub mod bidi_tree;
 pub mod distribution;
 pub mod dense_kernels;

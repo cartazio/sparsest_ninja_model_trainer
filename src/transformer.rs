@@ -1,7 +1,8 @@
-//! A REAL decoder transformer stack (mini_qwen reference), every nn.Linear replaced by
-//! the never-materialize sparse operator Layer = U Vᵀ + S. B=1, causal, hand-AD.
+//! A transformer stack (mini_qwen reference), every nn.Linear replaced by
+//! the never-materialize sparse operator Layer = U Vᵀ + S. B=1, hand-AD.
 //! Block (pre-norm): a = x + Attn(RMSNorm(x)); y = a + SwiGLU(RMSNorm(a)).
-//! RoPE on q,k. Tied embedding (input gather + output projection). Verified by finite-diff.
+//! RoPE on q,k. Causal next-byte and bidirectional final-next-byte objectives share the
+//! same hand-written adjoint. Tied embedding (input gather + output projection).
 
 use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel};
 use crate::rng::Rng;
@@ -10,6 +11,18 @@ use crate::rng::Rng;
 pub enum AttentionImpl {
     Materialized,
     Online,
+    DenseBidirectional,
+    Expander {
+        degree: usize,
+        local_radius: usize,
+        switches_per_edge: usize,
+    },
+}
+
+impl AttentionImpl {
+    fn final_next_byte(self) -> bool {
+        matches!(self, Self::DenseBidirectional | Self::Expander { .. })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +136,7 @@ fn unit_rms_backward(x: &[f32], r: f32, dy: &[f32]) -> Vec<f32> {
 
 struct Block {
     spec: AttnSpec,
+    attention_support: Option<crate::attention_support::RegularSupport>,
     n1: Rms,
     q_norm: Rms,
     k_norm: Rms,
@@ -308,8 +322,32 @@ impl Model {
             let wg = mk(cfg.d_ff, d, base + 4, rng);
             let wu = mk(cfg.d_ff, d, base + 5, rng);
             let wd = mk(d, cfg.d_ff, base + 6, rng);
+            let attention_support = match cfg.attention_impl {
+                AttentionImpl::DenseBidirectional => Some(
+                    crate::attention_support::RegularSupport {
+                        incoming: vec![(0..cfg.seq_len).collect(); cfg.seq_len],
+                        proposed_switches: 0,
+                        accepted_switches: 0,
+                    },
+                ),
+                AttentionImpl::Expander { degree, local_radius, switches_per_edge } => {
+                    let mut support = crate::attention_support::strict_regular_path_covers(
+                        cfg.seq_len,
+                        degree,
+                        switches_per_edge,
+                        crate::rng::ExperimentSeed::from_u64(seed),
+                        bi as u64,
+                    );
+                    crate::attention_support::add_local_radius(
+                        &mut support.incoming,
+                        local_radius,
+                    );
+                    Some(support)
+                }
+                _ => None,
+            };
             blocks.push(Block {
-                spec,
+                spec, attention_support,
                 n1: Rms::new(d),
                 q_norm: Rms::new(spec.d_head),
                 k_norm: Rms::new(spec.d_head),
@@ -561,13 +599,16 @@ impl Model {
                 q.push(qt); k.push(kt); v.push(vt);
             }
             self.perf.stop("linear_fwd");
-            // per head causal attention
+            // Per-head causal dense or explicitly supported bidirectional attention.
             self.perf.start("attention_core");
-            let mut p = (self.cfg.attention_impl == AttentionImpl::Materialized)
+            let mut p = (self.cfg.attention_impl != AttentionImpl::Online)
                 .then(|| vec![vec![vec![]; t_len]; nh]);
             let mut lse = vec![vec![0.0f32; t_len]; nh];
             let mut ah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len]; // concat heads output (pre wo)
-            let mut accelerated_panels = (p.is_some() && crate::dense_kernels::accelerated()).then(|| (
+            let mut accelerated_panels = (
+                self.cfg.attention_impl == AttentionImpl::Materialized
+                    && crate::dense_kernels::accelerated()
+            ).then(|| (
                 crate::dense_kernels::HeadPanel::from_token_rows(&q, nh, dhd),
                 crate::dense_kernels::HeadPanel::from_token_rows(&k, spec.n_kv_head, dhd),
                 crate::dense_kernels::HeadPanel::from_token_rows(&v, spec.n_kv_head, dhd),
@@ -576,6 +617,37 @@ impl Model {
             for head in 0..nh {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
+                if let Some(support) = self.blocks[bi].attention_support.as_ref() {
+                    let materialized = p.as_mut().expect("expander attention retains probabilities");
+                    for i in 0..t_len {
+                        let sources = &support.incoming[i];
+                        let mut probability = Vec::with_capacity(sources.len());
+                        let mut maximum = f32::NEG_INFINITY;
+                        for &j in sources {
+                            let mut score = 0.0f32;
+                            for e in 0..dhd {
+                                score += q[i][off + e] * k[j][kv_off + e];
+                            }
+                            let score = score * scale;
+                            maximum = maximum.max(score);
+                            probability.push(score);
+                        }
+                        let mut denominator = 0.0f32;
+                        for score in &mut probability {
+                            *score = (*score - maximum).exp();
+                            denominator += *score;
+                        }
+                        for (&j, probability) in sources.iter().zip(&mut probability) {
+                            *probability /= denominator;
+                            for e in 0..dhd {
+                                ah[i][off + e] += *probability * v[j][kv_off + e];
+                            }
+                        }
+                        lse[head][i] = maximum + denominator.ln();
+                        materialized[head][i] = probability;
+                    }
+                    continue;
+                }
                 if let Some((q_panel, k_panel, v_panel, output_panel)) = accelerated_panels.as_mut() {
                     let kv_head = head / heads_per_kv;
                     let mut probability = vec![0.0f32; t_len * t_len];
@@ -887,12 +959,14 @@ impl Model {
         }
 
         // ---- final norm + tied output + loss ----
-        let mut hf: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         let mut rf: Vec<f32> = Vec::with_capacity(t_len);
         let mut loss = 0.0f32;
         let mut dhf: Vec<Vec<f32>> = vec![vec![0f32; d]; t_len];
         for t in 0..t_len {
             let (h_n, r) = self.norm_f.forward(&h[t]); rf.push(r);
+            if self.cfg.attention_impl.final_next_byte() && t + 1 != t_len {
+                continue;
+            }
             // logits = hf @ embᵀ
             let mut lg = vec![0f32; self.cfg.vocab];
             for vch in 0..self.cfg.vocab {
@@ -924,7 +998,6 @@ impl Model {
                 }
                 dhf[t][i] = s;
             }
-            hf.push(h_n);
         }
 
         #[cfg(feature = "alloc-profile")]
@@ -1028,7 +1101,10 @@ impl Model {
             let mut dk: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
             let mut dv: Vec<Vec<f32>> = vec![vec![0f32; kv_hd]; t_len];
             self.perf.start("attention_bwd");
-            let mut accelerated_panels = (c.p.is_some() && crate::dense_kernels::accelerated()).then(|| (
+            let mut accelerated_panels = (
+                self.cfg.attention_impl == AttentionImpl::Materialized
+                    && crate::dense_kernels::accelerated()
+            ).then(|| (
                 crate::dense_kernels::HeadPanel::from_token_rows(&c.q, nh, dhd),
                 crate::dense_kernels::HeadPanel::from_token_rows(&c.k, spec.n_kv_head, dhd),
                 crate::dense_kernels::HeadPanel::from_token_rows(&c.v, spec.n_kv_head, dhd),
@@ -1126,6 +1202,36 @@ impl Model {
                     );
                     for (destination, source) in dk_panel.head_mut(kv_head).iter_mut().zip(key_adjoint) {
                         *destination += source;
+                    }
+                    continue;
+                }
+                if let Some(support) = self.blocks[bi].attention_support.as_ref() {
+                    let materialized = c.p.as_ref()
+                        .expect("expander attention reverse needs retained probabilities");
+                    for i in 0..t_len {
+                        let sources = &support.incoming[i];
+                        let probability = &materialized[head][i];
+                        debug_assert_eq!(sources.len(), probability.len());
+                        let mut probability_dot = 0.0f32;
+                        let mut probability_adjoint = vec![0.0f32; sources.len()];
+                        for (slot, &j) in sources.iter().enumerate() {
+                            let mut adjoint = 0.0f32;
+                            for e in 0..dhd {
+                                adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                                dv[j][kv_off + e] += probability[slot] * dah[i][off + e];
+                            }
+                            probability_adjoint[slot] = adjoint;
+                            probability_dot += probability[slot] * adjoint;
+                        }
+                        for (slot, &j) in sources.iter().enumerate() {
+                            let score_adjoint = probability[slot]
+                                * (probability_adjoint[slot] - probability_dot)
+                                * scale;
+                            for e in 0..dhd {
+                                dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
+                                dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1989,7 +2095,13 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     let attention_impl = match attention_impl_name.as_str() {
         "materialized" => AttentionImpl::Materialized,
         "online" => AttentionImpl::Online,
-        _ => panic!("--attention_impl must be materialized or online (got {attention_impl_name})"),
+        "dense_bidi" => AttentionImpl::DenseBidirectional,
+        "expander" => AttentionImpl::Expander {
+            degree: gi("--attention_degree", 10).max(1) as usize,
+            local_radius: gi("--attention_local_radius", 0).max(0) as usize,
+            switches_per_edge: gi("--attention_switches_per_edge", 8).max(0) as usize,
+        },
+        _ => panic!("--attention_impl must be materialized, online, dense_bidi, or expander (got {attention_impl_name})"),
     };
     let projection_impl_name = gs("--projection_impl", "panel");
     let sequence_kernel = match projection_impl_name.as_str() {
@@ -2163,17 +2275,45 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     } else {
         None
     };
+    assert!(attention_probe_spec.is_none() || !cfg.attention_impl.final_next_byte(),
+        "attention reconstruction probe currently requires causal materialized/online attention");
     #[cfg(feature = "alloc-profile")]
     let alloc_model = crate::alloc_profile::Snapshot::now();
     let mut m = Model::new(cfg, init_seed, young_promote_after, &mut init_rng);
+    let objective_tokens = if m.cfg.attention_impl.final_next_byte() { 1 } else { t };
     #[cfg(feature = "alloc-profile")]
     alloc_model.report_since("model.new");
     let (nz0, tot0) = m.density();
-    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {} attention_impl {:?} projection_impl {:?}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
+    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {} attention_impl {:?} objective={} projection_impl {:?}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
              env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
              m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len, m.cfg.attention_impl,
+             if m.cfg.attention_impl.final_next_byte() { "final-next-byte" } else { "all-next-bytes" },
              m.cfg.sequence_kernel,
              100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
+    if m.blocks.iter().any(|block| block.attention_support.is_some()) {
+        let mut row_min = usize::MAX;
+        let mut row_max = 0usize;
+        let mut column_min = usize::MAX;
+        let mut column_max = 0usize;
+        let mut proposed_switches = 0usize;
+        let mut accepted_switches = 0usize;
+        for block in &m.blocks {
+            let support = block.attention_support.as_ref().unwrap();
+            proposed_switches += support.proposed_switches;
+            accepted_switches += support.accepted_switches;
+            let mut columns = vec![0usize; t];
+            for row in &support.incoming {
+                row_min = row_min.min(row.len());
+                row_max = row_max.max(row.len());
+                for &source in row { columns[source] += 1; }
+            }
+            column_min = column_min.min(*columns.iter().min().unwrap());
+            column_max = column_max.max(*columns.iter().max().unwrap());
+        }
+        println!("# attention support layers={} row_degree={}..{} column_degree={}..{} switches={}/{}",
+            m.blocks.len(), row_min, row_max, column_min, column_max,
+            accepted_switches, proposed_switches);
+    }
     let n_train = (data.len() as f64 * 0.95) as usize;
     let mut pos = Rng::new(data_seed);
     let span_path = gs("--corpus_spans", "");
@@ -2241,7 +2381,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         println!("#   emb[{}]  analytic {:+.5}  numeric {:+.5}  rel {:.2e}", k, a, num, rel);
     }
     println!("# worst rel err {:.2e}  ({})   init loss {:.3} nats/tok ({:.3}/byte)",
-             worst, if worst < 1e-2 { "PASS" } else { "CHECK" }, l0 / t as f32, l0 / t as f32);
+             worst, if worst < 1e-2 { "PASS" } else { "CHECK" },
+             l0 / objective_tokens as f32, l0 / objective_tokens as f32);
     }
 
     // ---- deterministic validation windows (directive fix: prev 0.6-nat swings were
@@ -2338,8 +2479,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
             m.glide_condemned(theta_dead, g6_k_evict, check_every.max(1));
         }
-        ctrl.update(raw_pen, (l / t as f32).max(1e-6));         // inner: λ tracks ratio_set
-        run_l += (l / t as f32) as f64;
+        ctrl.update(raw_pen, (l / objective_tokens as f32).max(1e-6)); // inner: λ tracks ratio_set
+        run_l += (l / objective_tokens as f32) as f64;
         run_n += 1;
 
         // ---- control plane: serviced once per step, zero-cost when idle.
@@ -2351,13 +2492,14 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                     let mut v = 0.0f32;
                     for (vt, vg) in &val_windows { v += m.loss_and_grad(vt, vg, false); }
                     let v = if val_windows.is_empty() { f32::NAN }
-                        else { v / (val_windows.len() as f32 * t as f32) };
+                        else { v / (val_windows.len() as f32 * objective_tokens as f32) };
                     let (nz, tot) = m.density();
                     let block = format!(
                         "SNAP step={} wall={:.1} task_last={:.4} val={:.4} density={:.5} live={} \
                          lambda={:.3e} ratio_set={:.3e} nursery={} young={} tenured={} alloc={} \
                          delete_n={}\n",
-                        step, wall, (l / t as f32) as f64, v, nz as f32 / tot as f32, nz,
+                        step, wall, (l / objective_tokens as f32) as f64,
+                        v, nz as f32 / tot as f32, nz,
                         ctrl.lambda(), installed_ratio_set,
                         last_stats.nursery_after, last_stats.young_after,
                         last_stats.tenured_after, last_stats.allocated,
@@ -2570,7 +2712,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let mut vl = 0.0f64;
             if val_due {
                 for (vk, vg) in val_windows.iter() {
-                    vl += (m.loss_and_grad(vk, vg, false) / t as f32) as f64;
+                    vl += (m.loss_and_grad(vk, vg, false) / objective_tokens as f32) as f64;
                 }
             }
             vl = if !val_due { f64::NAN }
@@ -2679,6 +2821,63 @@ mod tests {
             assert!((a - b).abs() <= tolerance,
                     "embedding grad {index}: materialized={a} online={b} tolerance={tolerance}");
         }
+    }
+
+    #[test]
+    fn expander_final_next_byte_adjoint_matches_finite_difference() {
+        let cfg = Cfg {
+            d_model: 32, n_layer: 1, n_head: 4, n_kv_head: 2, d_head: 8,
+            d_ff: 64, seq_len: 5, vocab: 256, live: 9_216, rank: 0,
+            structured: false, rope_theta: 10_000.0, gemma4: false,
+            perf_events: false,
+            attention_impl: AttentionImpl::Expander {
+                degree: 3, local_radius: 0, switches_per_edge: 4,
+            },
+            sequence_kernel: SequenceKernel::Panel,
+        };
+        let mut rng = Rng::new(0xe8a_d3e2);
+        let mut model = Model::new(cfg, 0xe8a_d3e2, 16, &mut rng);
+        let tokens = [1usize, 2, 3, 4, 5];
+        let targets = [91usize, 92, 93, 94, 6];
+        model.zero_grad();
+        model.loss_and_grad(&tokens, &targets, true);
+        let eps = 1.0e-2f32;
+        for &index in &[32usize, 65, 99, 160] {
+            let analytic = model.emb_grad(index);
+            let saved = *model.emb_at(index);
+            *model.emb_at(index) = saved + eps;
+            let plus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved - eps;
+            let minus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved;
+            let numeric = (plus - minus) / (2.0 * eps);
+            let relative = (analytic - numeric).abs()
+                / (analytic.abs() + numeric.abs() + 1.0e-6);
+            assert!(relative < 2.0e-2,
+                "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}");
+        }
+    }
+
+    #[test]
+    fn expander_objective_ignores_targets_inside_the_known_context() {
+        let cfg = Cfg {
+            d_model: 16, n_layer: 1, n_head: 2, n_kv_head: 2, d_head: 8,
+            d_ff: 32, seq_len: 5, vocab: 256, live: 2_304, rank: 0,
+            structured: false, rope_theta: 10_000.0, gemma4: false,
+            perf_events: false,
+            attention_impl: AttentionImpl::Expander {
+                degree: 3, local_radius: 0, switches_per_edge: 2,
+            },
+            sequence_kernel: SequenceKernel::Panel,
+        };
+        let mut rng = Rng::new(0xb1d1);
+        let mut model = Model::new(cfg, 0xb1d1, 16, &mut rng);
+        let tokens = [1usize, 2, 3, 4, 5];
+        let a = model.loss_and_grad(&tokens, &[6, 7, 8, 9, 10], false);
+        let b = model.loss_and_grad(&tokens, &[90, 91, 92, 93, 10], false);
+        let c = model.loss_and_grad(&tokens, &[6, 7, 8, 9, 11], false);
+        assert_eq!(a, b, "known-context targets must not enter the objective");
+        assert_ne!(a, c, "the unseen final target must enter the objective");
     }
 
     #[test]
