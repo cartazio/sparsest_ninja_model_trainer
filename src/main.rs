@@ -23,7 +23,6 @@ mod control;
 mod ctl;
 mod tiled;
 mod ckpt;
-mod keccak;
 mod layer;
 mod layout;
 mod lowrank;
@@ -31,7 +30,7 @@ mod sparse;
 mod sme2;
 mod transformer;
 
-pub use sparse_cml::{budget, electrical, perf, rng};
+pub use sparse_cml::{budget, electrical, keccak, perf, rng};
 
 use ckpt::{rf32, rsc, wf32, wsc};
 use layer::{embed_gather, relu, relu_bwd, Layer};

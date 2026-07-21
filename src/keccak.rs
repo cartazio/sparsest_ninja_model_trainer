@@ -1,4 +1,4 @@
-//! Minimal Keccak-f[1600] permutation + Keccak-256 hash, no external deps.
+//! Minimal Keccak-f[1600] permutation with Keccak-256 and SHA3-256, no external deps.
 //!
 //! Provenance note (honesty): this is **Keccak-256** with the pre-FIPS padding byte
 //! `0x01`, i.e. the original Keccak submission — NOT FIPS-202 SHA3-256, which uses the
@@ -44,8 +44,7 @@ fn keccakf(s: &mut [u64; 25]) {
     }
 }
 
-/// Keccak-256 (padding 0x01 — see provenance note above).
-pub fn keccak256(data: &[u8]) -> [u8; 32] {
+fn hash_256(data: &[u8], domain_suffix: u8) -> [u8; 32] {
     const RATE: usize = 136;
     let mut state = [0u64; 25];
     let mut i = 0;
@@ -58,7 +57,7 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     }
     let mut last = [0u8; RATE];
     for k in 0..(data.len() - i) { last[k] = data[i + k]; }
-    last[data.len() - i] ^= 0x01;
+    last[data.len() - i] ^= domain_suffix;
     last[RATE - 1] ^= 0x80;
     for b in 0..RATE {
         let lane = b / 8; let shift = (b % 8) * 8;
@@ -68,6 +67,16 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for j in 0..32 { out[j] = (state[j / 8] >> ((j % 8) * 8)) as u8; }
     out
+}
+
+/// Keccak-256 (padding 0x01 — see provenance note above).
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    hash_256(data, 0x01)
+}
+
+/// FIPS-202 SHA3-256 (domain-separation padding byte 0x06).
+pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+    hash_256(data, 0x06)
 }
 
 #[cfg(test)]
@@ -81,6 +90,14 @@ mod tests {
             0xe5,0x00,0xb6,0x53,0xca,0x82,0x27,0x3b, 0x7b,0xfa,0xd8,0x04,0x5d,0x85,0xa4,0x70,
         ];
         assert_eq!(keccak256(b""), expected);
+    }
+    #[test]
+    fn empty_matches_sha3_256_reference() {
+        let expected = [
+            0xa7,0xff,0xc6,0xf8,0xbf,0x1e,0xd7,0x66, 0x51,0xc1,0x47,0x56,0xa0,0x61,0xd6,0x62,
+            0xf5,0x80,0xff,0x4d,0xe4,0x3b,0x49,0xfa, 0x82,0xd8,0x0a,0x4b,0x80,0xf8,0x43,0x4a,
+        ];
+        assert_eq!(sha3_256(b""), expected);
     }
     #[test]
     fn avalanche_on_one_byte_change() {

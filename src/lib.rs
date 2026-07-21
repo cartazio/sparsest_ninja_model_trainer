@@ -3,5 +3,6 @@
 pub mod budget;
 pub mod bidi_tree;
 pub mod electrical;
+pub mod keccak;
 pub mod perf;
 pub mod rng;
