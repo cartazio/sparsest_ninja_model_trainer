@@ -25,6 +25,20 @@ pub struct FeaturePanel {
     data: Vec<f32>,
 }
 
+/// Copyable read capability. Copying this view is the explicit fan-out/split
+/// operation; all copies alias the same immutable panel.
+#[derive(Clone, Copy)]
+pub struct PanelRead<'a> {
+    panel: &'a FeaturePanel,
+}
+
+/// Unique additive write capability. This is the explicit fan-in/join object:
+/// branches may reborrow it sequentially, but cannot duplicate it or overwrite
+/// the accumulated value through this interface.
+pub struct PanelSum<'a> {
+    panel: &'a mut FeaturePanel,
+}
+
 impl FeaturePanel {
     pub const TOKEN_BLOCK: usize = 16;
 
@@ -55,13 +69,13 @@ impl FeaturePanel {
         panel
     }
 
-    pub fn feature(&self, feature: usize) -> &[f32] {
+    fn feature(&self, feature: usize) -> &[f32] {
         let start = self.layout.to_address([0, feature])
             .expect("valid feature-panel coordinate");
         &self.data[start..start + self.physical_tokens()]
     }
 
-    pub fn feature_mut(&mut self, feature: usize) -> &mut [f32] {
+    fn feature_mut(&mut self, feature: usize) -> &mut [f32] {
         let start = self.layout.to_address([0, feature])
             .expect("valid feature-panel coordinate");
         let physical_tokens = self.physical_tokens();
@@ -71,6 +85,10 @@ impl FeaturePanel {
     pub fn logical_tokens(&self) -> usize { self.layout.logical_shape()[0] }
     pub fn physical_tokens(&self) -> usize { self.layout.allocation_shape()[0] }
     pub fn features(&self) -> usize { self.layout.logical_shape()[1] }
+
+    pub fn read(&self) -> PanelRead<'_> { PanelRead { panel: self } }
+
+    pub fn sum(&mut self) -> PanelSum<'_> { PanelSum { panel: self } }
 
     pub fn into_token_rows(self) -> Vec<Vec<f32>> {
         let [logical_tokens, features] = self.layout.logical_shape();
@@ -83,6 +101,30 @@ impl FeaturePanel {
             }
         }
         rows
+    }
+}
+
+impl<'a> PanelRead<'a> {
+    pub fn feature(self, feature: usize) -> &'a [f32] {
+        self.panel.feature(feature)
+    }
+
+    pub fn logical_tokens(self) -> usize { self.panel.logical_tokens() }
+    pub fn physical_tokens(self) -> usize { self.panel.physical_tokens() }
+    pub fn features(self) -> usize { self.panel.features() }
+}
+
+impl<'a> PanelSum<'a> {
+    pub fn reborrow(&mut self) -> PanelSum<'_> {
+        PanelSum { panel: self.panel }
+    }
+
+    pub fn logical_tokens(&self) -> usize { self.panel.logical_tokens() }
+    pub fn physical_tokens(&self) -> usize { self.panel.physical_tokens() }
+    pub fn features(&self) -> usize { self.panel.features() }
+
+    pub fn add_scaled(&mut self, feature: usize, scale: f32, source: &[f32]) {
+        panel_axpy(scale, source, self.panel.feature_mut(feature));
     }
 }
 
@@ -356,8 +398,8 @@ mod tests {
         let panel = FeaturePanel::from_token_rows(&rows);
         assert_eq!(panel.logical_tokens(), 3);
         assert_eq!(panel.physical_tokens(), 16);
-        assert_eq!(&panel.feature(0)[..3], &[1.0, 2.0, 3.0]);
-        assert!(panel.feature(0)[3..].iter().all(|value| *value == 0.0));
+        assert_eq!(&panel.read().feature(0)[..3], &[1.0, 2.0, 3.0]);
+        assert!(panel.read().feature(0)[3..].iter().all(|value| *value == 0.0));
         assert_eq!(panel.into_token_rows(), rows);
     }
 

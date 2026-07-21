@@ -3,7 +3,7 @@
 //! Block (pre-norm): a = x + Attn(RMSNorm(x)); y = a + SwiGLU(RMSNorm(a)).
 //! RoPE on q,k. Tied embedding (input gather + output projection). Verified by finite-diff.
 
-use crate::layer::{Layer, SequenceKernel};
+use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel};
 use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -463,7 +463,6 @@ impl Model {
         for bi in 0..self.blocks.len() {
             let spec = self.blocks[bi].spec;
             let hd = spec.n_head * spec.d_head;
-            let kv_hd = spec.n_kv_head * spec.d_head;
             let dhd = spec.d_head;
             let nh = spec.n_head;
             let heads_per_kv = nh / spec.n_kv_head;
@@ -482,18 +481,53 @@ impl Model {
                 xn1.push(xn);
                 r1.push(r);
             }
-            let mut q_projection = self.blocks[bi].wq.forward_sequence(
-                &xn1, hd, self.cfg.sequence_kernel,
-            );
-            let mut k_projection = self.blocks[bi].wk.forward_sequence(
-                &xn1, kv_hd, self.cfg.sequence_kernel,
-            );
-            let mut v_projection = if spec.shared_kv_projection {
-                k_projection.clone()
-            } else {
-                self.blocks[bi].wv.as_mut().expect("mini/sliding V projection")
-                    .forward_sequence(&xn1, kv_hd, self.cfg.sequence_kernel)
-            };
+            let (mut q_projection, mut k_projection, mut v_projection) =
+                if self.cfg.sequence_kernel == SequenceKernel::Panel {
+                    let input_panel =
+                        crate::dense_kernels::FeaturePanel::from_token_rows(&xn1);
+                    let split = input_panel.read();
+                    let (q_panel, k_panel, v_panel) = if spec.shared_kv_projection {
+                        let block = &self.blocks[bi];
+                        let [query, key] = LinearFanout::new([
+                            &block.wq,
+                            &block.wk,
+                        ]).forward_panel(split);
+                        (query, key, None)
+                    } else {
+                        let block = &self.blocks[bi];
+                        let [query, key, value] = LinearFanout::new([
+                            &block.wq,
+                            &block.wk,
+                            block.wv.as_ref().expect("mini/sliding V projection"),
+                        ]).forward_panel(split);
+                        (query, key, Some(value))
+                    };
+                    let q_projection = q_panel.into_token_rows();
+                    let k_projection = k_panel.into_token_rows();
+                    let v_projection = v_panel.map_or_else(
+                        || k_projection.clone(),
+                        crate::dense_kernels::FeaturePanel::into_token_rows,
+                    );
+                    (q_projection, k_projection, v_projection)
+                } else {
+                    if spec.shared_kv_projection {
+                        let block = &self.blocks[bi];
+                        let [query, key] = LinearFanout::new([
+                            &block.wq,
+                            &block.wk,
+                        ]).forward_sequence(&xn1, SequenceKernel::Scalar);
+                        let value = key.clone();
+                        (query, key, value)
+                    } else {
+                        let block = &self.blocks[bi];
+                        let [query, key, value] = LinearFanout::new([
+                            &block.wq,
+                            &block.wk,
+                            block.wv.as_ref().expect("mini/sliding V projection"),
+                        ]).forward_sequence(&xn1, SequenceKernel::Scalar);
+                        (query, key, value)
+                    }
+                };
             for t in 0..t_len {
                 let qr = std::mem::take(&mut q_projection[t]);
                 let kr = std::mem::take(&mut k_projection[t]);
@@ -771,7 +805,7 @@ impl Model {
             let mut attn_out: Vec<Vec<f32>> = Vec::with_capacity(t_len);
             self.perf.start("linear_fwd");
             let projected_attention = self.blocks[bi].wo.forward_sequence(
-                &ah, d, self.cfg.sequence_kernel,
+                &ah, self.cfg.sequence_kernel,
             );
             for o in projected_attention {
                 if self.cfg.gemma4 {
@@ -796,19 +830,30 @@ impl Model {
                 xn2.push(xn);
                 r2.push(r);
             }
-            let gs = self.blocks[bi].wg.forward_sequence(
-                &xn2, self.cfg.d_ff, self.cfg.sequence_kernel,
-            );
-            let us = self.blocks[bi].wu.forward_sequence(
-                &xn2, self.cfg.d_ff, self.cfg.sequence_kernel,
-            );
+            let (gs, us) = if self.cfg.sequence_kernel == SequenceKernel::Panel {
+                let input_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&xn2);
+                let block = &self.blocks[bi];
+                let [gate_panel, up_panel] = LinearFanout::new([
+                    &block.wg,
+                    &block.wu,
+                ]).forward_panel(input_panel.read());
+                (gate_panel.into_token_rows(), up_panel.into_token_rows())
+            } else {
+                let block = &self.blocks[bi];
+                let [gate, up] = LinearFanout::new([
+                    &block.wg,
+                    &block.wu,
+                ]).forward_sequence(&xn2, SequenceKernel::Scalar);
+                (gate, up)
+            };
             let acts: Vec<Vec<f32>> = gs.iter().zip(&us).map(|(gt, ut)| {
                 (0..self.cfg.d_ff).map(|i| {
                     (if self.cfg.gemma4 { gelu_tanh(gt[i]) } else { silu(gt[i]) }) * ut[i]
                 }).collect()
             }).collect();
             let projected_ff = self.blocks[bi].wd.forward_sequence(
-                &acts, d, self.cfg.sequence_kernel,
+                &acts, self.cfg.sequence_kernel,
             );
             for (t, raw) in projected_ff.into_iter().enumerate() {
                 let (mut yt, rpost, raw_cache) = if self.cfg.gemma4 {
@@ -917,7 +962,7 @@ impl Model {
                 }).collect()
             }).collect();
             let d_act = self.blocks[bi].wd.backward_sequence(
-                &acts, &dff_out, self.cfg.d_ff, self.cfg.sequence_kernel,
+                &acts, &dff_out, self.cfg.sequence_kernel,
             );
             let mut dg = vec![vec![0.0f32; self.cfg.d_ff]; t_len];
             let mut du = vec![vec![0.0f32; self.cfg.d_ff]; t_len];
@@ -931,14 +976,34 @@ impl Model {
                     dg[t][i] = d_act[t][i] * c.u[t][i] * dact_g;
                 }
             }
-            let mut dxn2 = self.blocks[bi].wg.backward_sequence(
-                &c.xn2, &dg, d, self.cfg.sequence_kernel,
-            );
-            let dxn2_up = self.blocks[bi].wu.backward_sequence(
-                &c.xn2, &du, d, self.cfg.sequence_kernel,
-            );
+            let dxn2 = if self.cfg.sequence_kernel == SequenceKernel::Panel {
+                let input_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&c.xn2);
+                let gate_adjoint_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&dg);
+                let up_adjoint_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&du);
+                let block = &mut self.blocks[bi];
+                let input_adjoint_panel = LinearFanoutAdjoint::new([
+                    &mut block.wg,
+                    &mut block.wu,
+                ]).backward_panel(
+                    input_panel.read(),
+                    [gate_adjoint_panel.read(), up_adjoint_panel.read()],
+                );
+                input_adjoint_panel.into_token_rows()
+            } else {
+                let block = &mut self.blocks[bi];
+                LinearFanoutAdjoint::new([
+                    &mut block.wg,
+                    &mut block.wu,
+                ]).backward_sequence(
+                    &c.xn2,
+                    [&dg, &du],
+                    SequenceKernel::Scalar,
+                )
+            };
             for t in 0..t_len {
-                for i in 0..d { dxn2[t][i] += dxn2_up[t][i]; }
                 let dn2 = self.blocks[bi].n2.backward(&c.a[t], c.r2[t], &dxn2[t]);
                 for i in 0..d { da[t][i] += dn2[i]; }
             }
@@ -955,7 +1020,7 @@ impl Model {
                 }
             }).collect();
             let dah = self.blocks[bi].wo.backward_sequence(
-                &c.ah, &datt, hd, self.cfg.sequence_kernel,
+                &c.ah, &datt, self.cfg.sequence_kernel,
             );
             self.perf.stop("projection_bwd");
             // attention backward -> dq,dk,dv
@@ -1152,22 +1217,64 @@ impl Model {
                 dk_raw_rows.push(dk_raw);
                 dv_raw_rows.push(dv_raw);
             }
-            let mut dxn1 = self.blocks[bi].wq.backward_sequence(
-                &c.xn1, &dq_raw_rows, d, self.cfg.sequence_kernel,
-            );
-            let dxn1_k = self.blocks[bi].wk.backward_sequence(
-                &c.xn1, &dk_raw_rows, d, self.cfg.sequence_kernel,
-            );
-            for t in 0..t_len {
-                for i in 0..d { dxn1[t][i] += dxn1_k[t][i]; }
-            }
-            if !spec.shared_kv_projection {
-                let dxn1_v = self.blocks[bi].wv.as_mut().expect("sliding/mini V projection")
-                    .backward_sequence(&c.xn1, &dv_raw_rows, d, self.cfg.sequence_kernel);
-                for t in 0..t_len {
-                    for i in 0..d { dxn1[t][i] += dxn1_v[t][i]; }
+            let dxn1 = if self.cfg.sequence_kernel == SequenceKernel::Panel {
+                let input_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&c.xn1);
+                let query_adjoint_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&dq_raw_rows);
+                let key_adjoint_panel =
+                    crate::dense_kernels::FeaturePanel::from_token_rows(&dk_raw_rows);
+                let input_adjoint_panel = if spec.shared_kv_projection {
+                    let block = &mut self.blocks[bi];
+                    LinearFanoutAdjoint::new([
+                        &mut block.wq,
+                        &mut block.wk,
+                    ]).backward_panel(
+                        input_panel.read(),
+                        [query_adjoint_panel.read(), key_adjoint_panel.read()],
+                    )
+                } else {
+                    let value_adjoint_panel =
+                        crate::dense_kernels::FeaturePanel::from_token_rows(&dv_raw_rows);
+                    let block = &mut self.blocks[bi];
+                    LinearFanoutAdjoint::new([
+                        &mut block.wq,
+                        &mut block.wk,
+                        block.wv.as_mut().expect("sliding/mini V projection"),
+                    ]).backward_panel(
+                        input_panel.read(),
+                        [
+                            query_adjoint_panel.read(),
+                            key_adjoint_panel.read(),
+                            value_adjoint_panel.read(),
+                        ],
+                    )
+                };
+                input_adjoint_panel.into_token_rows()
+            } else {
+                if spec.shared_kv_projection {
+                    let block = &mut self.blocks[bi];
+                    LinearFanoutAdjoint::new([
+                        &mut block.wq,
+                        &mut block.wk,
+                    ]).backward_sequence(
+                        &c.xn1,
+                        [&dq_raw_rows, &dk_raw_rows],
+                        SequenceKernel::Scalar,
+                    )
+                } else {
+                    let block = &mut self.blocks[bi];
+                    LinearFanoutAdjoint::new([
+                        &mut block.wq,
+                        &mut block.wk,
+                        block.wv.as_mut().expect("sliding/mini V projection"),
+                    ]).backward_sequence(
+                        &c.xn1,
+                        [&dq_raw_rows, &dk_raw_rows, &dv_raw_rows],
+                        SequenceKernel::Scalar,
+                    )
                 }
-            }
+            };
             for t in 0..t_len {
                 let dn1 = self.blocks[bi].n1.backward(&c.hin[t], c.r1[t], &dxn1[t]);
                 for i in 0..d { dh_in[t][i] += dn1[i]; }
@@ -2567,10 +2674,10 @@ mod tests {
     }
 
     #[test]
-    fn projection_panel_matches_scalar_loss_and_embedding_adjoint() {
+    fn projection_panel_matches_scalar_loss_and_embedding_adjoint_with_low_rank() {
         let panel_cfg = Cfg {
             d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2, d_head: 8,
-            d_ff: 64, seq_len: 17, vocab: 256, live: 18_000, rank: 0,
+            d_ff: 64, seq_len: 17, vocab: 256, live: 18_000, rank: 3,
             structured: false, rope_theta: 10_000.0, gemma4: false,
             perf_events: false, attention_impl: AttentionImpl::Materialized,
             sequence_kernel: SequenceKernel::Panel,

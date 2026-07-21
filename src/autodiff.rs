@@ -63,7 +63,7 @@ pub fn check_layer(seed: u64) -> f32 {
 
     // ---- hand reverse-mode (the code under test) ----
     lyr.zero_grad();
-    let dx_hand = lyr.backward(&x, &dy, cols as usize);
+    let dx_hand = lyr.backward(&x, &dy);
     let gval_hand = lyr.s.grad_ref().to_vec();
     let gu_hand = lyr.lr.gu_ref().to_vec();
     let gv_hand = lyr.lr.gv_ref().to_vec();

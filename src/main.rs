@@ -83,9 +83,9 @@ fn softmax_ce(logits: &mut [f32], target: usize) -> f32 {
 fn forward(l1: &mut Layer, l2: &mut Layer, emb: &[f32], ctx: &[u8], cfg: &Cfg)
     -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let x = embed_gather(emb, ctx, cfg.de);        // gather (dup)
-    let hpre = l1.forward(&x, cfg.h as usize);     // MERGE: UVᵀx + Sx
+    let hpre = l1.forward(&x);                     // MERGE: UVᵀx + Sx
     let h = relu(&hpre);
-    let logits = l2.forward(&h, V);                // MERGE
+    let logits = l2.forward(&h);                   // MERGE
     (x, hpre, h, logits)
 }
 
@@ -218,9 +218,9 @@ fn main() {
         // ---- adjoint: split/merge duals ----
         let mut dlogits = logits;
         dlogits[target] -= 1.0;
-        let mut dh = l2.backward(&h, &dlogits, cfg.h as usize); // dual of MERGE
+        let mut dh = l2.backward(&h, &dlogits); // dual of MERGE
         relu_bwd(&mut dh, &hpre);
-        let dx = l1.backward(&x, &dh, din);
+        let dx = l1.backward(&x, &dh);
 
         // CML1 penalty gradient into the sparse parts before Adam. G1: uniform pressure
         // (nursery = young = tenured = 1.0) on this MLP path — nothing generational here.

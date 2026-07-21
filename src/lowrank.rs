@@ -66,7 +66,7 @@ impl LowRank {
 
     /// y += U (Vᵀ x).  Stateless (no cross-call cache) so it is safe to apply the same
     /// weight across T sequence positions.
-    pub fn forward_add(&mut self, x: &[f32], y: &mut [f32]) {
+    pub fn forward_add(&self, x: &[f32], y: &mut [f32]) {
         let r = self.r;
         if r == 0 { return; }
         let mut z = vec![0.0f32; r];
@@ -81,6 +81,44 @@ impl LowRank {
             let mut acc = 0.0f32;
             for k in 0..r { acc += self.u[base + k] * z[k]; }
             y[i] += acc;
+        }
+    }
+
+    /// Apply `U V transpose` across a whole token panel without leaving the
+    /// feature-major physical representation.
+    pub fn forward_panel_add(
+        &self,
+        input: crate::dense_kernels::PanelRead<'_>,
+        mut output: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        assert_eq!(input.features(), self.cols);
+        assert_eq!(output.features(), self.rows);
+        assert_eq!(input.logical_tokens(), output.logical_tokens());
+        if self.r == 0 { return; }
+        let mut latent = crate::dense_kernels::FeaturePanel::zeros(
+            self.r,
+            input.logical_tokens(),
+        );
+        {
+            let mut latent_sum = latent.sum();
+            for column in 0..self.cols {
+                let source = input.feature(column);
+                let base = column * self.r;
+                for rank in 0..self.r {
+                    latent_sum.add_scaled(rank, self.v[base + rank], source);
+                }
+            }
+        }
+        let latent = latent.read();
+        for row in 0..self.rows {
+            let base = row * self.r;
+            for rank in 0..self.r {
+                output.add_scaled(
+                    row,
+                    self.u[base + rank],
+                    latent.feature(rank),
+                );
+            }
         }
     }
 
@@ -117,6 +155,74 @@ impl LowRank {
         }
     }
 
+    /// Panel adjoint for [`Self::forward_panel_add`]. The latent rank axis is
+    /// itself represented as a feature panel, so both primal and adjoint stay
+    /// in the same token-blocked address space.
+    pub fn backward_panel(
+        &mut self,
+        input: crate::dense_kernels::PanelRead<'_>,
+        output_adjoint: crate::dense_kernels::PanelRead<'_>,
+        mut input_adjoint: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        assert_eq!(input.features(), self.cols);
+        assert_eq!(output_adjoint.features(), self.rows);
+        assert_eq!(input_adjoint.features(), self.cols);
+        assert_eq!(input.logical_tokens(), output_adjoint.logical_tokens());
+        assert_eq!(input.logical_tokens(), input_adjoint.logical_tokens());
+        if self.r == 0 { return; }
+
+        let mut latent = crate::dense_kernels::FeaturePanel::zeros(
+            self.r,
+            input.logical_tokens(),
+        );
+        {
+            let mut latent_sum = latent.sum();
+            for column in 0..self.cols {
+                let source = input.feature(column);
+                let base = column * self.r;
+                for rank in 0..self.r {
+                    latent_sum.add_scaled(rank, self.v[base + rank], source);
+                }
+            }
+        }
+
+        let mut latent_adjoint = crate::dense_kernels::FeaturePanel::zeros(
+            self.r,
+            input.logical_tokens(),
+        );
+        {
+            let latent = latent.read();
+            let mut latent_adjoint_sum = latent_adjoint.sum();
+            for row in 0..self.rows {
+                let dy = output_adjoint.feature(row);
+                let base = row * self.r;
+                for rank in 0..self.r {
+                    self.gu[base + rank] += crate::dense_kernels::panel_dot(
+                        dy,
+                        latent.feature(rank),
+                    );
+                    latent_adjoint_sum.add_scaled(rank, self.u[base + rank], dy);
+                }
+            }
+        }
+        let latent_adjoint = latent_adjoint.read();
+        for column in 0..self.cols {
+            let x = input.feature(column);
+            let base = column * self.r;
+            for rank in 0..self.r {
+                self.gv[base + rank] += crate::dense_kernels::panel_dot(
+                    x,
+                    latent_adjoint.feature(rank),
+                );
+                input_adjoint.add_scaled(
+                    column,
+                    self.v[base + rank],
+                    latent_adjoint.feature(rank),
+                );
+            }
+        }
+    }
+
     pub fn adam_step(&mut self, lr: f32, b1: f32, b2: f32, eps: f32, t: i32) {
         let bc1 = 1.0 - b1.powi(t);
         let bc2 = 1.0 - b2.powi(t);
@@ -131,5 +237,80 @@ fn adam(w: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
         m[i] = b1 * m[i] + (1.0 - b1) * g[i];
         v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
         w[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + eps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_primal_and_adjoint_match_scalar_at_prime_token_count() {
+        const TOKENS: usize = 17;
+        const ROWS: usize = 7;
+        const COLS: usize = 11;
+        const RANK: usize = 3;
+        let mut scalar = LowRank::new(ROWS, COLS, RANK, &mut Rng::new(0x10_aa_7a));
+        let mut panel = LowRank::new(ROWS, COLS, RANK, &mut Rng::new(0x10_aa_7a));
+        let input: Vec<Vec<f32>> = (0..TOKENS).map(|token| {
+            (0..COLS).map(|column| {
+                ((token * 19 + column * 23 + 1) as f32 * 0.031).sin()
+            }).collect()
+        }).collect();
+        let output_adjoint: Vec<Vec<f32>> = (0..TOKENS).map(|token| {
+            (0..ROWS).map(|row| {
+                ((token * 29 + row * 17 + 5) as f32 * 0.027).cos()
+            }).collect()
+        }).collect();
+
+        scalar.zero_grad();
+        let mut scalar_output = vec![vec![0.0; ROWS]; TOKENS];
+        let mut scalar_input_adjoint = vec![vec![0.0; COLS]; TOKENS];
+        for token in 0..TOKENS {
+            scalar.forward_add(&input[token], &mut scalar_output[token]);
+            scalar.backward(
+                &input[token],
+                &output_adjoint[token],
+                &mut scalar_input_adjoint[token],
+            );
+        }
+
+        panel.zero_grad();
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(&input);
+        let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(ROWS, TOKENS);
+        panel.forward_panel_add(input_panel.read(), output_panel.sum());
+        let panel_output = output_panel.into_token_rows();
+        let output_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::from_token_rows(&output_adjoint);
+        let mut input_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
+        panel.backward_panel(
+            input_panel.read(),
+            output_adjoint_panel.read(),
+            input_adjoint_panel.sum(),
+        );
+        let panel_input_adjoint = input_adjoint_panel.into_token_rows();
+
+        let close = |left: f32, right: f32| {
+            let scale = 1.0_f32.max(left.abs()).max(right.abs());
+            (left - right).abs() <= 2.0e-5 * scale
+        };
+        for token in 0..TOKENS {
+            for row in 0..ROWS {
+                assert!(close(scalar_output[token][row], panel_output[token][row]));
+            }
+            for column in 0..COLS {
+                assert!(close(
+                    scalar_input_adjoint[token][column],
+                    panel_input_adjoint[token][column],
+                ));
+            }
+        }
+        for (&left, &right) in scalar.gu.iter().zip(&panel.gu) {
+            assert!(close(left, right), "U adjoint: {left} vs {right}");
+        }
+        for (&left, &right) in scalar.gv.iter().zip(&panel.gv) {
+            assert!(close(left, right), "V adjoint: {left} vs {right}");
+        }
     }
 }

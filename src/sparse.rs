@@ -1265,8 +1265,8 @@ impl SparseMat {
     /// support remains scalar CSR; only the activation traversal is blocked.
     pub fn forward_panel(
         &self,
-        input: &crate::dense_kernels::FeaturePanel,
-        output: &mut crate::dense_kernels::FeaturePanel,
+        input: crate::dense_kernels::PanelRead<'_>,
+        mut output: crate::dense_kernels::PanelSum<'_>,
     ) {
         assert_eq!(input.features(), self.cols as usize);
         assert_eq!(output.features(), self.rows as usize);
@@ -1277,13 +1277,12 @@ impl SparseMat {
                 self.csr.row_ptr[row] as usize,
                 self.csr.row_ptr[row + 1] as usize,
             );
-            let destination = output.feature_mut(row);
             for off in lo..hi {
                 let column = self.csr.col_idx[off] as usize;
-                crate::dense_kernels::panel_axpy(
+                output.add_scaled(
+                    row,
                     self.val[off],
                     input.feature(column),
-                    destination,
                 );
             }
         }
@@ -1342,9 +1341,9 @@ impl SparseMat {
     /// energy keeps the scalar trainer's exact chronological EMA recurrence.
     pub fn backward_panel(
         &mut self,
-        input: &crate::dense_kernels::FeaturePanel,
-        output_adjoint: &crate::dense_kernels::FeaturePanel,
-        input_adjoint: &mut crate::dense_kernels::FeaturePanel,
+        input: crate::dense_kernels::PanelRead<'_>,
+        output_adjoint: crate::dense_kernels::PanelRead<'_>,
+        mut input_adjoint: crate::dense_kernels::PanelSum<'_>,
     ) {
         assert_eq!(input.features(), self.cols as usize);
         assert_eq!(output_adjoint.features(), self.rows as usize);
@@ -1361,10 +1360,10 @@ impl SparseMat {
                 let column = self.csr.col_idx[off] as usize;
                 let x = input.feature(column);
                 self.grad[off] += crate::dense_kernels::panel_dot(dy, x);
-                crate::dense_kernels::panel_axpy(
+                input_adjoint.add_scaled(
+                    column,
                     self.val[off],
                     dy,
-                    input_adjoint.feature_mut(column),
                 );
             }
             for &value in &dy[..output_adjoint.logical_tokens()] {
@@ -1674,16 +1673,16 @@ mod g1_tests {
         assert_eq!(input_panel.logical_tokens(), TOKENS);
         assert_eq!(input_panel.physical_tokens(), 32);
         let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(ROWS, TOKENS);
-        panel.forward_panel(&input_panel, &mut output_panel);
+        panel.forward_panel(input_panel.read(), output_panel.sum());
         let panel_output = output_panel.into_token_rows();
         let output_adjoint_panel =
             crate::dense_kernels::FeaturePanel::from_token_rows(&output_adjoint);
         let mut input_adjoint_panel =
             crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
         panel.backward_panel(
-            &input_panel,
-            &output_adjoint_panel,
-            &mut input_adjoint_panel,
+            input_panel.read(),
+            output_adjoint_panel.read(),
+            input_adjoint_panel.sum(),
         );
         let panel_input_adjoint = input_adjoint_panel.into_token_rows();
 
