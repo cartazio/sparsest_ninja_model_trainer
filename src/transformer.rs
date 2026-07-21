@@ -162,11 +162,13 @@ pub struct Model {
     attention_probe_emitted: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct AttentionProbeSpec {
     layer: Option<usize>,
     head: Option<usize>,
     query: Option<usize>,
+    reconstruction_budgets: Vec<usize>,
+    control_seed: Option<crate::rng::ExperimentSeed>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -329,6 +331,8 @@ impl Model {
         layer: Option<usize>,
         head: Option<usize>,
         query: Option<usize>,
+        reconstruction_budgets: Vec<usize>,
+        control_seed: Option<crate::rng::ExperimentSeed>,
     ) {
         if let Some(layer) = layer {
             assert!(layer < self.cfg.n_layer, "attention probe layer {layer} is out of range");
@@ -339,7 +343,9 @@ impl Model {
         if let Some(query) = query {
             assert!(query < self.cfg.seq_len, "attention probe query {query} is out of range");
         }
-        self.attention_probe = Some(AttentionProbeSpec { layer, head, query });
+        self.attention_probe = Some(AttentionProbeSpec {
+            layer, head, query, reconstruction_budgets, control_seed,
+        });
         self.attention_probe_emitted = false;
     }
 
@@ -428,9 +434,10 @@ impl Model {
         let active_attention_probe = if self.attention_probe_emitted {
             None
         } else {
-            self.attention_probe
+            self.attention_probe.clone()
         };
         let mut attention_probe_records = Vec::<String>::new();
+        let mut attention_reconstruction_records = Vec::<String>::new();
 
         // ---- forward, caching everything the adjoint needs ----
         // h: T×d
@@ -559,7 +566,7 @@ impl Model {
                     }
                 }
             }
-            if let Some(probe) = active_attention_probe {
+            if let Some(ref probe) = active_attention_probe {
                 if probe.layer.is_none() || probe.layer == Some(bi) {
                     let query = probe.query.unwrap_or(t_len - 1);
                     assert!(
@@ -595,6 +602,47 @@ impl Model {
                         attention_probe_records.push(crate::attention_probe::record(
                             bi, head, query, first, &metrics,
                         ));
+                        if let Some(control_seed) = probe.control_seed {
+                            let off = head * dhd;
+                            let kv_off = (head / heads_per_kv) * dhd;
+                            let values: Vec<f32> = (first..=query).flat_map(|position| {
+                                v[position][kv_off..kv_off + dhd].iter().copied()
+                            }).collect();
+                            let upstream = &q[query][off..off + dhd];
+                            let logical_object = (bi as u64)
+                                .wrapping_mul(nh as u64)
+                                .wrapping_add(head as u64);
+                            let mut random = control_seed.stream::<
+                                crate::rng::domain::AttentionProbeControl
+                            >(logical_object);
+                            for &budget in &probe.reconstruction_budgets {
+                                let (haar, negative_mass) =
+                                    crate::attention_probe::reconstruct_haar(probabilities, budget);
+                                let top = crate::attention_probe::reconstruct_top_k(probabilities, budget);
+                                let local = crate::attention_probe::reconstruct_local(probabilities, budget);
+                                let random_support = crate::attention_probe::reconstruct_random(
+                                    probabilities,
+                                    budget,
+                                    |bound| random.uniform_below(bound as u64) as usize,
+                                );
+                                for (method, approximation, negative_mass) in [
+                                    ("haar", &haar, negative_mass),
+                                    ("top_k", &top, 0.0),
+                                    ("local", &local, 0.0),
+                                    ("random", &random_support, 0.0),
+                                ] {
+                                    let comparison = crate::attention_probe::compare_reconstruction(
+                                        probabilities, approximation, &values, dhd, upstream,
+                                    );
+                                    attention_reconstruction_records.push(
+                                        crate::attention_probe::reconstruction_record(
+                                            bi, head, query, first, method, budget,
+                                            negative_mass, comparison,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -656,6 +704,12 @@ impl Model {
             println!("{}", crate::attention_probe::header());
             for record in attention_probe_records {
                 println!("{record}");
+            }
+            if !attention_reconstruction_records.is_empty() {
+                println!("{}", crate::attention_probe::reconstruction_header());
+                for record in attention_reconstruction_records {
+                    println!("{record}");
+                }
             }
             self.attention_probe_emitted = true;
         }
@@ -1710,10 +1764,41 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let value = gi(name, -1);
             (value >= 0).then_some(value as usize)
         };
+        let reconstruction = gi("--attention_probe_reconstruct", 0) != 0;
+        let reconstruction_budgets = if reconstruction {
+            let text = gs(
+                "--attention_probe_budgets",
+                "2,3,4,7,8,16,17,31,32,64,67,127,128,256,257",
+            );
+            let mut budgets: Vec<usize> = text.split(',').map(|item| {
+                item.parse::<usize>().unwrap_or_else(|_| {
+                    panic!("invalid attention reconstruction budget {item:?}")
+                })
+            }).collect();
+            assert!(budgets.iter().all(|budget| *budget > 0),
+                "attention reconstruction budgets must be positive");
+            budgets.sort_unstable();
+            budgets.dedup();
+            budgets
+        } else {
+            Vec::new()
+        };
+        let control_seed = reconstruction.then(|| {
+            let replay = gs("--attention_probe_control_seed", "");
+            if replay.is_empty() {
+                crate::rng::ExperimentSeed::from_system_entropy()
+                    .expect("system entropy for attention reconstruction control")
+            } else {
+                crate::rng::ExperimentSeed::from_hex(&replay)
+                    .unwrap_or_else(|error| panic!("invalid attention control seed: {error}"))
+            }
+        });
         Some((
             selector("--attention_probe_layer"),
             selector("--attention_probe_head"),
             selector("--attention_probe_query"),
+            reconstruction_budgets,
+            control_seed,
         ))
     } else {
         None
@@ -1852,9 +1937,18 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             Err(e) => panic!("--resume 1 but {ckpt_path}: {e}"),
         }
     }
-    if let Some((probe_layer, probe_head, probe_query)) = attention_probe_spec {
-        m.configure_attention_probe(probe_layer, probe_head, probe_query);
+    if let Some((probe_layer, probe_head, probe_query, reconstruction_budgets, control_seed)) =
+        attention_probe_spec
+    {
+        m.configure_attention_probe(
+            probe_layer, probe_head, probe_query,
+            reconstruction_budgets.clone(), control_seed,
+        );
         println!("# attention probe once on first training example layer={probe_layer:?} head={probe_head:?} query={probe_query:?} (None means all layers/heads or final query)");
+        if let Some(control_seed) = control_seed {
+            println!("# attention reconstruction control_seed={} budgets={reconstruction_budgets:?} budget counts retained scalar values; Haar includes its DC coefficient",
+                control_seed.to_hex());
+        }
     }
     for step in (start_step + 1)..=steps {
         // Minibatch of `batch` windows. Per example accumulate Σg (optimizer) and Σg² (ring

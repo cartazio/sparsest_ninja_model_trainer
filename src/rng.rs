@@ -90,6 +90,7 @@ pub trait DomainTag: sealed::Sealed {
 }
 
 pub mod domain {
+    pub struct AttentionProbeControl;
     pub struct ProbeParameters;
     pub struct ProbeTrainingExamples;
     pub struct ProbeInitialEvaluation;
@@ -105,6 +106,7 @@ macro_rules! domain_tag {
     };
 }
 
+domain_tag!(domain::AttentionProbeControl, b"attention-probe/random-support-control");
 domain_tag!(domain::ProbeParameters, b"probe/parameters");
 domain_tag!(domain::ProbeTrainingExamples, b"probe/training-examples");
 domain_tag!(domain::ProbeInitialEvaluation, b"probe/initial-evaluation");

@@ -18,27 +18,218 @@ pub struct RowMetrics {
     pub haar_k99: usize,
 }
 
-fn haar_detail_coefficients(probabilities: &[f32]) -> Vec<f64> {
-    let padded = probabilities.len().next_power_of_two();
-    let mut work = vec![0.0f64; padded];
-    for (dst, &src) in work.iter_mut().zip(probabilities) {
-        *dst = src as f64;
-    }
-    let mut scratch = vec![0.0f64; padded];
-    let inv_sqrt_two = 1.0 / 2.0f64.sqrt();
-    let mut width = padded;
-    while width > 1 {
-        let half = width / 2;
-        for i in 0..half {
-            let a = work[2 * i];
-            let b = work[2 * i + 1];
-            scratch[i] = (a + b) * inv_sqrt_two;
-            scratch[half + i] = (a - b) * inv_sqrt_two;
+#[derive(Clone, Copy, Debug)]
+struct HaarDetail {
+    first: usize,
+    middle: usize,
+    end: usize,
+    coefficient: f64,
+}
+
+/// Exact rectilinear interval-tree Haar basis. Odd intervals split into adjacent
+/// floor/ceiling children; no padded leaves or cleanup trailer exist.
+fn haar_tree(probabilities: &[f32]) -> (f64, Vec<HaarDetail>) {
+    fn visit(
+        probabilities: &[f32],
+        first: usize,
+        end: usize,
+        details: &mut Vec<HaarDetail>,
+    ) -> f64 {
+        if end - first == 1 {
+            return probabilities[first] as f64;
         }
-        work[..width].copy_from_slice(&scratch[..width]);
-        width = half;
+        let middle = first + (end - first) / 2;
+        let left_mean = visit(probabilities, first, middle, details);
+        let right_mean = visit(probabilities, middle, end, details);
+        let left = (middle - first) as f64;
+        let right = (end - middle) as f64;
+        let total = left + right;
+        details.push(HaarDetail {
+            first,
+            middle,
+            end,
+            coefficient: (left * right / total).sqrt() * (left_mean - right_mean),
+        });
+        (left * left_mean + right * right_mean) / total
     }
-    work[1..].to_vec()
+
+    let mut details = Vec::with_capacity(probabilities.len().saturating_sub(1));
+    let mean = visit(probabilities, 0, probabilities.len(), &mut details);
+    (mean, details)
+}
+
+fn haar_detail_coefficients(probabilities: &[f32]) -> Vec<f64> {
+    haar_tree(probabilities).1.into_iter().map(|detail| detail.coefficient).collect()
+}
+
+fn project_probability(raw: &[f64], support: usize) -> (Vec<f32>, f64) {
+    let negative_mass = raw[..support].iter().filter(|x| **x < 0.0)
+        .map(|x| -*x).sum::<f64>().max(0.0);
+    let sum: f64 = raw[..support].iter().map(|x| x.max(0.0)).sum();
+    assert!(sum > 0.0, "attention reconstruction lost all nonnegative mass");
+    let probabilities = raw[..support]
+        .iter()
+        .map(|x| (x.max(0.0) / sum) as f32)
+        .collect();
+    (probabilities, negative_mass)
+}
+
+pub fn reconstruct_haar(probabilities: &[f32], budget: usize) -> (Vec<f32>, f64) {
+    assert!(budget > 0, "attention reconstruction budget must be positive");
+    let (mean, details) = haar_tree(probabilities);
+    let keep_details = budget.saturating_sub(1).min(details.len());
+    let mut detail_order: Vec<usize> = (0..details.len()).collect();
+    detail_order.sort_by(|&a, &b| {
+        details[b].coefficient.abs().partial_cmp(&details[a].coefficient.abs()).unwrap()
+            .then_with(|| a.cmp(&b))
+    });
+    let mut raw = vec![mean; probabilities.len()];
+    for &index in &detail_order[..keep_details] {
+        let detail = details[index];
+        let left = (detail.middle - detail.first) as f64;
+        let right = (detail.end - detail.middle) as f64;
+        let total = left + right;
+        let left_delta = detail.coefficient * (right / (left * total)).sqrt();
+        let right_delta = -detail.coefficient * (left / (right * total)).sqrt();
+        for value in &mut raw[detail.first..detail.middle] {
+            *value += left_delta;
+        }
+        for value in &mut raw[detail.middle..detail.end] {
+            *value += right_delta;
+        }
+    }
+    project_probability(&raw, probabilities.len())
+}
+
+fn retained_support(probabilities: &[f32], indices: &[usize]) -> Vec<f32> {
+    let mut result = vec![0.0f32; probabilities.len()];
+    let mass: f64 = indices.iter().map(|&index| probabilities[index] as f64).sum();
+    assert!(mass > 0.0, "retained attention support has zero mass");
+    for &index in indices {
+        result[index] = (probabilities[index] as f64 / mass) as f32;
+    }
+    result
+}
+
+pub fn reconstruct_top_k(probabilities: &[f32], budget: usize) -> Vec<f32> {
+    let keep = budget.min(probabilities.len()).max(1);
+    let mut order: Vec<usize> = (0..probabilities.len()).collect();
+    order.sort_by(|&a, &b| {
+        probabilities[b].partial_cmp(&probabilities[a]).unwrap().then_with(|| a.cmp(&b))
+    });
+    retained_support(probabilities, &order[..keep])
+}
+
+pub fn reconstruct_local(probabilities: &[f32], budget: usize) -> Vec<f32> {
+    let keep = budget.min(probabilities.len()).max(1);
+    let first = probabilities.len() - keep;
+    retained_support(probabilities, &(first..probabilities.len()).collect::<Vec<_>>())
+}
+
+pub fn reconstruct_random<F>(
+    probabilities: &[f32],
+    budget: usize,
+    mut uniform_below: F,
+) -> Vec<f32>
+where
+    F: FnMut(usize) -> usize,
+{
+    let keep = budget.min(probabilities.len()).max(1);
+    let mut order: Vec<usize> = (0..probabilities.len()).collect();
+    for i in 0..keep {
+        let offset = uniform_below(probabilities.len() - i);
+        assert!(offset < probabilities.len() - i, "random control draw is out of range");
+        order.swap(i, i + offset);
+    }
+    retained_support(probabilities, &order[..keep])
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReconstructionMetrics {
+    pub probability_l1: f64,
+    pub probability_relative_l2: f64,
+    pub output_relative_l2: f64,
+    pub score_gradient_relative_l2: f64,
+}
+
+fn relative_l2(reference: &[f64], approximation: &[f64]) -> f64 {
+    let numerator: f64 = reference.iter().zip(approximation)
+        .map(|(a, b)| (a - b) * (a - b)).sum();
+    let denominator: f64 = reference.iter().map(|x| x * x).sum();
+    if denominator <= f64::EPSILON { numerator.sqrt() } else { (numerator / denominator).sqrt() }
+}
+
+pub fn compare_reconstruction(
+    probabilities: &[f32],
+    approximation: &[f32],
+    values: &[f32],
+    value_width: usize,
+    upstream: &[f32],
+) -> ReconstructionMetrics {
+    assert_eq!(probabilities.len(), approximation.len());
+    assert_eq!(values.len(), probabilities.len() * value_width);
+    assert_eq!(upstream.len(), value_width);
+
+    let probability_reference: Vec<f64> = probabilities.iter().map(|&x| x as f64).collect();
+    let probability_approximation: Vec<f64> = approximation.iter().map(|&x| x as f64).collect();
+    let probability_l1 = probability_reference.iter().zip(&probability_approximation)
+        .map(|(a, b)| (a - b).abs()).sum();
+
+    let weighted_output = |weights: &[f32]| -> Vec<f64> {
+        let mut output = vec![0.0f64; value_width];
+        for (row, &weight) in values.chunks_exact(value_width).zip(weights) {
+            for (out, &value) in output.iter_mut().zip(row) {
+                *out += weight as f64 * value as f64;
+            }
+        }
+        output
+    };
+    let exact_output = weighted_output(probabilities);
+    let approximate_output = weighted_output(approximation);
+    let upstream: Vec<f64> = upstream.iter().map(|&x| x as f64).collect();
+    let exact_baseline: f64 = exact_output.iter().zip(&upstream).map(|(a, b)| a * b).sum();
+    let approximate_baseline: f64 = approximate_output.iter().zip(&upstream)
+        .map(|(a, b)| a * b).sum();
+    let score_gradient = |weights: &[f32], baseline: f64| -> Vec<f64> {
+        values.chunks_exact(value_width).zip(weights).map(|(row, &weight)| {
+            let directional_value: f64 = row.iter().zip(&upstream)
+                .map(|(&a, b)| a as f64 * b).sum();
+            weight as f64 * (directional_value - baseline)
+        }).collect()
+    };
+    let exact_gradient = score_gradient(probabilities, exact_baseline);
+    let approximate_gradient = score_gradient(approximation, approximate_baseline);
+
+    ReconstructionMetrics {
+        probability_l1,
+        probability_relative_l2: relative_l2(&probability_reference, &probability_approximation),
+        output_relative_l2: relative_l2(&exact_output, &approximate_output),
+        score_gradient_relative_l2: relative_l2(&exact_gradient, &approximate_gradient),
+    }
+}
+
+pub fn reconstruction_header() -> &'static str {
+    "ATTN_RECON\tschema\tlayer\thead\tquery\tfirst\tsupport\tmethod\tbudget\tnegative_mass_pre_projection\tprobability_l1\tprobability_relative_l2\toutput_relative_l2\tscore_gradient_relative_l2"
+}
+
+pub fn reconstruction_record(
+    layer: usize,
+    head: usize,
+    query: usize,
+    first: usize,
+    method: &str,
+    budget: usize,
+    negative_mass: f64,
+    metrics: ReconstructionMetrics,
+) -> String {
+    format!(
+        "ATTN_RECON\t1\t{layer}\t{head}\t{query}\t{first}\t{}\t{method}\t{budget}\t{negative_mass:.9e}\t{:.9e}\t{:.9e}\t{:.9e}\t{:.9e}",
+        query + 1 - first,
+        metrics.probability_l1,
+        metrics.probability_relative_l2,
+        metrics.output_relative_l2,
+        metrics.score_gradient_relative_l2,
+    )
 }
 
 fn coefficients_for_energy(sorted_energy: &[f64], total: f64, fraction: f64) -> usize {
@@ -199,5 +390,42 @@ mod tests {
         assert_eq!(metrics.top_mass, [1.0; TOP_KS.len()]);
         assert_eq!(metrics.octave_mass[0], 1.0);
         assert!(metrics.haar_detail_energy > 0.0);
+    }
+
+    #[test]
+    fn full_haar_budget_round_trips_prime_length_row_without_padding() {
+        let probabilities = [0.05, 0.1, 0.15, 0.2, 0.5];
+        let (reconstructed, negative_mass) = reconstruct_haar(&probabilities, 5);
+        assert!(negative_mass < 1.0e-12);
+        for (a, b) in probabilities.iter().zip(reconstructed) {
+            assert!((*a - b).abs() < 1.0e-6, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn support_controls_are_normalized_and_distinct() {
+        let probabilities = [0.05, 0.1, 0.15, 0.2, 0.5];
+        let top = reconstruct_top_k(&probabilities, 2);
+        let local = reconstruct_local(&probabilities, 2);
+        let mut draws = [0usize, 2].into_iter();
+        let random = reconstruct_random(&probabilities, 2, |_| draws.next().unwrap());
+        for reconstruction in [&top, &local, &random] {
+            assert!((reconstruction.iter().sum::<f32>() - 1.0).abs() < 1.0e-6);
+            assert_eq!(reconstruction.iter().filter(|x| **x > 0.0).count(), 2);
+        }
+        assert_ne!(top, random);
+    }
+
+    #[test]
+    fn exact_reconstruction_has_zero_value_and_gradient_error() {
+        let probabilities = [0.2, 0.3, 0.5];
+        let values = [1.0, 2.0, -1.0, 0.5, 3.0, -2.0];
+        let metrics = compare_reconstruction(
+            &probabilities, &probabilities, &values, 2, &[0.25, -0.75],
+        );
+        assert_eq!(metrics.probability_l1, 0.0);
+        assert_eq!(metrics.probability_relative_l2, 0.0);
+        assert_eq!(metrics.output_relative_l2, 0.0);
+        assert_eq!(metrics.score_gradient_relative_l2, 0.0);
     }
 }
