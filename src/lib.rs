@@ -3,7 +3,9 @@
 pub mod budget;
 pub mod bidi_tree;
 pub mod distribution;
+pub mod dense_kernels;
 pub mod electrical;
 pub mod keccak;
 pub mod perf;
 pub mod rng;
+pub mod scalar_ordering;

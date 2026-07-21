@@ -95,6 +95,10 @@ pub mod domain {
     pub struct ProbeTrainingExamples;
     pub struct ProbeInitialEvaluation;
     pub struct ProbeFinalEvaluation;
+    pub struct ScalarOrderingTopology;
+    pub struct ScalarOrderingMeasurement;
+    pub struct TokenAttentionTopology;
+    pub struct TokenAttentionValues;
 }
 
 macro_rules! domain_tag {
@@ -111,6 +115,10 @@ domain_tag!(domain::ProbeParameters, b"probe/parameters");
 domain_tag!(domain::ProbeTrainingExamples, b"probe/training-examples");
 domain_tag!(domain::ProbeInitialEvaluation, b"probe/initial-evaluation");
 domain_tag!(domain::ProbeFinalEvaluation, b"probe/final-evaluation");
+domain_tag!(domain::ScalarOrderingTopology, b"scalar-ordering/topology");
+domain_tag!(domain::ScalarOrderingMeasurement, b"scalar-ordering/measurement");
+domain_tag!(domain::TokenAttentionTopology, b"token-attention/topology");
+domain_tag!(domain::TokenAttentionValues, b"token-attention/values");
 
 /// A typed leaf stream. Sequential draws are local to one logical object.
 pub struct Stream<D: DomainTag> {
