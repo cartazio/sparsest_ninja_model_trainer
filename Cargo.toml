@@ -6,8 +6,10 @@ authors = ["Carter Schonwald <carter@cstheory.net>"]
 
 [dependencies]
 approx-chol = { path = "vendor/approx-chol" }
+getrandom = "0.4"
 memmap2 = "0.9"
 numerical-layout = { path = "crates/numerical-layout" }
+rand_chacha = { version = "0.9", default-features = false }
 tracy-client = { version = "=0.18.4", optional = true, default-features = false, features = [
   "enable",
   "system-tracing",
