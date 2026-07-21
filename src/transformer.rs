@@ -6,6 +6,12 @@
 use crate::layer::Layer;
 use crate::rng::Rng;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttentionImpl {
+    Materialized,
+    Online,
+}
+
 #[derive(Clone, Copy)]
 pub struct Cfg {
     pub d_model: usize, pub n_layer: usize, pub n_head: usize, pub n_kv_head: usize,
@@ -14,6 +20,7 @@ pub struct Cfg {
     pub live: usize, pub rank: usize, pub structured: bool, pub rope_theta: f32,
     pub gemma4: bool,
     pub perf_events: bool,
+    pub attention_impl: AttentionImpl,
 }
 
 fn silu(z: f32) -> f32 { z / (1.0 + (-z).exp()) }
@@ -402,7 +409,7 @@ impl Model {
             q_raw: Vec<Vec<f32>>, k_raw: Vec<Vec<f32>>, v_raw: Vec<Vec<f32>>,
             q_r: Vec<Vec<f32>>, k_r: Vec<Vec<f32>>, v_r: Vec<Vec<f32>>,
             q: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>>,
-            p: Vec<Vec<Vec<f32>>>, ah: Vec<Vec<f32>>,
+            p: Option<Vec<Vec<Vec<f32>>>>, lse: Vec<Vec<f32>>, ah: Vec<Vec<f32>>,
             attn_raw: Vec<Vec<f32>>, r_post_attn: Vec<f32>,
             a: Vec<Vec<f32>>, xn2: Vec<Vec<f32>>, r2: Vec<f32>,
             g: Vec<Vec<f32>>, u: Vec<Vec<f32>>,
@@ -469,26 +476,52 @@ impl Model {
             self.perf.stop("linear_fwd");
             // per head causal attention
             self.perf.start("attention_core");
-            let mut p: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; t_len]; nh];
+            let mut p = (self.cfg.attention_impl == AttentionImpl::Materialized)
+                .then(|| vec![vec![vec![]; t_len]; nh]);
+            let mut lse = vec![vec![0.0f32; t_len]; nh];
             let mut ah: Vec<Vec<f32>> = vec![vec![0f32; hd]; t_len]; // concat heads output (pre wo)
             for head in 0..nh {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
                 for i in 0..t_len {
                     let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
-                    let mut sc = vec![0f32; i + 1 - first];
-                    for (sj, j) in (first..=i).enumerate() {
-                        let mut dot = 0.0;
-                        for e in 0..dhd { dot += q[i][off + e] * k[j][kv_off + e]; }
-                        sc[sj] = dot * scale;
+                    if let Some(materialized) = p.as_mut() {
+                        let mut sc = vec![0f32; i + 1 - first];
+                        for (sj, j) in (first..=i).enumerate() {
+                            let mut dot = 0.0;
+                            for e in 0..dhd { dot += q[i][off + e] * k[j][kv_off + e]; }
+                            sc[sj] = dot * scale;
+                        }
+                        let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let mut den = 0.0; for x in sc.iter_mut() { *x = (*x - mx).exp(); den += *x; }
+                        lse[head][i] = mx + den.ln();
+                        for x in sc.iter_mut() { *x /= den; }
+                        for (sj, j) in (first..=i).enumerate() {
+                            for e in 0..dhd { ah[i][off + e] += sc[sj] * v[j][kv_off + e]; }
+                        }
+                        materialized[head][i] = sc;
+                    } else {
+                        // Exact streaming softmax: retain only one output vector and the
+                        // log-normalizer for this query. The backward pass recomputes p.
+                        let mut mx = f32::NEG_INFINITY;
+                        let mut den = 0.0f32;
+                        for j in first..=i {
+                            let mut score = 0.0;
+                            for e in 0..dhd { score += q[i][off + e] * k[j][kv_off + e]; }
+                            score *= scale;
+                            let next_mx = mx.max(score);
+                            let old_scale = (mx - next_mx).exp();
+                            let new_scale = (score - next_mx).exp();
+                            den = den * old_scale + new_scale;
+                            for e in 0..dhd {
+                                ah[i][off + e] = ah[i][off + e] * old_scale
+                                    + new_scale * v[j][kv_off + e];
+                            }
+                            mx = next_mx;
+                        }
+                        for e in 0..dhd { ah[i][off + e] /= den; }
+                        lse[head][i] = mx + den.ln();
                     }
-                    let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let mut den = 0.0; for x in sc.iter_mut() { *x = (*x - mx).exp(); den += *x; }
-                    for x in sc.iter_mut() { *x /= den; }
-                    for (sj, j) in (first..=i).enumerate() {
-                        for e in 0..dhd { ah[i][off + e] += sc[sj] * v[j][kv_off + e]; }
-                    }
-                    p[head][i] = sc;
                 }
             }
             self.perf.stop("attention_core");
@@ -540,7 +573,7 @@ impl Model {
             self.perf.stop("linear_fwd");
             self.perf.stop("mlp_core");
             caches.push(BCache { spec, hin, xn1, r1, q_raw, k_raw, v_raw, q_r, k_r, v_r,
-                q, k, v, p, ah, attn_raw, r_post_attn, a, xn2, r2, g: gs, u: us,
+                q, k, v, p, lse, ah, attn_raw, r_post_attn, a, xn2, r2, g: gs, u: us,
                 ff_raw, r_post_ff });
             h = y;
         }
@@ -667,23 +700,53 @@ impl Model {
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
                 for i in 0..t_len {
-                    let pi = &c.p[head][i];
                     let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
-                    // dp[i][j] = dah[i]·v[j] ; dv[j]+=p*dah[i]
-                    let mut dp = vec![0f32; i + 1 - first];
-                    for (sj, j) in (first..=i).enumerate() {
-                        let mut s = 0.0;
-                        for e in 0..dhd { s += dah[i][off + e] * c.v[j][kv_off + e]; }
-                        dp[sj] = s;
-                        for e in 0..dhd { dv[j][kv_off + e] += pi[sj] * dah[i][off + e]; }
-                    }
-                    // softmax jac
-                    let mut spd = 0.0; for sj in 0..pi.len() { spd += pi[sj] * dp[sj]; }
-                    for (sj, j) in (first..=i).enumerate() {
-                        let ds = pi[sj] * (dp[sj] - spd) * scale;
-                        for e in 0..dhd {
-                            dq[i][off + e] += ds * c.k[j][kv_off + e];
-                            dk[j][kv_off + e] += ds * c.q[i][off + e];
+                    if let Some(materialized) = c.p.as_ref() {
+                        let pi = &materialized[head][i];
+                        // dp[i][j] = dah[i]·v[j] ; dv[j]+=p*dah[i]
+                        let mut dp = vec![0f32; i + 1 - first];
+                        for (sj, j) in (first..=i).enumerate() {
+                            let mut s = 0.0;
+                            for e in 0..dhd { s += dah[i][off + e] * c.v[j][kv_off + e]; }
+                            dp[sj] = s;
+                            for e in 0..dhd { dv[j][kv_off + e] += pi[sj] * dah[i][off + e]; }
+                        }
+                        let mut spd = 0.0; for sj in 0..pi.len() { spd += pi[sj] * dp[sj]; }
+                        for (sj, j) in (first..=i).enumerate() {
+                            let ds = pi[sj] * (dp[sj] - spd) * scale;
+                            for e in 0..dhd {
+                                dq[i][off + e] += ds * c.k[j][kv_off + e];
+                                dk[j][kv_off + e] += ds * c.q[i][off + e];
+                            }
+                        }
+                    } else {
+                        // Allocation-free scalar oracle. Recompute p twice rather than
+                        // retaining a query row: once for dV and the softmax dot, once
+                        // for dQ/dK. This is deliberately arithmetic-heavy and memory-flat.
+                        let probability = |j: usize| {
+                            let mut score = 0.0;
+                            for e in 0..dhd {
+                                score += c.q[i][off + e] * c.k[j][kv_off + e];
+                            }
+                            (score * scale - c.lse[head][i]).exp()
+                        };
+                        let mut spd = 0.0f32;
+                        for j in first..=i {
+                            let p = probability(j);
+                            let mut dp = 0.0;
+                            for e in 0..dhd { dp += dah[i][off + e] * c.v[j][kv_off + e]; }
+                            spd += p * dp;
+                            for e in 0..dhd { dv[j][kv_off + e] += p * dah[i][off + e]; }
+                        }
+                        for j in first..=i {
+                            let p = probability(j);
+                            let mut dp = 0.0;
+                            for e in 0..dhd { dp += dah[i][off + e] * c.v[j][kv_off + e]; }
+                            let ds = p * (dp - spd) * scale;
+                            for e in 0..dhd {
+                                dq[i][off + e] += ds * c.k[j][kv_off + e];
+                                dk[j][kv_off + e] += ds * c.q[i][off + e];
+                            }
                         }
                     }
                 }
@@ -1432,6 +1495,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     assert!(matches!(arch.as_str(), "mini" | "gemma4-31b"),
             "--arch must be mini or gemma4-31b (got {arch})");
     let gemma4 = arch == "gemma4-31b";
+    let attention_impl_name = gs("--attention_impl", "materialized");
+    let attention_impl = match attention_impl_name.as_str() {
+        "materialized" => AttentionImpl::Materialized,
+        "online" => AttentionImpl::Online,
+        _ => panic!("--attention_impl must be materialized or online (got {attention_impl_name})"),
+    };
     let dm = if gemma4 { crate::budget::gemma4_31b::D_MODEL } else { gi("--d_model", 128) as usize };
     let nl = if gemma4 { crate::budget::gemma4_31b::N_LAYER } else { gi("--n_layer", 4) as usize };
     let nh = if gemma4 { 32 } else { gi("--n_head", 4) as usize };
@@ -1465,7 +1534,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                     },
                     rank: gi("--rank", if gemma4 { 0 } else { 4 }).max(0) as usize, structured,
                     rope_theta: gf("--rope_theta", 10_000.0), gemma4,
-                    perf_events: gi("--perf_events", 0) != 0 };
+                    perf_events: gi("--perf_events", 0) != 0,
+                    attention_impl };
     // CASCADE controller (GPT design). Outer proportional density loop steers the ratio
     // setpoint; inner RatioController drives λ algebraically. Earned-dead pruning turns
     // pressure into structural sparsity. Density is now a real regulated variable.
@@ -1559,9 +1629,9 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     #[cfg(feature = "alloc-profile")]
     alloc_model.report_since("model.new");
     let (nz0, tot0) = m.density();
-    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
+    println!("# FULL CML transformer  code {}  d_model {} n_layer {} q_head {} kv_head {} head_dim {} d_ff {} seq_len {} attention_impl {:?}  born {:.5}% -> target {:.5}% density  ({} live / {} ambient)",
              env!("CODE_VERSION"), m.cfg.d_model, m.cfg.n_layer, m.cfg.n_head,
-             m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
+             m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len, m.cfg.attention_impl,
              100.0 * nz0 as f32 / tot0 as f32, 100.0 * target_density, nz0, tot0);
     let n_train = (data.len() as f64 * 0.95) as usize;
     let mut pos = Rng::new(data_seed);
@@ -1929,12 +1999,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
             std::fs::rename(&tmp, &ckpt_path).unwrap();
             let _ = std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={}\n\
+                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
                  corpus_sha256={}\nwall_s={:.1}\n",
                 step, env!("CODE_VERSION"), arm, seed, init_seed, data_seed, dynamics_seed,
                 electrical_root_seed, m.cfg.d_model, m.cfg.n_layer,
                 m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
-                corpus_sha, t0.elapsed().as_secs_f32()));
+                m.cfg.attention_impl, corpus_sha, t0.elapsed().as_secs_f32()));
         }
 
         if step % 50 == 0 || step == steps {
@@ -1988,27 +2058,62 @@ mod tests {
             rope_theta: 10_000.0,
             gemma4: false,
             perf_events: false,
+            attention_impl: AttentionImpl::Materialized,
         };
-        let mut rng = Rng::new(11);
-        let mut model = Model::new(cfg, 11, 16, &mut rng);
-        let tokens = [1usize, 2, 3, 4];
-        let targets = [2usize, 3, 4, 5];
-        model.zero_grad();
-        model.loss_and_grad(&tokens, &targets, true);
-        let eps = 1.0e-2f32;
-        for &index in &[32usize, 65, 99, 160] {
-            let analytic = model.emb_grad(index);
-            let saved = *model.emb_at(index);
-            *model.emb_at(index) = saved + eps;
-            let plus = model.loss_and_grad(&tokens, &targets, false);
-            *model.emb_at(index) = saved - eps;
-            let minus = model.loss_and_grad(&tokens, &targets, false);
-            *model.emb_at(index) = saved;
-            let numeric = (plus - minus) / (2.0 * eps);
-            let relative = (analytic - numeric).abs()
-                / (analytic.abs() + numeric.abs() + 1.0e-6);
-            assert!(relative < 2.0e-2,
-                    "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}");
+        for attention_impl in [AttentionImpl::Materialized, AttentionImpl::Online] {
+            let mut cfg = cfg;
+            cfg.attention_impl = attention_impl;
+            let mut rng = Rng::new(11);
+            let mut model = Model::new(cfg, 11, 16, &mut rng);
+            let tokens = [1usize, 2, 3, 4];
+            let targets = [2usize, 3, 4, 5];
+            model.zero_grad();
+            model.loss_and_grad(&tokens, &targets, true);
+            let eps = 1.0e-2f32;
+            for &index in &[32usize, 65, 99, 160] {
+                let analytic = model.emb_grad(index);
+                let saved = *model.emb_at(index);
+                *model.emb_at(index) = saved + eps;
+                let plus = model.loss_and_grad(&tokens, &targets, false);
+                *model.emb_at(index) = saved - eps;
+                let minus = model.loss_and_grad(&tokens, &targets, false);
+                *model.emb_at(index) = saved;
+                let numeric = (plus - minus) / (2.0 * eps);
+                let relative = (analytic - numeric).abs()
+                    / (analytic.abs() + numeric.abs() + 1.0e-6);
+                assert!(relative < 2.0e-2,
+                        "{attention_impl:?} embedding {index}: analytic={analytic} numeric={numeric} relative={relative}");
+            }
+        }
+    }
+
+    #[test]
+    fn online_attention_matches_materialized_loss_and_embedding_adjoint() {
+        let base = Cfg {
+            d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2, d_head: 8,
+            d_ff: 64, seq_len: 7, vocab: 256, live: 18_000, rank: 0,
+            structured: false, rope_theta: 10_000.0, gemma4: false,
+            perf_events: false, attention_impl: AttentionImpl::Materialized,
+        };
+        let mut online = base;
+        online.attention_impl = AttentionImpl::Online;
+        let mut materialized_rng = Rng::new(0x0A11CE);
+        let mut online_rng = Rng::new(0x0A11CE);
+        let mut materialized_model = Model::new(base, 0x0A11CE, 16, &mut materialized_rng);
+        let mut online_model = Model::new(online, 0x0A11CE, 16, &mut online_rng);
+        let tokens = [1usize, 2, 3, 5, 8, 13, 21];
+        let targets = [2usize, 3, 5, 8, 13, 21, 34];
+        materialized_model.zero_grad();
+        online_model.zero_grad();
+        let materialized_loss = materialized_model.loss_and_grad(&tokens, &targets, true);
+        let online_loss = online_model.loss_and_grad(&tokens, &targets, true);
+        assert!((materialized_loss - online_loss).abs() <= 2.0e-5,
+                "materialized={materialized_loss} online={online_loss}");
+        for (index, (&a, &b)) in materialized_model.emb_g.iter()
+            .zip(&online_model.emb_g).enumerate() {
+            let tolerance = 2.0e-5 * (1.0 + a.abs().max(b.abs()));
+            assert!((a - b).abs() <= tolerance,
+                    "embedding grad {index}: materialized={a} online={b} tolerance={tolerance}");
         }
     }
 
@@ -2016,7 +2121,7 @@ mod tests {
         Cfg { d_model: 5_376, n_layer: 60, n_head: 32, n_kv_head: 16,
             d_head: 256, d_ff: 21_504, seq_len: 8, vocab: 256, live: 10_000_000,
             rank: 0, structured: false, rope_theta: 10_000.0, gemma4: true,
-            perf_events: false }
+            perf_events: false, attention_impl: AttentionImpl::Materialized }
     }
 
     #[test]
@@ -2051,7 +2156,7 @@ mod tests {
         let cfg = Cfg { d_model: 32, n_layer: 2, n_head: 4, n_kv_head: 2,
             d_head: 8, d_ff: 64, seq_len: 2, vocab: 256, live: 2_000,
             rank: 0, structured: true, rope_theta: 10_000.0, gemma4: false,
-            perf_events: false };
+            perf_events: false, attention_impl: AttentionImpl::Materialized };
         let mut rng = Rng::new(0x6838);
         let mut model = Model::new(cfg, 0x6838, 16, &mut rng);
         model.zero_grad();
