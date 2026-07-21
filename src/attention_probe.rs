@@ -84,6 +84,123 @@ fn interval_tree(probabilities: &[f32], fanout: usize) -> (f64, Vec<HaarDetail>)
     (mean, details)
 }
 
+const MIXED_E_TERNARY_FRACTION: f64 = 0.756_792_171_024_976_8;
+
+fn mixed_e_fanout(first: usize, end: usize, depth: usize) -> usize {
+    if end - first < 3 {
+        return 2;
+    }
+    let mut value = (first as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (end as u64).wrapping_mul(0xd1b5_4a32_d192_ed03)
+        ^ (depth as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    let unit = value as f64 / (u64::MAX as f64 + 1.0);
+    if unit < MIXED_E_TERNARY_FRACTION { 3 } else { 2 }
+}
+
+fn weighted_ranges(
+    prefix_weight: &[f64],
+    first: usize,
+    end: usize,
+    children: usize,
+) -> Vec<(usize, usize)> {
+    let total = prefix_weight[end] - prefix_weight[first];
+    if total <= f64::EPSILON {
+        let length = end - first;
+        let base = length / children;
+        let extra = length % children;
+        let extra_from = children - extra;
+        let mut cursor = first;
+        return (0..children).map(|child| {
+            let child_length = base + usize::from(child >= extra_from);
+            let range = (cursor, cursor + child_length);
+            cursor += child_length;
+            range
+        }).collect();
+    }
+
+    let mut ranges = Vec::with_capacity(children);
+    let mut cursor = first;
+    for split in 1..children {
+        let target = total * split as f64 / children as f64;
+        let latest = end - (children - split);
+        let mut best = cursor + 1;
+        let mut best_error = f64::INFINITY;
+        for candidate in (cursor + 1)..=latest {
+            let cumulative = prefix_weight[candidate] - prefix_weight[first];
+            let error = (cumulative - target).abs();
+            if error < best_error {
+                best = candidate;
+                best_error = error;
+            }
+        }
+        ranges.push((cursor, best));
+        cursor = best;
+    }
+    ranges.push((cursor, end));
+    ranges
+}
+
+/// Exact mixed 2/3 ordered basis whose interval cuts approximately equalize a
+/// caller-supplied importance measure. Importance affects topology only; the
+/// coefficients still encode the exact probability row.
+fn weighted_mixed_interval_tree(
+    probabilities: &[f32],
+    importance: &[f64],
+) -> (f64, Vec<HaarDetail>) {
+    fn visit(
+        probabilities: &[f32],
+        prefix_weight: &[f64],
+        first: usize,
+        end: usize,
+        depth: usize,
+        details: &mut Vec<HaarDetail>,
+    ) -> f64 {
+        if end - first == 1 {
+            return probabilities[first] as f64;
+        }
+        let children = mixed_e_fanout(first, end, depth).min(end - first);
+        let ranges = weighted_ranges(prefix_weight, first, end, children);
+        let means: Vec<f64> = ranges.iter().map(|&(child_first, child_end)| {
+            visit(probabilities, prefix_weight, child_first, child_end, depth + 1, details)
+        }).collect();
+        let mut prefix_count = (ranges[0].1 - ranges[0].0) as f64;
+        let mut prefix_mean = means[0];
+        for child in 1..children {
+            let middle = ranges[child].0;
+            let child_end = ranges[child].1;
+            let child_count = (child_end - middle) as f64;
+            let total = prefix_count + child_count;
+            details.push(HaarDetail {
+                first,
+                middle,
+                end: child_end,
+                coefficient: (prefix_count * child_count / total).sqrt()
+                    * (prefix_mean - means[child]),
+            });
+            prefix_mean = (prefix_count * prefix_mean + child_count * means[child]) / total;
+            prefix_count = total;
+        }
+        prefix_mean
+    }
+
+    assert_eq!(probabilities.len(), importance.len());
+    assert!(importance.iter().all(|weight| weight.is_finite() && *weight >= 0.0));
+    let mut prefix_weight = Vec::with_capacity(importance.len() + 1);
+    prefix_weight.push(0.0);
+    for &weight in importance {
+        prefix_weight.push(prefix_weight.last().unwrap() + weight);
+    }
+    let mut details = Vec::with_capacity(probabilities.len().saturating_sub(1));
+    let mean = visit(
+        probabilities, &prefix_weight, 0, probabilities.len(), 0, &mut details,
+    );
+    debug_assert_eq!(details.len(), probabilities.len() - 1);
+    (mean, details)
+}
+
 fn haar_detail_coefficients(probabilities: &[f32]) -> Vec<f64> {
     interval_tree(probabilities, 2).1.into_iter()
         .map(|detail| detail.coefficient).collect()
@@ -108,13 +225,22 @@ pub fn reconstruct_interval_tree(
 ) -> (Vec<f32>, f64) {
     assert!(budget > 0, "attention reconstruction budget must be positive");
     let (mean, details) = interval_tree(probabilities, fanout);
+    reconstruct_from_tree(probabilities.len(), budget, mean, &details)
+}
+
+fn reconstruct_from_tree(
+    support: usize,
+    budget: usize,
+    mean: f64,
+    details: &[HaarDetail],
+) -> (Vec<f32>, f64) {
     let keep_details = budget.saturating_sub(1).min(details.len());
     let mut detail_order: Vec<usize> = (0..details.len()).collect();
     detail_order.sort_by(|&a, &b| {
         details[b].coefficient.abs().partial_cmp(&details[a].coefficient.abs()).unwrap()
             .then_with(|| a.cmp(&b))
     });
-    let mut raw = vec![mean; probabilities.len()];
+    let mut raw = vec![mean; support];
     for &index in &detail_order[..keep_details] {
         let detail = details[index];
         let left = (detail.middle - detail.first) as f64;
@@ -129,7 +255,17 @@ pub fn reconstruct_interval_tree(
             *value += right_delta;
         }
     }
-    project_probability(&raw, probabilities.len())
+    project_probability(&raw, support)
+}
+
+pub fn reconstruct_weighted_mixed_tree(
+    probabilities: &[f32],
+    budget: usize,
+    importance: &[f64],
+) -> (Vec<f32>, f64) {
+    assert!(budget > 0, "attention reconstruction budget must be positive");
+    let (mean, details) = weighted_mixed_interval_tree(probabilities, importance);
+    reconstruct_from_tree(probabilities.len(), budget, mean, &details)
 }
 
 pub fn reconstruct_haar(probabilities: &[f32], budget: usize) -> (Vec<f32>, f64) {
@@ -205,6 +341,27 @@ where
         order.swap(i, i + offset);
     }
     retained_support(probabilities, &order[..keep])
+}
+
+pub fn value_residual_importance(
+    probabilities: &[f32],
+    values: &[f32],
+    value_width: usize,
+) -> Vec<f64> {
+    assert_eq!(values.len(), probabilities.len() * value_width);
+    let mut output = vec![0.0f64; value_width];
+    for (row, &probability) in values.chunks_exact(value_width).zip(probabilities) {
+        for (out, &value) in output.iter_mut().zip(row) {
+            *out += probability as f64 * value as f64;
+        }
+    }
+    values.chunks_exact(value_width).zip(probabilities).map(|(row, &probability)| {
+        let residual_norm = row.iter().zip(&output).map(|(&value, mean)| {
+            let difference = value as f64 - mean;
+            difference * difference
+        }).sum::<f64>().sqrt();
+        probability as f64 * residual_norm
+    }).collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -486,6 +643,35 @@ mod tests {
         );
         assert_eq!(&reconstructed[4..], &probabilities[4..]);
         assert!((reconstructed.iter().sum::<f32>() - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn weighted_mixed_tree_round_trips_prime_length_for_distinct_importance() {
+        let probabilities = [0.03, 0.07, 0.11, 0.13, 0.17, 0.19, 0.3];
+        for importance in [
+            vec![1.0; probabilities.len()],
+            probabilities.iter().map(|&x| x as f64).collect(),
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 9.0, 0.0],
+        ] {
+            let (reconstructed, negative_mass) = reconstruct_weighted_mixed_tree(
+                &probabilities, probabilities.len(), &importance,
+            );
+            assert!(negative_mass < 1.0e-12);
+            for (a, b) in probabilities.iter().zip(reconstructed) {
+                assert!((*a - b).abs() < 1.0e-6, "{a} != {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn value_residual_importance_is_nonnegative_and_shape_correct() {
+        let importance = value_residual_importance(
+            &[0.2, 0.3, 0.5],
+            &[1.0, 2.0, -1.0, 0.5, 3.0, -2.0],
+            2,
+        );
+        assert_eq!(importance.len(), 3);
+        assert!(importance.iter().all(|weight| weight.is_finite() && *weight >= 0.0));
     }
 
     #[test]

@@ -609,6 +609,13 @@ impl Model {
                                 v[position][kv_off..kv_off + dhd].iter().copied()
                             }).collect();
                             let upstream = &q[query][off..off + dhd];
+                            let uniform_importance = vec![1.0f64; probabilities.len()];
+                            let mass_importance: Vec<f64> = probabilities.iter()
+                                .map(|&probability| probability as f64).collect();
+                            let value_importance =
+                                crate::attention_probe::value_residual_importance(
+                                    probabilities, &values, dhd,
+                                );
                             let logical_object = (bi as u64)
                                 .wrapping_mul(nh as u64)
                                 .wrapping_add(head as u64);
@@ -626,6 +633,18 @@ impl Model {
                                     crate::attention_probe::reconstruct_interval_tree(
                                         probabilities, budget, 4,
                                     );
+                                let (tree_e_balanced, tree_e_balanced_negative_mass) =
+                                    crate::attention_probe::reconstruct_weighted_mixed_tree(
+                                        probabilities, budget, &uniform_importance,
+                                    );
+                                let (tree_e_mass, tree_e_mass_negative_mass) =
+                                    crate::attention_probe::reconstruct_weighted_mixed_tree(
+                                        probabilities, budget, &mass_importance,
+                                    );
+                                let (tree_e_value, tree_e_value_negative_mass) =
+                                    crate::attention_probe::reconstruct_weighted_mixed_tree(
+                                        probabilities, budget, &value_importance,
+                                    );
                                 let top = crate::attention_probe::reconstruct_top_k(probabilities, budget);
                                 let local = crate::attention_probe::reconstruct_local(probabilities, budget);
                                 let random_support = crate::attention_probe::reconstruct_random(
@@ -637,6 +656,12 @@ impl Model {
                                     ("haar", &haar, negative_mass),
                                     ("tree_f3", &tree_f3, tree_f3_negative_mass),
                                     ("tree_f4", &tree_f4, tree_f4_negative_mass),
+                                    ("tree_e_balanced", &tree_e_balanced,
+                                        tree_e_balanced_negative_mass),
+                                    ("tree_e_mass_oracle", &tree_e_mass,
+                                        tree_e_mass_negative_mass),
+                                    ("tree_e_value_oracle", &tree_e_value,
+                                        tree_e_value_negative_mass),
                                     ("top_k", &top, 0.0),
                                     ("local", &local, 0.0),
                                     ("random", &random_support, 0.0),
