@@ -211,7 +211,7 @@ impl std::fmt::Display for FormatVersion {
 /// encoding-preserving bug-fix release.
 pub const FORMAT_VERSION: FormatVersion = FormatVersion {
     a: 1,
-    b: 0,
+    b: 1,
     c: 0,
     d: 0,
 };

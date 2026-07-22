@@ -265,6 +265,7 @@ fn main() {
     let mut cursor = 0usize;
     let mut epoch = 0u32;
     let mut start_step = 0usize;
+    let mut run_task = 0.0f64;
 
     // resume: reproduce the exact sampler permutation from the saved epoch RNG state
     if !ckpt_path.is_empty() && std::path::Path::new(&ckpt_path).exists() {
@@ -288,6 +289,7 @@ fn main() {
         rng.set_state(rsc(&mut f));
         let rng_spare = (rsc(&mut f), rsc(&mut f) as u32);
         rng.restore_spare(rng_spare);
+        run_task = f64::from_bits(rsc(&mut f));
         emb = rf32(&mut f);
         emb_m = rf32(&mut f);
         emb_v = rf32(&mut f);
@@ -307,6 +309,7 @@ fn main() {
                 shuf_epoch_state: u64,
                 dpos: &Rng,
                 rng: &Rng,
+                run_task: f64,
                 emb: &[f32],
                 emb_m: &[f32],
                 emb_v: &[f32],
@@ -328,6 +331,7 @@ fn main() {
             let spare = rng.spare_state();
             wsc(&mut w, spare.0);
             wsc(&mut w, spare.1 as u64);
+            wsc(&mut w, run_task.to_bits());
             wf32(&mut w, emb);
             wf32(&mut w, emb_m);
             wf32(&mut w, emb_v);
@@ -346,7 +350,6 @@ fn main() {
     );
     let t0 = Instant::now();
     let (b1, b2, ae) = (0.9f32, 0.999f32, 1e-8f32);
-    let mut run_task = 0.0f64;
 
     for step in (start_step + 1)..=cfg.steps {
         // sans-replacement draw; reshuffle at epoch boundary
@@ -361,6 +364,8 @@ fn main() {
         let ctx = &data[s..s + cfg.t];
         let target = data[s + cfg.t] as usize;
 
+        l1.zero_grad();
+        l2.zero_grad();
         let (x, hpre, h, mut logits) = forward(&mut l1, &mut l2, &emb, ctx, &cfg);
         let task = softmax_ce(&mut logits, target); // -> probs
         run_task += task as f64;
@@ -405,23 +410,6 @@ fn main() {
             l2.s.regrow_prune(cfg.live2, cfg.regrow, 1e-4, cfg.guided, &mut rng);
         }
 
-        if !ckpt_path.is_empty() && (step % ckpt_every == 0 || step == cfg.steps) {
-            save(
-                step,
-                epoch,
-                cursor,
-                shuf_epoch_state,
-                &dpos,
-                &rng,
-                &emb,
-                &emb_m,
-                &emb_v,
-                &l1,
-                &l2,
-                &ckpt_path,
-            );
-        }
-
         if step % 200 == 0 || step == cfg.steps {
             let mut vl = 0.0f64;
             let nb = 32;
@@ -442,6 +430,24 @@ fn main() {
                 1e4 * live() as f64 / ambient as f64
             );
             run_task = 0.0;
+        }
+
+        if !ckpt_path.is_empty() && (step % ckpt_every == 0 || step == cfg.steps) {
+            save(
+                step,
+                epoch,
+                cursor,
+                shuf_epoch_state,
+                &dpos,
+                &rng,
+                run_task,
+                &emb,
+                &emb_m,
+                &emb_v,
+                &l1,
+                &l2,
+                &ckpt_path,
+            );
         }
     }
     println!("# done {:.1}s", t0.elapsed().as_secs_f32());

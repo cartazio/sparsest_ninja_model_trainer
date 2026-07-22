@@ -3653,6 +3653,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
                 ctrl.ckpt_restore((f4[0], f4[1], f4[2], f4[3]));
                 installed_ratio_set = f32::from_bits(rsc(&mut r) as u32);
                 run_l = f64::from_bits(rsc(&mut r));
+                run_n = rsc(&mut r) as usize;
                 let sp = (rsc(&mut r), rsc(&mut r) as u32);
                 rng.restore_spare(sp);
                 println!("# resume: {ckpt_path} at step {start_step}");
@@ -4059,50 +4060,6 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             }
         }
 
-        if ckpt_every > 0 && step % ckpt_every == 0 {
-            trace
-                .flush()
-                .expect("flush dataset trace before checkpoint");
-            let tmp = format!("{ckpt_path}.tmp");
-            {
-                let mut wtr = std::io::BufWriter::new(std::fs::File::create(&tmp).unwrap());
-                m.save_ckpt(&mut wtr);
-                use crate::ckpt::{write_string, wsc, LOOP_STATE_MAGIC};
-                wsc(&mut wtr, LOOP_STATE_MAGIC);
-                write_string(&mut wtr, env!("CODE_VERSION"));
-                write_string(&mut wtr, env!("GIT_COMMIT"));
-                write_string(&mut wtr, env!("SOURCE_SHA3_256"));
-                wsc(&mut wtr, step as u64);
-                wsc(&mut wtr, pos.state());
-                wsc(&mut wtr, rng.state());
-                let sampler_state = train_sampler.checkpoint_state();
-                wsc(&mut wtr, sampler_state.0);
-                wsc(&mut wtr, sampler_state.1);
-                let cs = ctrl.ckpt_state();
-                for x in [cs.0, cs.1, cs.2, cs.3, installed_ratio_set] {
-                    wsc(&mut wtr, x.to_bits() as u64);
-                }
-                wsc(&mut wtr, run_l.to_bits());
-                let sp = rng.spare_state();
-                wsc(&mut wtr, sp.0);
-                wsc(&mut wtr, sp.1 as u64);
-            }
-            // rotate: keep one previous generation so a recycle mid-write or a corrupt
-            // latest never loses everything.
-            let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
-            std::fs::rename(&tmp, &ckpt_path).unwrap();
-            std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\ngit_commit={}\nsource_sha3_256={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={} sample_temporal_lists={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
-                 corpus_digest={}\nwall_s={:.1}\n",
-                step, env!("CODE_VERSION"), env!("GIT_COMMIT"), env!("SOURCE_SHA3_256"),
-                arm, seed, init_seed, data_seed, dynamics_seed,
-                electrical_root_seed, sample_stride, sample_overlap, temporal_lists,
-                m.cfg.d_model, m.cfg.n_layer,
-                m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
-                m.cfg.attention_impl, corpus_digest, t0.elapsed().as_secs_f32()))
-                .expect("write checkpoint metadata");
-        }
-
         let report_due = step % report_every == 0 || step == steps;
         let val_due = !val_windows.is_empty() && (step % val_every == 0 || step == steps);
         if report_due || val_due {
@@ -4147,6 +4104,51 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             let _ = std::io::stdout().flush();
             run_l = 0.0;
             run_n = 0;
+        }
+
+        if ckpt_every > 0 && step % ckpt_every == 0 {
+            trace
+                .flush()
+                .expect("flush dataset trace before checkpoint");
+            let tmp = format!("{ckpt_path}.tmp");
+            {
+                let mut wtr = std::io::BufWriter::new(std::fs::File::create(&tmp).unwrap());
+                m.save_ckpt(&mut wtr);
+                use crate::ckpt::{write_string, wsc, LOOP_STATE_MAGIC};
+                wsc(&mut wtr, LOOP_STATE_MAGIC);
+                write_string(&mut wtr, env!("CODE_VERSION"));
+                write_string(&mut wtr, env!("GIT_COMMIT"));
+                write_string(&mut wtr, env!("SOURCE_SHA3_256"));
+                wsc(&mut wtr, step as u64);
+                wsc(&mut wtr, pos.state());
+                wsc(&mut wtr, rng.state());
+                let sampler_state = train_sampler.checkpoint_state();
+                wsc(&mut wtr, sampler_state.0);
+                wsc(&mut wtr, sampler_state.1);
+                let cs = ctrl.ckpt_state();
+                for x in [cs.0, cs.1, cs.2, cs.3, installed_ratio_set] {
+                    wsc(&mut wtr, x.to_bits() as u64);
+                }
+                wsc(&mut wtr, run_l.to_bits());
+                wsc(&mut wtr, run_n as u64);
+                let sp = rng.spare_state();
+                wsc(&mut wtr, sp.0);
+                wsc(&mut wtr, sp.1 as u64);
+            }
+            // rotate: keep one previous generation so a recycle mid-write or a corrupt
+            // latest never loses everything.
+            let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
+            std::fs::rename(&tmp, &ckpt_path).unwrap();
+            std::fs::write(format!("{ckpt_path}.meta"), format!(
+                "step={}\ncode={}\ngit_commit={}\nsource_sha3_256={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={} sample_temporal_lists={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
+                 corpus_digest={}\nwall_s={:.1}\n",
+                step, env!("CODE_VERSION"), env!("GIT_COMMIT"), env!("SOURCE_SHA3_256"),
+                arm, seed, init_seed, data_seed, dynamics_seed,
+                electrical_root_seed, sample_stride, sample_overlap, temporal_lists,
+                m.cfg.d_model, m.cfg.n_layer,
+                m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
+                m.cfg.attention_impl, corpus_digest, t0.elapsed().as_secs_f32()))
+                .expect("write checkpoint metadata");
         }
     }
     let (nz, tot) = m.density();
