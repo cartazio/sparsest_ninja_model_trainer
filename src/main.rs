@@ -261,6 +261,7 @@ fn main() {
     let mut dpos = Rng::new(cfg.seed ^ 0xDA7A);
     let mut shuf = Rng::new(cfg.seed ^ 0x5EED);
     let mut shuf_epoch_state = shuf.state(); // shuf state BEFORE the current epoch's shuffle
+    starts.sort_unstable();
     shuffle(&mut starts, &mut shuf);
     let mut cursor = 0usize;
     let mut epoch = 0u32;
@@ -296,6 +297,7 @@ fn main() {
         l1.load_into(&mut f);
         l2.load_into(&mut f);
         shuf.set_state(shuf_epoch_state);
+        starts.sort_unstable();
         shuffle(&mut starts, &mut shuf); // regenerate current-epoch permutation exactly
         eprintln!(
             "# resumed {} checkpoint {} from git {} at step {} epoch {}",
@@ -355,6 +357,7 @@ fn main() {
         // sans-replacement draw; reshuffle at epoch boundary
         if cursor >= starts.len() {
             shuf_epoch_state = shuf.state();
+            starts.sort_unstable();
             shuffle(&mut starts, &mut shuf);
             cursor = 0;
             epoch += 1;
@@ -410,7 +413,11 @@ fn main() {
             l2.s.regrow_prune(cfg.live2, cfg.regrow, 1e-4, cfg.guided, &mut rng);
         }
 
-        if step % 200 == 0 || step == cfg.steps {
+        let periodic_report_due = step % 200 == 0;
+        if periodic_report_due || step == cfg.steps {
+            // A final-only report is a view, not a state transition: extending a completed
+            // run from its checkpoint must match a run that never stopped here.
+            let final_only_dpos_state = (!periodic_report_due).then(|| dpos.state());
             let mut vl = 0.0f64;
             let nb = 32;
             for _ in 0..nb {
@@ -429,7 +436,11 @@ fn main() {
                 live(),
                 1e4 * live() as f64 / ambient as f64
             );
-            run_task = 0.0;
+            if periodic_report_due {
+                run_task = 0.0;
+            } else if let Some(state) = final_only_dpos_state {
+                dpos.set_state(state);
+            }
         }
 
         if !ckpt_path.is_empty() && (step % ckpt_every == 0 || step == cfg.steps) {

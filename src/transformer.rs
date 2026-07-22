@@ -4060,8 +4060,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             }
         }
 
-        let report_due = step % report_every == 0 || step == steps;
-        let val_due = !val_windows.is_empty() && (step % val_every == 0 || step == steps);
+        let periodic_report_due = step % report_every == 0;
+        let periodic_val_due = !val_windows.is_empty() && step % val_every == 0;
+        let report_due = periodic_report_due || step == steps;
+        let val_due = periodic_val_due || (!val_windows.is_empty() && step == steps);
         if report_due || val_due {
             // deterministic val: fixed 8 windows, no per-step RNG draw
             let mut vl = 0.0f64;
@@ -4102,8 +4104,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             );
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
-            run_l = 0.0;
-            run_n = 0;
+            // A final-only observation must not alter resumable continuation state.
+            // Periodic reports/validation retain their established window boundary.
+            if periodic_report_due || periodic_val_due {
+                run_l = 0.0;
+                run_n = 0;
+            }
         }
 
         if ckpt_every > 0 && step % ckpt_every == 0 {
