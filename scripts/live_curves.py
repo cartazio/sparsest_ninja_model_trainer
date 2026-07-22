@@ -312,6 +312,10 @@ PAGE = r"""
   .tip-mark.dot { width:7px; height:7px; border-radius:50%; }
   .tip-mark.diamond { width:8px; height:8px; transform:rotate(45deg); }
   .facts { display: grid; grid-template-columns: repeat(auto-fit,minmax(205px,1fr)); gap: 8px; }
+  .sample-ledger { width:100%; border-collapse:collapse; font-size:11px; }
+  .sample-ledger th,.sample-ledger td { padding:6px 8px; border-bottom:1px solid color-mix(in srgb,CanvasText 11%,transparent); text-align:left; vertical-align:top; }
+  .sample-ledger th { opacity:.6; font-weight:600; }
+  .sample-ledger td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
   .fact b { display:block; font: 600 14px system-ui; margin-bottom: 4px; }
   .fact span { opacity: .7; font-size: 11px; line-height: 1.45; display:block; }
   details.explainer { margin: 9px 0; padding: 8px 10px; border-left: 3px solid color-mix(in srgb, #286cff 55%, transparent); background: color-mix(in srgb, CanvasText 3%, Canvas); font-size: 11px; line-height: 1.5; }
@@ -356,6 +360,11 @@ PAGE = r"""
   <h2>Held-out trajectory statistics</h2>
   <div class="subtitle">empirical order statistics over actual fixed-probe evaluations; no smoothing</div>
   <div id="trajectoryFacts" class="facts"></div>
+</section>
+<section>
+  <h2>Recent training samples</h2>
+  <div class="subtitle">exact source identity for each optimizer update; newest first</div>
+  <div id="sampleHistory">waiting for per-update sample provenance</div>
 </section>
 <section id="supportSection">
   <h2>Support facts</h2>
@@ -444,6 +453,8 @@ async function update(){
       <div class="fact"><b>Median and middle half</b><span>median ${fmt(quantile(values,.5))}; p25–p75 ${fmt(quantile(values,.25))}–${fmt(quantile(values,.75))} nats/byte</span></div>
       <div class="fact"><b>First passage</b><span>≤3.5: ${passage(3.5)?`step ${passage(3.5).step} / ${fmt(passage(3.5).wall_total_s??passage(3.5).wall_s,1)}s`:'not observed'}; ≤3.0: ${passage(3.0)?`step ${passage(3.0).step} / ${fmt(passage(3.0).wall_total_s??passage(3.0).wall_s,1)}s`:'not observed'}</span></div>
       <div class="fact"><b>Residence and current gap</b><span>${fmt(fraction(3.5),1)}% ≤3.5; ${fmt(fraction(3.0),1)}% ≤3.0; latest−best ${fmt(lastVal.val-best.val)} nats</span></div>`:'<div class="fact"><b>Waiting</b><span>no held-out evaluations in this log yet</span></div>';
+    const recentSamples=rows.filter(row=>row.samples?.length).flatMap(row=>row.samples.map(sample=>({step:row.step,...sample}))).slice(-12).reverse();
+    document.getElementById('sampleHistory').innerHTML=recentSamples.length?`<table class="sample-ledger"><thead><tr><th>step</th><th>book</th><th>author</th><th>source position</th><th>loss</th></tr></thead><tbody>${recentSamples.map(sample=>`<tr><td class="num">${sample.step}</td><td>${esc(sample.document??sample.source??sample.document_id)}</td><td>${esc(sample.author??'—')}</td><td>${sample.gutenberg_id?`Gutenberg ${esc(sample.gutenberg_id)} · `:''}byte ${sample.document_offset?.toLocaleString()??'—'}</td><td class="num">${fmt(sample.loss)} nats</td></tr>`).join('')}</tbody></table>`:'waiting for per-update sample provenance';
     const exact=meta.row_degree_min===meta.row_degree_max&&meta.column_degree_min===meta.column_degree_max;
     const tokenFact=meta.attention_flavor==='dense-bidi'?'dense bidirectional; 100% of T²; full score matrix':meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`;
     document.getElementById('facts').innerHTML=`
