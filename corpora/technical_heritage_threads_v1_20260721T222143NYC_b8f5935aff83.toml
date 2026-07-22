@@ -1,0 +1,85 @@
+# Author: Carter Schonwald
+# A high-signal technical-discourse corpus: programming-language arguments,
+# implementation practice, compilers, and proof-assistant community reasoning.
+# Archive files and SHA-1 values are pinned to Internet Archive item metadata.
+# Each source has an independently generated 128-bit CSPRNG shuffle seed.
+
+[build]
+target_bytes = 100000019
+split_seed = "21be3c61563f14620bfd774d56974664"
+val_basis_points = 100
+test_basis_points = 100
+
+[[source]]
+kind = "internet_archive_mbox"
+item = "usenet-comp"
+file = "comp.lang.functional.mbox.zip"
+sha1 = "07e4e0e55a2d1bb5a7412b9d724f29de41ad7ba3"
+member = "comp.lang.functional.mbox"
+channel = "comp.lang.functional"
+channel_kind = "Newsgroup"
+compact_delimiter = true
+max_bytes = 30500017
+sample_seed = "ec8356cc10405906d11ebda6d8742193"
+sample_basis_points = 3100
+min_thread_messages = 2
+tags = ["usenet", "programming-languages", "functional-programming"]
+
+[[source]]
+kind = "internet_archive_mbox"
+item = "usenet-fa"
+file = "fa.caml.mbox.zip"
+sha1 = "32e51db6c06e0f1160c34c1b8f12adbc901b2dac"
+member = "fa.caml.mbox"
+channel = "fa.caml"
+channel_kind = "Mailing-List"
+compact_delimiter = true
+max_bytes = 25000009
+sample_seed = "68dee855f836b7116b8eca0e87f7bf01"
+sample_basis_points = 4500
+min_thread_messages = 2
+tags = ["usenet", "mailing-list", "ocaml", "caml"]
+
+[[source]]
+kind = "internet_archive_sympa"
+item = "coq-club"
+file = "coq-club-raw.tar.gz"
+sha1 = "b4f35b1f0300478f68a8a268327e3bde7f9d15a0"
+channel = "coq-club"
+channel_kind = "Mailing-List"
+compact_delimiter = true
+max_bytes = 21000003
+sample_seed = "b0080e67a2a43e8f64f9ecd06ba548e7"
+sample_basis_points = 6000
+min_thread_messages = 2
+tags = ["mailing-list", "coq", "rocq", "proof-assistant", "type-theory"]
+
+[[source]]
+kind = "internet_archive_mbox"
+item = "usenet-comp"
+file = "comp.lang.ml.mbox.zip"
+sha1 = "e458209733ea76ecd65f4202026f7de94ff56d90"
+member = "comp.lang.ml.mbox"
+channel = "comp.lang.ml"
+channel_kind = "Newsgroup"
+compact_delimiter = true
+max_bytes = 10000019
+sample_seed = "17db661d8f29d909ac561a608915634f"
+sample_basis_points = 10000
+min_thread_messages = 2
+tags = ["usenet", "programming-languages", "ml"]
+
+[[source]]
+kind = "internet_archive_mbox"
+item = "usenet-comp"
+file = "comp.compilers.mbox.zip"
+sha1 = "7b64fb2cd18b74b3f2792b98b5d1a8760ade7a33"
+member = "comp.compilers.mbox"
+channel = "comp.compilers"
+channel_kind = "Newsgroup"
+compact_delimiter = true
+max_bytes = 15000007
+sample_seed = "58674167c6473290f8781b783ee08f41"
+sample_basis_points = 3000
+min_thread_messages = 2
+tags = ["usenet", "compilers", "implementation"]
