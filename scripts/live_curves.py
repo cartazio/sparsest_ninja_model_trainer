@@ -238,7 +238,7 @@ function installHover(canvas){if(canvas.dataset.hover)return;canvas.dataset.hove
     if(x<state.plot.l||x>rect.width-state.plot.r){state.hover=null;tooltip.style.display='none';render(canvas);return;}
     const xfield=state.options.xfield||'step';let best=0,dist=Infinity;state.rows.forEach((r,i)=>{const d=Math.abs(state.X(r[xfield])-x);if(d<dist){dist=d;best=i;}});state.hover=best;render(canvas);
     let nearest=null,ydist=Infinity;state.series.forEach(s=>{if(state.rows[best][s.field]==null)return;const d=Math.abs(state.Y(state.rows[best][s.field])-y);if(d<ydist){ydist=d;nearest=s.field;}});state.activeField=ydist<=14?nearest:null;render(canvas);
-    const r=state.rows[best],active=f=>state.activeField===f?' active':'';tooltip.innerHTML=`<b>step ${r.step}</b><div class="row"><span>wall time</span><span>${fmt(r.wall_s,2)} seconds</span></div><div class="row${active('task')}"><span class="tip-label"><i class="tip-mark dot" style="--c:${colors.task}"></i>training measurement · actual 5-step average</span><span>${fmt(r.task)} nats/byte</span></div><div class="row${active('val')}"><span class="tip-label"><i class="tip-mark diamond" style="--c:${colors.val}"></i>held-out measurement · actual 8-byte average</span><span>${r.val==null?'not sampled here':fmt(r.val)+' nats/byte'}</span></div>`;
+    const r=state.rows[best],active=f=>state.activeField===f?' active':'';tooltip.innerHTML=`<b>step ${r.step}</b><div class="row"><span>cumulative wall time</span><span>${fmt(r.wall_total_s??r.wall_s,2)} seconds</span></div><div class="row${active('task')}"><span class="tip-label"><i class="tip-mark dot" style="--c:${colors.task}"></i>training measurement · actual 5-step average</span><span>${fmt(r.task)} nats/byte</span></div><div class="row${active('val')}"><span class="tip-label"><i class="tip-mark diamond" style="--c:${colors.val}"></i>held-out measurement · actual 8-byte average</span><span>${r.val==null?'not sampled here':fmt(r.val)+' nats/byte'}</span></div>`;
     tooltip.style.display='block';const tw=tooltip.offsetWidth,th=tooltip.offsetHeight,left=event.clientX>innerWidth*.62?event.clientX-tw-14:event.clientX+14;tooltip.style.left=Math.max(8,Math.min(innerWidth-tw-8,left))+'px';tooltip.style.top=Math.max(8,Math.min(innerHeight-th-8,event.clientY-th-14))+'px';});
   canvas.addEventListener('pointerleave',()=>{const state=states.get(canvas);if(state){state.hover=null;state.activeField=null;render(canvas);}tooltip.style.display='none';});
 }
@@ -248,7 +248,7 @@ function render(canvas) {
   const dpr = window.devicePixelRatio || 1, rect = canvas.getBoundingClientRect();
   canvas.width = Math.max(1, Math.round(rect.width * dpr)); canvas.height = Math.max(1, Math.round(rect.height * dpr));
   const ctx = canvas.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0);
-  const w=rect.width,h=rect.height,p={l:58,r:18,t:16,b:38};state.plot=p;
+  const w=rect.width,h=rect.height,p={l:84,r:18,t:16,b:38};state.plot=p;
   ctx.clearRect(0,0,w,h); ctx.font='11px ui-monospace'; ctx.fillStyle=getComputedStyle(document.body).color; ctx.globalAlpha=.6;
   if (!rows.length) { ctx.fillText('waiting for metric rows',p.l,p.t+18); return; }
   const xfield=options.xfield||'step',xs=rows.map(r=>r[xfield]),vals=[]; series.forEach(s=>rows.forEach(r=>{if(r[s.field]!=null) vals.push(r[s.field]);}));
@@ -258,10 +258,10 @@ function render(canvas) {
   let ys=niceStep((ymax-ymin)*1.12);ymin=Math.floor((ymin-(ymax-ymin)*.06)/ys)*ys;ymax=Math.ceil((ymax+(ymax-ymin)*.06)/ys)*ys;
   const X=x=>p.l+(x-xmin)/(xmax-xmin)*(w-p.l-p.r), Y=y=>p.t+(ymax-y)/(ymax-ymin)*(h-p.t-p.b);state.X=X;state.Y=Y;
   const ink=getComputedStyle(document.body).color;ctx.strokeStyle=ink;ctx.fillStyle=ink;ctx.textBaseline='middle';
-  for(let y=ymin,i=0;y<=ymax+ys*.25&&i<20;y+=ys,i++){const py=Y(y);ctx.globalAlpha=.12;ctx.beginPath();ctx.moveTo(p.l,py);ctx.lineTo(w-p.r,py);ctx.stroke();ctx.globalAlpha=.62;ctx.fillText(y.toFixed(ys<.1?2:1),8,py);}
+  for(let y=ymin,i=0;y<=ymax+ys*.25&&i<20;y+=ys,i++){const py=Y(y);ctx.globalAlpha=.12;ctx.beginPath();ctx.moveTo(p.l,py);ctx.lineTo(w-p.r,py);ctx.stroke();ctx.globalAlpha=.62;ctx.textAlign='right';ctx.fillText(y.toFixed(ys<.1?2:1),p.l-10,py);ctx.textAlign='start';}
   const xstep=niceStep(xmax-xmin,6),xstart=Math.ceil(xmin/xstep)*xstep;ctx.textBaseline='alphabetic';for(let step=xstart,i=0;step<=xmax+xstep*.1&&i<20;step+=xstep,i++){const x=X(step),label=Math.round(step).toString();ctx.globalAlpha=.55;ctx.fillText(label,Math.max(p.l,Math.min(w-p.r-ctx.measureText(label).width,x-ctx.measureText(label).width/2)),h-12);}
   ctx.globalAlpha=.55;const xlabel=options.xlabel||'optimizer step';ctx.fillText(xlabel,(p.l+w-p.r)/2-ctx.measureText(xlabel).width/2,h-2);
-  if(options.ylabel){ctx.save();ctx.translate(10,(p.t+h-p.b)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.fillText(options.ylabel,0,0);ctx.restore();ctx.textAlign='start';}
+  if(options.ylabel){ctx.save();ctx.translate(14,(p.t+h-p.b)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.fillText(options.ylabel,0,0);ctx.restore();ctx.textAlign='start';}
   series.forEach(s=>{ctx.strokeStyle=colors[s.field];ctx.globalAlpha=state.activeField===s.field?1:(s.alpha??1);ctx.lineWidth=(s.width??2)+(state.activeField===s.field?1:0);ctx.setLineDash(s.dash||[]);ctx.beginPath();let open=false;
     rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r[xfield]),y=Y(r[s.field]);if(!open){ctx.moveTo(x,y);open=true;}else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);
     if(s.markers){ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r[xfield]),y=Y(r[s.field]),z=s.markerSize||3;ctx.beginPath();if(s.diamond){ctx.moveTo(x,y-z);ctx.lineTo(x+z,y);ctx.lineTo(x,y+z);ctx.lineTo(x-z,y);ctx.closePath();}else ctx.arc(x,y,z,0,Math.PI*2);ctx.fill();});}});
@@ -283,7 +283,7 @@ async function update(){
     chart(document.getElementById('loss'),rows,[
       {field:'task',alpha:.82,width:1.8,markers:true,markerSize:2.2},
       {field:'val',width:1.7,dash:[6,5],markers:true,markerSize:5,diamond:true},
-    ],{ylabel:'loss (nats/byte)',xfield:xMode==='wall'?'wall_s':'step',xlabel:xMode==='wall'?'wall time (seconds)':'optimizer step'});
+    ],{ylabel:'loss (nats/byte)',xfield:xMode==='wall'?'wall_total_s':'step',xlabel:xMode==='wall'?'cumulative wall time (seconds)':'optimizer step'});
     const exact=meta.row_degree_min===meta.row_degree_max&&meta.column_degree_min===meta.column_degree_max;
     const tokenFact=meta.attention_flavor==='dense-bidi'?'dense bidirectional; 100% of T²; full score matrix':meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`;
     document.getElementById('facts').innerHTML=`
@@ -304,13 +304,21 @@ window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach
 """
 
 
-def handler_for(log_path: pathlib.Path) -> type[BaseHTTPRequestHandler]:
+def handler_for(
+    log_path: pathlib.Path, wall_offset_s: float = 0.0,
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib protocol name
             if self.path.split("?", 1)[0] == "/data":
+                rows = parse_metrics(log_path)
+                for row in rows:
+                    if row["wall_s"] is not None:
+                        row["wall_total_s"] = float(row["wall_s"]) + wall_offset_s
+                metadata = parse_run_metadata(log_path)
+                metadata["wall_offset_s"] = wall_offset_s
                 body = json.dumps({
-                    "rows": parse_metrics(log_path),
-                    "meta": parse_run_metadata(log_path),
+                    "rows": rows,
+                    "meta": metadata,
                     "mtime_ns": log_path.stat().st_mtime_ns if log_path.exists() else None,
                 }, separators=(",", ":")).encode()
                 content_type = "application/json"
@@ -380,6 +388,10 @@ def main() -> None:
     parser.add_argument("log", type=pathlib.Path, nargs="?")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--wall-offset", type=float, default=0.0,
+        help="seconds completed before this resumed log segment",
+    )
     parser.add_argument("--open", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -388,7 +400,9 @@ def main() -> None:
         return
     if args.log is None:
         parser.error("log is required unless --self-test is used")
-    server = ThreadingHTTPServer((args.host, args.port), handler_for(args.log.resolve()))
+    server = ThreadingHTTPServer(
+        (args.host, args.port), handler_for(args.log.resolve(), args.wall_offset)
+    )
     url = f"http://{args.host}:{server.server_port}/"
     print(f"NightRoad live curves: {url} <- {args.log.resolve()}", flush=True)
     if args.open:
