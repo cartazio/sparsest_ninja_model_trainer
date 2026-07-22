@@ -32,11 +32,12 @@ def parse_log(path: Path, arm: str, seed: int) -> dict[str, object]:
             final_live, ambient = int(match.group(2)), int(match.group(3))
         fields = line.split("\t")
         if len(fields) == 10 and fields[0].isdigit():
-            rows.append({
-                "step": int(fields[0]), "train": float(fields[1]),
-                "validation": float(fields[2]), "density_percent": float(fields[3]),
-                "wall_seconds": float(fields[9]),
-            })
+            if fields[2] != "NA":
+                rows.append({
+                    "step": int(fields[0]), "train": float(fields[1]),
+                    "validation": float(fields[2]), "density_percent": float(fields[3]),
+                    "wall_seconds": float(fields[9]),
+                })
         if line.startswith("G8 step="):
             values = dict(G8_FIELD_RE.findall(line))
             g8_rows.append({key: float(values.get(key, 0)) for key in (

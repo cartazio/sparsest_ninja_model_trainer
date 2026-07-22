@@ -62,6 +62,9 @@ def read_segment(spec: str) -> list[dict[str, float | int | None]]:
             try:
                 parsed: dict[str, float | int | None] = {"step": int(values[0])}
                 for field, value in zip(FIELDS[1:], values[1:]):
+                    if value == "NA":
+                        parsed[field] = None
+                        continue
                     number = float(value)
                     parsed[field] = number if math.isfinite(number) else None
             except ValueError:

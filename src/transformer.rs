@@ -2806,6 +2806,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             }
             vl = if !val_due { f64::NAN }
                 else { vl / val_windows.len() as f64 };
+            let val_cell = if val_due { format!("{vl:.4}") } else { "NA".to_owned() };
             // generation fractions from last collection (or zeros if no collection yet)
             let live = last_stats.live_after.max(1) as f32;
             let (nf, yf, tf) = (
@@ -2813,8 +2814,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 100.0 * last_stats.young_after   as f32 / live,
                 100.0 * last_stats.tenured_after as f32 / live,
             );
-            println!("{}\t{:.4}\t{:.4}\t{:.2}\t{:.2e}\t{:.2e}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
-                step, run_l / run_n.max(1) as f64, vl,
+            println!("{}\t{:.4}\t{}\t{:.2}\t{:.2e}\t{:.2e}\t{:.1}\t{:.1}\t{:.1}\t{:.1}",
+                step, run_l / run_n.max(1) as f64, val_cell,
                 100.0 * cur_density, ctrl.lambda(), installed_ratio_set,
                 nf, yf, tf, t0.elapsed().as_secs_f32());
             use std::io::Write as _;
