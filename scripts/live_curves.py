@@ -163,6 +163,10 @@ PAGE = r"""
   canvas { width: 100%; height: 360px; display: block; touch-action: none; }
   .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; margin: 8px 0; }
   .key::before { content: ""; display: inline-block; width: 12px; height: 3px; margin: 0 6px 2px 0; background: var(--c); }
+  .plot-tools { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:7px 0; font-size:11px; }
+  .plot-tools span { opacity:.65; }
+  .plot-tools button { appearance:none; border:1px solid color-mix(in srgb, CanvasText 18%, transparent); border-radius:999px; padding:3px 9px; background:Canvas; color:CanvasText; cursor:pointer; font:inherit; }
+  .plot-tools button.active { border-color:#4f8cff; background:color-mix(in srgb,#4f8cff 14%,Canvas); font-weight:650; }
   .tooltip { position: fixed; z-index: 3; display: none; pointer-events: none; width: min(390px,calc(100vw - 16px)); padding: 8px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); background: color-mix(in srgb, Canvas 94%, transparent); box-shadow: 0 4px 18px #0002; font-size: 11px; line-height: 1.55; backdrop-filter: blur(8px); }
   .tooltip b { font-size: 12px; }
   .tooltip .row { display:flex; justify-content:space-between; gap:16px; }
@@ -207,6 +211,7 @@ PAGE = r"""
     </div>
   </details>
   <div class="legend"><span class="key" style="--c:#4f8cff">training loss · actual 5-step averages</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span></div>
+  <div class="plot-tools"><span>horizontal axis:</span><button id="wallAxis" class="active" type="button">wall time · primary</button><button id="stepAxis" type="button">optimizer step · diagnostic</button></div>
   <div class="chart"><canvas id="loss" aria-label="Training and validation loss chart"></canvas></div>
 </section>
 <section id="supportSection">
@@ -225,12 +230,13 @@ PAGE = r"""
 <script>
 const colors = {task:'#4f8cff', val:'#ef7d57', nursery_pct:'#b276e8', young_pct:'#d9a441', tenured_pct:'#d85c8d'};
 const states = new WeakMap(), tooltip=document.getElementById('tooltip');
+let xMode='wall';
 function niceStep(span,target=5){const raw=span/target,p=10**Math.floor(Math.log10(raw)),n=raw/p;return (n<=1?1:n<=2?2:n<=5?5:10)*p;}
 function fmt(v,n=4){return v==null?'—':Number(v).toFixed(n)}
 function installHover(canvas){if(canvas.dataset.hover)return;canvas.dataset.hover='yes';
   canvas.addEventListener('pointermove',event=>{const state=states.get(canvas);if(!state||!state.rows.length)return;const rect=canvas.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;
     if(x<state.plot.l||x>rect.width-state.plot.r){state.hover=null;tooltip.style.display='none';render(canvas);return;}
-    let best=0,dist=Infinity;state.rows.forEach((r,i)=>{const d=Math.abs(state.X(r.step)-x);if(d<dist){dist=d;best=i;}});state.hover=best;render(canvas);
+    const xfield=state.options.xfield||'step';let best=0,dist=Infinity;state.rows.forEach((r,i)=>{const d=Math.abs(state.X(r[xfield])-x);if(d<dist){dist=d;best=i;}});state.hover=best;render(canvas);
     let nearest=null,ydist=Infinity;state.series.forEach(s=>{if(state.rows[best][s.field]==null)return;const d=Math.abs(state.Y(state.rows[best][s.field])-y);if(d<ydist){ydist=d;nearest=s.field;}});state.activeField=ydist<=14?nearest:null;render(canvas);
     const r=state.rows[best],active=f=>state.activeField===f?' active':'';tooltip.innerHTML=`<b>step ${r.step}</b><div class="row"><span>wall time</span><span>${fmt(r.wall_s,2)} seconds</span></div><div class="row${active('task')}"><span class="tip-label"><i class="tip-mark dot" style="--c:${colors.task}"></i>training measurement · actual 5-step average</span><span>${fmt(r.task)} nats/byte</span></div><div class="row${active('val')}"><span class="tip-label"><i class="tip-mark diamond" style="--c:${colors.val}"></i>held-out measurement · actual 8-byte average</span><span>${r.val==null?'not sampled here':fmt(r.val)+' nats/byte'}</span></div>`;
     tooltip.style.display='block';const tw=tooltip.offsetWidth,th=tooltip.offsetHeight,left=event.clientX>innerWidth*.62?event.clientX-tw-14:event.clientX+14;tooltip.style.left=Math.max(8,Math.min(innerWidth-tw-8,left))+'px';tooltip.style.top=Math.max(8,Math.min(innerHeight-th-8,event.clientY-th-14))+'px';});
@@ -245,7 +251,7 @@ function render(canvas) {
   const w=rect.width,h=rect.height,p={l:58,r:18,t:16,b:38};state.plot=p;
   ctx.clearRect(0,0,w,h); ctx.font='11px ui-monospace'; ctx.fillStyle=getComputedStyle(document.body).color; ctx.globalAlpha=.6;
   if (!rows.length) { ctx.fillText('waiting for metric rows',p.l,p.t+18); return; }
-  const xs=rows.map(r=>r.step), vals=[]; series.forEach(s=>rows.forEach(r=>{if(r[s.field]!=null) vals.push(r[s.field]);}));
+  const xfield=options.xfield||'step',xs=rows.map(r=>r[xfield]),vals=[]; series.forEach(s=>rows.forEach(r=>{if(r[s.field]!=null) vals.push(r[s.field]);}));
   if (!vals.length) return;
   let xmin=Math.min(...xs),xmax=Math.max(...xs),ymin=Math.min(...vals),ymax=Math.max(...vals);
   if(xmin===xmax){xmin-=1;xmax+=1;} if(ymin===ymax){ymin-=1;ymax+=1;}
@@ -254,12 +260,12 @@ function render(canvas) {
   const ink=getComputedStyle(document.body).color;ctx.strokeStyle=ink;ctx.fillStyle=ink;ctx.textBaseline='middle';
   for(let y=ymin,i=0;y<=ymax+ys*.25&&i<20;y+=ys,i++){const py=Y(y);ctx.globalAlpha=.12;ctx.beginPath();ctx.moveTo(p.l,py);ctx.lineTo(w-p.r,py);ctx.stroke();ctx.globalAlpha=.62;ctx.fillText(y.toFixed(ys<.1?2:1),8,py);}
   const xstep=niceStep(xmax-xmin,6),xstart=Math.ceil(xmin/xstep)*xstep;ctx.textBaseline='alphabetic';for(let step=xstart,i=0;step<=xmax+xstep*.1&&i<20;step+=xstep,i++){const x=X(step),label=Math.round(step).toString();ctx.globalAlpha=.55;ctx.fillText(label,Math.max(p.l,Math.min(w-p.r-ctx.measureText(label).width,x-ctx.measureText(label).width/2)),h-12);}
-  ctx.globalAlpha=.55;ctx.fillText('step',(p.l+w-p.r)/2-12,h-2);
+  ctx.globalAlpha=.55;const xlabel=options.xlabel||'optimizer step';ctx.fillText(xlabel,(p.l+w-p.r)/2-ctx.measureText(xlabel).width/2,h-2);
   if(options.ylabel){ctx.save();ctx.translate(10,(p.t+h-p.b)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.fillText(options.ylabel,0,0);ctx.restore();ctx.textAlign='start';}
   series.forEach(s=>{ctx.strokeStyle=colors[s.field];ctx.globalAlpha=state.activeField===s.field?1:(s.alpha??1);ctx.lineWidth=(s.width??2)+(state.activeField===s.field?1:0);ctx.setLineDash(s.dash||[]);ctx.beginPath();let open=false;
-    rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r.step),y=Y(r[s.field]);if(!open){ctx.moveTo(x,y);open=true;}else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);
-    if(s.markers){ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r.step),y=Y(r[s.field]),z=s.markerSize||3;ctx.beginPath();if(s.diamond){ctx.moveTo(x,y-z);ctx.lineTo(x+z,y);ctx.lineTo(x,y+z);ctx.lineTo(x-z,y);ctx.closePath();}else ctx.arc(x,y,z,0,Math.PI*2);ctx.fill();});}});
-  if(state.hover!=null){const r=rows[state.hover],x=X(r.step);ctx.strokeStyle=ink;ctx.globalAlpha=.35;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,p.t);ctx.lineTo(x,h-p.b);ctx.stroke();series.forEach(s=>{if(r[s.field]==null)return;ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;ctx.beginPath();ctx.arc(x,Y(r[s.field]),state.activeField===s.field?7:4,0,Math.PI*2);ctx.fill();ctx.strokeStyle=getComputedStyle(document.body).backgroundColor;ctx.lineWidth=2;ctx.stroke();});}
+    rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r[xfield]),y=Y(r[s.field]);if(!open){ctx.moveTo(x,y);open=true;}else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);
+    if(s.markers){ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;rows.forEach(r=>{if(r[s.field]==null)return;const x=X(r[xfield]),y=Y(r[s.field]),z=s.markerSize||3;ctx.beginPath();if(s.diamond){ctx.moveTo(x,y-z);ctx.lineTo(x+z,y);ctx.lineTo(x,y+z);ctx.lineTo(x-z,y);ctx.closePath();}else ctx.arc(x,y,z,0,Math.PI*2);ctx.fill();});}});
+  if(state.hover!=null){const r=rows[state.hover],x=X(r[xfield]);ctx.strokeStyle=ink;ctx.globalAlpha=.35;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,p.t);ctx.lineTo(x,h-p.b);ctx.stroke();series.forEach(s=>{if(r[s.field]==null)return;ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;ctx.beginPath();ctx.arc(x,Y(r[s.field]),state.activeField===s.field?7:4,0,Math.PI*2);ctx.fill();ctx.strokeStyle=getComputedStyle(document.body).backgroundColor;ctx.lineWidth=2;ctx.stroke();});}
 }
 async function update(){
   try { const response=await fetch('/data',{cache:'no-store'}), payload=await response.json(), rows=payload.rows,meta=payload.meta||{};
@@ -277,7 +283,7 @@ async function update(){
     chart(document.getElementById('loss'),rows,[
       {field:'task',alpha:.82,width:1.8,markers:true,markerSize:2.2},
       {field:'val',width:1.7,dash:[6,5],markers:true,markerSize:5,diamond:true},
-    ],{ylabel:'loss (nats/byte)'});
+    ],{ylabel:'loss (nats/byte)',xfield:xMode==='wall'?'wall_s':'step',xlabel:xMode==='wall'?'wall time (seconds)':'optimizer step'});
     const exact=meta.row_degree_min===meta.row_degree_max&&meta.column_degree_min===meta.column_degree_max;
     const tokenFact=meta.attention_flavor==='dense-bidi'?'dense bidirectional; 100% of T²; full score matrix':meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`;
     document.getElementById('facts').innerHTML=`
@@ -290,6 +296,9 @@ async function update(){
     if(topologyActive)chart(document.getElementById('topology'),rows,[{field:'nursery_pct',markers:true},{field:'young_pct',markers:true},{field:'tenured_pct',markers:true}],{ylabel:'share (%)'});
   } catch(error) { document.getElementById('status').textContent=String(error); }
 }
+function setAxis(mode){xMode=mode;document.getElementById('wallAxis').classList.toggle('active',mode==='wall');document.getElementById('stepAxis').classList.toggle('active',mode==='step');update();}
+document.getElementById('wallAxis').addEventListener('click',()=>setAxis('wall'));
+document.getElementById('stepAxis').addEventListener('click',()=>setAxis('step'));
 window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach(render)); update(); setInterval(update,750);
 </script>
 """
