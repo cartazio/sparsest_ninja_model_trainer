@@ -212,6 +212,7 @@ def summarize(points: list[Observation], thresholds: list[float]) -> dict[str, o
 def markdown(report: dict[str, object]) -> str:
     lines = [
         "# NightRoad trajectory order statistics", "",
+        "Author: Carter Schonwald", "",
         "Wall time is cumulative across supplied segments. Loss units are nats/byte.",
         "Quantiles use type-7 linear interpolation. Validation statistics describe the",
         "fixed held-out probe used by the run; they are not corpus-wide estimates.", "",
