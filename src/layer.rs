@@ -13,6 +13,7 @@
 use crate::lowrank::LowRank;
 use crate::rng::Rng;
 use crate::sparse::SparseMat;
+use crate::dense_kernels::TokenMatrix;
 use std::io::{Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +54,9 @@ impl<'a, const N: usize> LinearFanout<'a, N> {
 
     pub fn forward_sequence(
         self,
-        inputs: &[Vec<f32>],
+        inputs: &TokenMatrix,
         kernel: SequenceKernel,
-    ) -> [Vec<Vec<f32>>; N] {
+    ) -> [TokenMatrix; N] {
         self.branches
             .map(|branch| branch.forward_sequence(inputs, kernel))
     }
@@ -95,18 +96,18 @@ impl<'a, const N: usize> LinearFanoutAdjoint<'a, N> {
 
     pub fn backward_sequence(
         self,
-        inputs: &[Vec<f32>],
-        output_adjoints: [&[Vec<f32>]; N],
+        inputs: &TokenMatrix,
+        output_adjoints: [&TokenMatrix; N],
         kernel: SequenceKernel,
-    ) -> Vec<Vec<f32>> {
+    ) -> TokenMatrix {
         assert!(output_adjoints
             .iter()
-            .all(|output_adjoint| output_adjoint.len() == inputs.len()));
+            .all(|output_adjoint| output_adjoint.tokens() == inputs.tokens()));
         let cols = self.branches[0].lr.cols;
-        let mut input_adjoint = vec![vec![0.0; cols]; inputs.len()];
+        let mut input_adjoint = TokenMatrix::zeros(inputs.tokens(), cols);
         for (branch, output_adjoint) in self.branches.into_iter().zip(output_adjoints) {
             let branch_adjoint = branch.backward_sequence(inputs, output_adjoint, kernel);
-            for (sum, contribution) in input_adjoint.iter_mut().zip(branch_adjoint) {
+            for (sum, contribution) in input_adjoint.rows_mut().zip(branch_adjoint.rows()) {
                 for (sum, contribution) in sum.iter_mut().zip(contribution) {
                     *sum += contribution;
                 }
@@ -150,14 +151,19 @@ impl Layer {
     /// independent branch and preserves the same merge law.
     pub fn forward_sequence(
         &self,
-        inputs: &[Vec<f32>],
+        inputs: &TokenMatrix,
         kernel: SequenceKernel,
-    ) -> Vec<Vec<f32>> {
+    ) -> TokenMatrix {
         if kernel == SequenceKernel::Scalar {
-            return inputs.iter().map(|input| self.forward(input)).collect();
+            let mut output = TokenMatrix::zeros(inputs.tokens(), self.lr.rows);
+            for (input, output) in inputs.rows().zip(output.rows_mut()) {
+                self.s.forward_add(input, output);
+                self.lr.forward_add(input, output);
+            }
+            return output;
         }
-        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(inputs);
-        self.forward_panel(input_panel.read()).into_token_rows()
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_matrix(inputs);
+        self.forward_panel(input_panel.read()).into_token_matrix()
     }
 
     /// Panel-native merge. The caller owns the panel lifetime and may reuse one
@@ -189,23 +195,26 @@ impl Layer {
     /// Sequence-batched dual of [`Self::forward_sequence`].
     pub fn backward_sequence(
         &mut self,
-        inputs: &[Vec<f32>],
-        output_adjoints: &[Vec<f32>],
+        inputs: &TokenMatrix,
+        output_adjoints: &TokenMatrix,
         kernel: SequenceKernel,
-    ) -> Vec<Vec<f32>> {
-        assert_eq!(inputs.len(), output_adjoints.len());
+    ) -> TokenMatrix {
+        assert_eq!(inputs.tokens(), output_adjoints.tokens());
         if kernel == SequenceKernel::Scalar {
-            return inputs
-                .iter()
-                .zip(output_adjoints)
-                .map(|(input, output_adjoint)| self.backward(input, output_adjoint))
-                .collect();
+            let mut input_adjoint = TokenMatrix::zeros(inputs.tokens(), self.lr.cols);
+            for ((input, output_adjoint), input_adjoint) in inputs.rows()
+                .zip(output_adjoints.rows()).zip(input_adjoint.rows_mut())
+            {
+                self.s.backward(input, output_adjoint, input_adjoint);
+                self.lr.backward(input, output_adjoint, input_adjoint);
+            }
+            return input_adjoint;
         }
-        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(inputs);
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_matrix(inputs);
         let output_adjoint_panel =
-            crate::dense_kernels::FeaturePanel::from_token_rows(output_adjoints);
+            crate::dense_kernels::FeaturePanel::from_token_matrix(output_adjoints);
         self.backward_panel(input_panel.read(), output_adjoint_panel.read())
-            .into_token_rows()
+            .into_token_matrix()
     }
 
     /// Panel-native split/merge dual. The returned input adjoint can be merged

@@ -116,6 +116,28 @@ Prime logical sizes are valid experimental cases. Physical kernels may operate
 on complete padded tiles while logical coordinates and masks retain the prime
 extent; do not confuse physical padding with scalar semantic trailers.
 
+### Tensor workspace debt
+
+The transformer now stores rectilinear activations and adjoints as one flat
+buffer plus a `numerical-layout` layout value. Returning to `Vec<Vec<f32>>` is
+not an optimization option: separately owned rows erase affine stride and
+blocking guarantees.
+
+The current `TokenMatrix` and `FeaturePanel` objects are an execution bridge,
+not the final storage API. Full-tensor operators must write through caller-owned
+views; returning an owned row vector recreates allocation and copy churn at the
+operator boundary. The intended factoring is a generic storage-plus-layout
+tensor with immutable read, unique write, and additive join capabilities.
+
+Allocation profiling on 2026-07-21 reduced a matched T=257 expander update from
+247,381 allocation calls to 1,265, while requested bytes changed from 1.006 GB
+to 0.997 GB. Steady-state time nevertheless regressed by roughly 25 percent
+because the large buffers are still allocated and released each example.
+Repayment is a layout-aware bump workspace: a forward-tape arena whose handles
+survive through reverse, plus a shorter-lived reverse scratch arena reset at
+layer/VJP boundaries. Do not paper over this with nested vectors or implicit
+global buffer caches.
+
 ### Persistence, randomness, and hashing
 
 - `src/ckpt.rs`: checkpoint schema, kind tags, and primitive serialization.

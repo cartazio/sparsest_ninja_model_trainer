@@ -1,5 +1,7 @@
 /target/
 /target-*/
+/crates/*/target/
+/crates/*/Cargo.lock
 /*.ckpt
 /*.ckpt.meta
 /*.ckpt.prev

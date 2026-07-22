@@ -276,12 +276,16 @@ mod tests {
         }
 
         panel.zero_grad();
-        let input_panel = crate::dense_kernels::FeaturePanel::from_token_rows(&input);
+        let input_matrix = crate::dense_kernels::TokenMatrix::from_fn(
+            TOKENS, COLS, |token, feature| input[token][feature]);
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_matrix(&input_matrix);
         let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(ROWS, TOKENS);
         panel.forward_panel_add(input_panel.read(), output_panel.sum());
-        let panel_output = output_panel.into_token_rows();
+        let panel_output = output_panel.into_token_matrix();
+        let output_adjoint_matrix = crate::dense_kernels::TokenMatrix::from_fn(
+            TOKENS, ROWS, |token, feature| output_adjoint[token][feature]);
         let output_adjoint_panel =
-            crate::dense_kernels::FeaturePanel::from_token_rows(&output_adjoint);
+            crate::dense_kernels::FeaturePanel::from_token_matrix(&output_adjoint_matrix);
         let mut input_adjoint_panel =
             crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
         panel.backward_panel(
@@ -289,7 +293,7 @@ mod tests {
             output_adjoint_panel.read(),
             input_adjoint_panel.sum(),
         );
-        let panel_input_adjoint = input_adjoint_panel.into_token_rows();
+        let panel_input_adjoint = input_adjoint_panel.into_token_matrix();
 
         let close = |left: f32, right: f32| {
             let scale = 1.0_f32.max(left.abs()).max(right.abs());

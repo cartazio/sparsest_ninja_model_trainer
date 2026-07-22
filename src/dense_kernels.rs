@@ -4,6 +4,79 @@
 //! Other targets retain a scalar oracle for tests and portability.
 
 use numerical_layout::{Dense, Layout, PaddedDense};
+use std::ops::{Index, IndexMut};
+
+/// Flat token-major model storage with logical XYZ axes `[feature, token]`.
+/// Features are unit-stride and the distance between token rows is exactly
+/// `features`; unlike `Vec<Vec<f32>>`, both facts are representation laws.
+#[derive(Clone)]
+pub struct TokenMatrix {
+    layout: Dense<2>,
+    data: Vec<f32>,
+}
+
+impl TokenMatrix {
+    pub fn zeros(tokens: usize, features: usize) -> Self {
+        let layout = Dense::row([features, tokens]);
+        Self { data: vec![0.0; layout.len()], layout }
+    }
+
+    pub fn from_fn(
+        tokens: usize,
+        features: usize,
+        mut value: impl FnMut(usize, usize) -> f32,
+    ) -> Self {
+        let mut matrix = Self::zeros(tokens, features);
+        for token in 0..tokens {
+            for feature in 0..features {
+                matrix[token][feature] = value(token, feature);
+            }
+        }
+        matrix
+    }
+
+    pub fn tokens(&self) -> usize { self.layout.logical_shape()[1] }
+    pub fn features(&self) -> usize { self.layout.logical_shape()[0] }
+
+    pub fn row(&self, token: usize) -> &[f32] {
+        assert!(token < self.tokens(), "token-matrix row out of bounds");
+        if self.features() == 0 {
+            return &self.data[0..0];
+        }
+        let start = self.layout.to_address([0, token])
+            .expect("valid token-matrix row");
+        &self.data[start..start + self.features()]
+    }
+
+    pub fn row_mut(&mut self, token: usize) -> &mut [f32] {
+        assert!(token < self.tokens(), "token-matrix row out of bounds");
+        if self.features() == 0 {
+            return &mut self.data[0..0];
+        }
+        let start = self.layout.to_address([0, token])
+            .expect("valid token-matrix row");
+        let features = self.features();
+        &mut self.data[start..start + features]
+    }
+
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f32]> {
+        self.data.chunks_exact(self.features())
+    }
+
+    pub fn rows_mut(&mut self) -> impl ExactSizeIterator<Item = &mut [f32]> {
+        let features = self.features();
+        self.data.chunks_exact_mut(features)
+    }
+}
+
+impl Index<usize> for TokenMatrix {
+    type Output = [f32];
+    fn index(&self, token: usize) -> &Self::Output { self.row(token) }
+}
+
+impl IndexMut<usize> for TokenMatrix {
+    fn index_mut(&mut self, token: usize) -> &mut Self::Output { self.row_mut(token) }
+}
 
 /// Flat head-major attention storage with logical XYZ axes
 /// `[lane, token, head]`. Lanes are unit-stride and an entire head panel is
@@ -55,11 +128,10 @@ impl FeaturePanel {
         }
     }
 
-    pub fn from_token_rows(rows: &[Vec<f32>]) -> Self {
-        let features = rows.first().map_or(0, Vec::len);
-        assert!(rows.iter().all(|row| row.len() == features));
-        let mut panel = Self::zeros(features, rows.len());
-        for (token, row) in rows.iter().enumerate() {
+    pub fn from_token_matrix(rows: &TokenMatrix) -> Self {
+        let features = rows.features();
+        let mut panel = Self::zeros(features, rows.tokens());
+        for (token, row) in rows.rows().enumerate() {
             for (feature, &value) in row.iter().enumerate() {
                 let address = panel.layout.to_address([token, feature])
                     .expect("valid feature-panel coordinate");
@@ -90,10 +162,10 @@ impl FeaturePanel {
 
     pub fn sum(&mut self) -> PanelSum<'_> { PanelSum { panel: self } }
 
-    pub fn into_token_rows(self) -> Vec<Vec<f32>> {
+    pub fn into_token_matrix(self) -> TokenMatrix {
         let [logical_tokens, features] = self.layout.logical_shape();
-        let mut rows = vec![vec![0.0; features]; logical_tokens];
-        for (token, row) in rows.iter_mut().enumerate() {
+        let mut rows = TokenMatrix::zeros(logical_tokens, features);
+        for (token, row) in rows.rows_mut().enumerate() {
             for (feature, value) in row.iter_mut().enumerate() {
                 let address = self.layout.to_address([token, feature])
                     .expect("valid feature-panel coordinate");
@@ -188,11 +260,10 @@ impl HeadPanel {
         }
     }
 
-    pub fn from_token_rows(rows: &[Vec<f32>], heads: usize, lanes: usize) -> Self {
-        assert_eq!(rows.first().map_or(0, Vec::len), heads * lanes);
-        assert!(rows.iter().all(|row| row.len() == heads * lanes));
-        let mut panel = Self::zeros(heads, rows.len(), lanes);
-        for (token, row) in rows.iter().enumerate() {
+    pub fn from_token_matrix(rows: &TokenMatrix, heads: usize, lanes: usize) -> Self {
+        assert_eq!(rows.features(), heads * lanes);
+        let mut panel = Self::zeros(heads, rows.tokens(), lanes);
+        for (token, row) in rows.rows().enumerate() {
             for head in 0..heads {
                 let destination = panel
                     .layout
@@ -222,10 +293,10 @@ impl HeadPanel {
         &mut self.data[start..start + self.tokens * self.lanes]
     }
 
-    pub fn write_token_rows(&self, rows: &mut [Vec<f32>]) {
-        assert_eq!(rows.len(), self.tokens);
-        assert!(rows.iter().all(|row| row.len() == self.heads * self.lanes));
-        for (token, row) in rows.iter_mut().enumerate() {
+    pub fn write_token_matrix(&self, rows: &mut TokenMatrix) {
+        assert_eq!(rows.tokens(), self.tokens);
+        assert_eq!(rows.features(), self.heads * self.lanes);
+        for (token, row) in rows.rows_mut().enumerate() {
             for head in 0..self.heads {
                 let source = self
                     .layout
@@ -379,28 +450,32 @@ mod tests {
 
     #[test]
     fn head_panel_reformats_without_changing_logical_values() {
-        let rows = vec![
-            vec![0.0, 1.0, 10.0, 11.0],
-            vec![2.0, 3.0, 12.0, 13.0],
-            vec![4.0, 5.0, 14.0, 15.0],
-        ];
-        let panel = HeadPanel::from_token_rows(&rows, 2, 2);
+        let rows = TokenMatrix::from_fn(3, 4, |token, feature| {
+            [
+                [0.0, 1.0, 10.0, 11.0],
+                [2.0, 3.0, 12.0, 13.0],
+                [4.0, 5.0, 14.0, 15.0],
+            ][token][feature]
+        });
+        let panel = HeadPanel::from_token_matrix(&rows, 2, 2);
         assert_eq!(panel.head(0), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(panel.head(1), &[10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
-        let mut round_trip = vec![vec![0.0; 4]; 3];
-        panel.write_token_rows(&mut round_trip);
-        assert_eq!(round_trip, rows);
+        let mut round_trip = TokenMatrix::zeros(3, 4);
+        panel.write_token_matrix(&mut round_trip);
+        assert!(round_trip.rows().zip(rows.rows()).all(|(a, b)| a == b));
     }
 
     #[test]
     fn feature_panel_preserves_exact_rows_and_zeroes_physical_edge() {
-        let rows = vec![vec![1.0, 10.0], vec![2.0, 20.0], vec![3.0, 30.0]];
-        let panel = FeaturePanel::from_token_rows(&rows);
+        let rows = TokenMatrix::from_fn(3, 2, |token, feature| {
+            [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]][token][feature]
+        });
+        let panel = FeaturePanel::from_token_matrix(&rows);
         assert_eq!(panel.logical_tokens(), 3);
         assert_eq!(panel.physical_tokens(), 16);
         assert_eq!(&panel.read().feature(0)[..3], &[1.0, 2.0, 3.0]);
         assert!(panel.read().feature(0)[3..].iter().all(|value| *value == 0.0));
-        assert_eq!(panel.into_token_rows(), rows);
+        assert!(panel.into_token_matrix().rows().zip(rows.rows()).all(|(a, b)| a == b));
     }
 
     #[test]
