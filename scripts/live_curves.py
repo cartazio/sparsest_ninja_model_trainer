@@ -263,7 +263,8 @@ function render(canvas) {
 }
 async function update(){
   try { const response=await fetch('/data',{cache:'no-store'}), payload=await response.json(), rows=payload.rows,meta=payload.meta||{};
-    document.getElementById('status').textContent=rows.length?`updated ${new Date().toLocaleTimeString()}`:'waiting for metrics';
+    const age=payload.mtime_ns==null?null:Math.max(0,Math.floor((Date.now()-payload.mtime_ns/1e6)/1000));
+    document.getElementById('status').textContent=rows.length?(age==null?'metrics loaded':`log changed ${age}s ago`):'waiting for metrics';
     document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
     if(rows.length){const r=rows[rows.length-1], first=rows[0], dt=r.wall_s-first.wall_s, ds=r.step-first.step,lastVal=[...rows].reverse().find(x=>x.val!=null);
       document.getElementById('step').textContent=r.step;
@@ -278,8 +279,9 @@ async function update(){
       {field:'val',width:1.7,dash:[6,5],markers:true,markerSize:5,diamond:true},
     ],{ylabel:'loss (nats/byte)'});
     const exact=meta.row_degree_min===meta.row_degree_max&&meta.column_degree_min===meta.column_degree_max;
+    const tokenFact=meta.attention_flavor==='dense-bidi'?'dense bidirectional; 100% of T²; full score matrix':meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`;
     document.getElementById('facts').innerHTML=`
-      <div class="fact"><b>Token attention</b><span>${meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`}</span></div>
+      <div class="fact"><b>Token attention</b><span>${tokenFact}</span></div>
       <div class="fact"><b>Regularity</b><span>${exact?`verified ${meta.row_degree_min}-in / ${meta.column_degree_min}-out in the run preamble`:'not recovered from log'}; support shared across heads within each layer</span></div>
       <div class="fact"><b>Projection support</b><span>${rows.length?fmt(meta.weight_density_pct??rows[rows.length-1].density_pct,5)+'% active weights':'waiting'}${meta.live_weights?` (${meta.live_weights.toLocaleString()} / ${meta.ambient_weights.toLocaleString()})`:''}; separate coordinate space from token attention</span></div>
       <div class="fact"><b>Topology evolution</b><span>disabled for this arm (check_every=0); age cohorts are unmeasured, not zero</span></div>`;
@@ -300,6 +302,7 @@ def handler_for(log_path: pathlib.Path) -> type[BaseHTTPRequestHandler]:
                 body = json.dumps({
                     "rows": parse_metrics(log_path),
                     "meta": parse_run_metadata(log_path),
+                    "mtime_ns": log_path.stat().st_mtime_ns if log_path.exists() else None,
                 }, separators=(",", ":")).encode()
                 content_type = "application/json"
             elif self.path.split("?", 1)[0] == "/":
