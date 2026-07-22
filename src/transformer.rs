@@ -2459,11 +2459,14 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         // energy) separately; finalize normalizes both by B. One ring event per step.
         m.zero_grad();
         let mut l = 0.0f32;
+        let mut step_samples = Vec::with_capacity(batch);
         for _ in 0..batch {
             let (ws, tk, tg) = win(&mut pos, &train_spans);
             trace.record(ws);
             m.mb_snapshot();
-            l += m.loss_and_grad(&tk, &tg, true);
+            let sample_loss = m.loss_and_grad(&tk, &tg, true);
+            l += sample_loss;
+            step_samples.push((ws, sample_loss / objective_tokens as f32));
             m.mb_accum();
         }
         m.mb_finalize(batch as f32);
@@ -2482,6 +2485,18 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         ctrl.update(raw_pen, (l / objective_tokens as f32).max(1e-6)); // inner: λ tracks ratio_set
         run_l += (l / objective_tokens as f32) as f64;
         run_n += 1;
+
+        // One flushed record per optimizer update.  The compact global corpus starts
+        // resolve through the immutable span table to document IDs and local offsets;
+        // per-sample loss keeps batch>1 attribution honest.  This is deliberately
+        // separate from the lower-frequency aggregate/validation report below.
+        let sample_text = step_samples.iter()
+            .map(|(start, loss)| format!("{start}:{loss:.4}"))
+            .collect::<Vec<_>>().join(",");
+        println!("UPDATE\t{}\t{:.4}\t{:.3}\t{}",
+                 step, l / objective_tokens as f32,
+                 t0.elapsed().as_secs_f32(), sample_text);
+        { use std::io::Write as _; let _ = std::io::stdout().flush(); }
 
         // ---- control plane: serviced once per step, zero-cost when idle.
         if let Some(c) = ctl.as_ref() {

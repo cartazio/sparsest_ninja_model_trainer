@@ -4,16 +4,19 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import pathlib
 import re
 import threading
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 METRIC_ROW = re.compile(r"^[0-9]+\t")
+UPDATE_ROW = re.compile(r"^UPDATE\t")
 FIELDS = (
     "step", "task", "val", "density_pct", "lambda", "ratio_set",
     "nursery_pct", "young_pct", "tenured_pct", "wall_s",
@@ -94,6 +97,7 @@ def parse_run_metadata(path: pathlib.Path) -> dict[str, int | float | str | bool
             elif line.startswith("# corpus spans"):
                 match = re.search(r"\bindex=(\S+)", line)
                 if match:
+                    metadata["corpus_index"] = match.group(1)
                     name = pathlib.Path(match.group(1)).name
                     metadata["corpus"] = name.removesuffix(".bin.spans.tsv")
     if "degree" in metadata and "seq_len" in metadata:
@@ -116,26 +120,157 @@ def parse_run_metadata(path: pathlib.Path) -> dict[str, int | float | str | bool
     return metadata
 
 
-def parse_metrics(path: pathlib.Path) -> list[dict[str, int | float | None]]:
+def parse_metrics(path: pathlib.Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
-    rows: list[dict[str, int | float | None]] = []
+    by_step: dict[int, dict[str, object]] = {}
     with path.open("r", encoding="utf-8", errors="replace") as source:
         for line in source:
+            if UPDATE_ROW.match(line):
+                values = line.rstrip("\n").split("\t")
+                if len(values) != 5:
+                    continue
+                try:
+                    step, task, wall = int(values[1]), float(values[2]), float(values[3])
+                    samples = []
+                    for sample in values[4].split(","):
+                        start, loss = sample.split(":", 1)
+                        samples.append({"global_start": int(start), "loss": float(loss)})
+                except ValueError:
+                    continue
+                row = by_step.setdefault(step, {field: None for field in FIELDS})
+                row.update({
+                    "step": step, "task": task, "wall_s": wall,
+                    "task_exact": True, "samples": samples,
+                })
+                continue
             if not METRIC_ROW.match(line):
                 continue
             values = line.rstrip("\n").split("\t")
             if len(values) != len(FIELDS):
                 continue
             try:
-                row: dict[str, int | float | None] = {"step": int(values[0])}
+                parsed_row: dict[str, int | float | None] = {"step": int(values[0])}
                 for field, text in zip(FIELDS[1:], values[1:]):
                     value = float(text)
-                    row[field] = value if math.isfinite(value) else None
+                    parsed_row[field] = value if math.isfinite(value) else None
             except ValueError:
                 continue
-            rows.append(row)
-    return rows
+            step = int(parsed_row["step"])
+            row = by_step.setdefault(step, {field: None for field in FIELDS})
+            if row.get("task_exact"):
+                row["task_average"] = parsed_row["task"]
+                row["report_wall_s"] = parsed_row["wall_s"]
+                parsed_row.pop("task")
+                parsed_row.pop("wall_s")
+            row.update(parsed_row)
+    return [by_step[step] for step in sorted(by_step)]
+
+
+def display_authors(catalog_text: str) -> str:
+    people = [part.strip() for part in catalog_text.split(";")]
+    creators = [person for person in people if not re.search(r"\[[^]]+\]", person)] or people
+    displayed = []
+    for person in creators[:3]:
+        fields = [field.strip() for field in person.split(",")]
+        if len(fields) >= 2:
+            displayed.append(f"{fields[1]} {fields[0]}")
+        else:
+            displayed.append(person)
+    return " & ".join(displayed)
+
+
+class CorpusCatalog:
+    def __init__(self, spans: list[tuple[int, int, str]], labels: dict[str, dict[str, str]]):
+        self.spans = spans
+        self.starts = [span[0] for span in spans]
+        self.labels = labels
+
+    def resolve(self, global_start: int) -> dict[str, int | str] | None:
+        index = bisect.bisect_right(self.starts, global_start) - 1
+        if index < 0:
+            return None
+        start, end, document_id = self.spans[index]
+        if global_start >= end:
+            return None
+        result: dict[str, int | str] = {
+            "document_id": document_id,
+            "document": document_id[:12],
+            "document_offset": global_start - start,
+        }
+        result.update(self.labels.get(document_id, {}))
+        return result
+
+
+def load_corpus_catalog(index_text: object) -> CorpusCatalog | None:
+    if not isinstance(index_text, str) or not index_text:
+        return None
+    supplied = pathlib.Path(index_text).expanduser()
+    candidates = [supplied]
+    if not supplied.is_absolute():
+        candidates.extend([pathlib.Path.cwd() / supplied, pathlib.Path(__file__).parent.parent / supplied])
+    span_path = next((candidate.resolve() for candidate in candidates if candidate.exists()), None)
+    if span_path is None:
+        return None
+    spans = []
+    with span_path.open("r", encoding="utf-8", errors="replace") as source:
+        for line in source:
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 4:
+                spans.append((int(fields[1]), int(fields[2]), fields[3]))
+    labels: dict[str, dict[str, str]] = {}
+    archive_documents: dict[str, dict[str, str]] = {}
+    ledger_path = span_path.with_name(span_path.name.removesuffix(".spans.tsv") + ".sources.jsonl")
+    if ledger_path.exists():
+        with ledger_path.open("r", encoding="utf-8", errors="replace") as source:
+            for line in source:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                document_id = record.get("document_id")
+                if not isinstance(document_id, str):
+                    continue
+                label = record.get("title") or record.get("name") or record.get("member")
+                if not label:
+                    label = record.get("url") or record.get("dataset") or document_id[:12]
+                labels[document_id] = {"document": str(label), "source": str(label)}
+                member, archive = record.get("member"), record.get("archive")
+                match = re.search(r"(?:^|/)pg(\d+)\.txt$", member) if isinstance(member, str) else None
+                if match and isinstance(archive, str):
+                    gutenberg_id = match.group(1)
+                    labels[document_id]["gutenberg_id"] = gutenberg_id
+                    archive_documents.setdefault(archive, {})[gutenberg_id] = document_id
+    for archive_text, documents in archive_documents.items():
+        archive = pathlib.Path(archive_text).expanduser()
+        if not archive.exists():
+            continue
+        try:
+            with zipfile.ZipFile(archive) as source:
+                metadata_member = next(
+                    (name for name in source.namelist() if name.endswith("/pulp_meta.json") or name == "pulp_meta.json"),
+                    None,
+                )
+                if metadata_member is None:
+                    continue
+                metadata = json.loads(source.read(metadata_member))
+        except (OSError, zipfile.BadZipFile, json.JSONDecodeError):
+            continue
+        entries = metadata.get("pulp", []) if isinstance(metadata, dict) else []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            document_id = documents.get(str(entry.get("Text#", "")))
+            title = entry.get("Title")
+            if document_id is None or not isinstance(title, str) or not title:
+                continue
+            labels[document_id]["document"] = title
+            authors = entry.get("Authors")
+            if isinstance(authors, str) and authors:
+                labels[document_id]["author"] = display_authors(authors)
+    return CorpusCatalog(sorted(spans), labels)
 
 
 PAGE = r"""
@@ -156,6 +291,7 @@ PAGE = r"""
   .metric,.fact { border: 1px solid color-mix(in srgb, CanvasText 14%, transparent); border-radius: 8px; padding: 10px 12px; background: color-mix(in srgb, CanvasText 2.5%, Canvas); }
   .metric b { display: block; font: 620 21px system-ui; font-variant-numeric: tabular-nums; }
   .metric span { opacity: .65; font-size: 12px; }
+  .metric.sample b { font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   section { margin-top: 22px; }
   h2 { font: 620 15px system-ui; margin: 0; }
   .subtitle { margin: 3px 0 8px; opacity: .62; font-size: 11px; }
@@ -191,11 +327,12 @@ PAGE = r"""
 <div id="identity">reading run identity…</div>
 <div class="metrics">
   <div class="metric"><b id="step">—</b><span>step</span></div>
-  <div class="metric"><b id="task">—</b><span>training loss · nats/byte · 5-step average</span></div>
+  <div class="metric"><b id="task">—</b><span id="taskLabel">training loss · nats/byte</span></div>
   <div class="metric"><b id="val">—</b><span id="valLabel">held-out loss · nats/byte</span></div>
   <div class="metric"><b id="rate">—</b><span>end-to-end steps / second</span></div>
   <div class="metric"><b id="weightDensity">—</b><span>active projection weights</span></div>
   <div class="metric"><b id="attentionDensity">—</b><span>attention matrix occupancy</span></div>
+  <div class="metric sample"><b id="sampleDoc">—</b><span id="sampleOffset">latest training document</span></div>
 </div>
 <section>
   <h2>Next-byte prediction loss</h2>
@@ -207,12 +344,18 @@ PAGE = r"""
       <p><b>Nats versus bits.</b> exp(loss) is perplexity, an “equally likely choices” equivalent. 3 nats ≈ 20.1 choices; 3 bits = 8 choices; 8 choices = ln(8) ≈ 2.079 nats.</p>
       <p><b>Blue.</b> Actual training measurements, each averaged over 5 optimizer steps. Units: nats/byte.</p>
       <p><b>Orange diamonds.</b> Actual held-out measurements, each averaged over the same 8 fixed unseen bytes. Units: nats/byte. Dashed segments are visual guides, not intermediate samples.</p>
+      <p><b>Green.</b> Running minimum of the observed held-out values. It records best-so-far arrival and never substitutes for the orange trajectory.</p>
       <p><b>Horizontal axis.</b> Optimizer step. Lower loss is better; held-out loss matters most for comparing model flavors.</p>
     </div>
   </details>
-  <div class="legend"><span class="key" style="--c:#4f8cff">training loss · actual 5-step averages</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span></div>
+  <div class="legend"><span id="trainLegend" class="key" style="--c:#4f8cff">training loss measurements</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span><span class="key" style="--c:#41a66a">held-out running minimum</span></div>
   <div class="plot-tools"><span>horizontal axis:</span><button id="wallAxis" class="active" type="button">wall time · primary</button><button id="stepAxis" type="button">optimizer step · diagnostic</button></div>
   <div class="chart"><canvas id="loss" aria-label="Training and validation loss chart"></canvas></div>
+</section>
+<section>
+  <h2>Held-out trajectory statistics</h2>
+  <div class="subtitle">empirical order statistics over actual fixed-probe evaluations; no smoothing</div>
+  <div id="trajectoryFacts" class="facts"></div>
 </section>
 <section id="supportSection">
   <h2>Support facts</h2>
@@ -228,17 +371,22 @@ PAGE = r"""
 <div id="tooltip" class="tooltip" role="status"></div>
 </main>
 <script>
-const colors = {task:'#4f8cff', val:'#ef7d57', nursery_pct:'#b276e8', young_pct:'#d9a441', tenured_pct:'#d85c8d'};
+const colors = {task:'#4f8cff', val:'#ef7d57', val_min:'#41a66a', nursery_pct:'#b276e8', young_pct:'#d9a441', tenured_pct:'#d85c8d'};
 const states = new WeakMap(), tooltip=document.getElementById('tooltip');
-let xMode='wall';
+let xMode='wall',updating=false;
 function niceStep(span,target=5){const raw=span/target,p=10**Math.floor(Math.log10(raw)),n=raw/p;return (n<=1?1:n<=2?2:n<=5?5:10)*p;}
 function fmt(v,n=4){return v==null?'—':Number(v).toFixed(n)}
+function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function quantile(values,p){if(!values.length)return null;const xs=[...values].sort((a,b)=>a-b),h=(xs.length-1)*p,lo=Math.floor(h),hi=Math.ceil(h);return xs[lo]*(hi-h)+xs[hi]*(h-lo);}
+function withRunningMinimum(rows){let best=null;return rows.map(row=>{if(row.val!=null)best=best==null?row.val:Math.min(best,row.val);return {...row,val_min:best};});}
 function installHover(canvas){if(canvas.dataset.hover)return;canvas.dataset.hover='yes';
   canvas.addEventListener('pointermove',event=>{const state=states.get(canvas);if(!state||!state.rows.length)return;const rect=canvas.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;
     if(x<state.plot.l||x>rect.width-state.plot.r){state.hover=null;tooltip.style.display='none';render(canvas);return;}
     const xfield=state.options.xfield||'step';let best=0,dist=Infinity;state.rows.forEach((r,i)=>{const d=Math.abs(state.X(r[xfield])-x);if(d<dist){dist=d;best=i;}});state.hover=best;render(canvas);
     let nearest=null,ydist=Infinity;state.series.forEach(s=>{if(state.rows[best][s.field]==null)return;const d=Math.abs(state.Y(state.rows[best][s.field])-y);if(d<ydist){ydist=d;nearest=s.field;}});state.activeField=ydist<=14?nearest:null;render(canvas);
-    const r=state.rows[best],active=f=>state.activeField===f?' active':'';tooltip.innerHTML=`<b>step ${r.step}</b><div class="row"><span>cumulative wall time</span><span>${fmt(r.wall_total_s??r.wall_s,2)} seconds</span></div><div class="row${active('task')}"><span class="tip-label"><i class="tip-mark dot" style="--c:${colors.task}"></i>training measurement · actual 5-step average</span><span>${fmt(r.task)} nats/byte</span></div><div class="row${active('val')}"><span class="tip-label"><i class="tip-mark diamond" style="--c:${colors.val}"></i>held-out measurement · actual 8-byte average</span><span>${r.val==null?'not sampled here':fmt(r.val)+' nats/byte'}</span></div>`;
+    const r=state.rows[best],active=f=>state.activeField===f?' active':'',kind=r.task_exact?'exact optimizer update':'report-window average';
+    const samples=(r.samples||[]).map((sample,index)=>`<div class="row"><span>${r.samples.length>1?`sample ${index+1} · `:''}${esc(sample.document??('global '+sample.global_start))}${sample.author?` — ${esc(sample.author)}`:''}</span><span>${sample.gutenberg_id?`Gutenberg ${esc(sample.gutenberg_id)} · `:''}${sample.document_offset==null?'':`offset ${sample.document_offset.toLocaleString()} · `}${fmt(sample.loss)} nats</span></div>`).join('');
+    tooltip.innerHTML=`<b>step ${r.step}</b><div class="row"><span>cumulative wall time</span><span>${fmt(r.wall_total_s??r.wall_s,2)} seconds</span></div><div class="row${active('task')}"><span class="tip-label"><i class="tip-mark dot" style="--c:${colors.task}"></i>training measurement · ${kind}</span><span>${fmt(r.task)} nats/byte</span></div>${samples}<div class="row${active('val')}"><span class="tip-label"><i class="tip-mark diamond" style="--c:${colors.val}"></i>held-out measurement · actual 8-byte average</span><span>${r.val==null?'not sampled here':fmt(r.val)+' nats/byte'}</span></div><div class="row${active('val_min')}"><span class="tip-label"><i class="tip-mark" style="--c:${colors.val_min}"></i>best held-out value through this step</span><span>${fmt(r.val_min)} nats/byte</span></div>`;
     tooltip.style.display='block';const tw=tooltip.offsetWidth,th=tooltip.offsetHeight,left=event.clientX>innerWidth*.62?event.clientX-tw-14:event.clientX+14;tooltip.style.left=Math.max(8,Math.min(innerWidth-tw-8,left))+'px';tooltip.style.top=Math.max(8,Math.min(innerHeight-th-8,event.clientY-th-14))+'px';});
   canvas.addEventListener('pointerleave',()=>{const state=states.get(canvas);if(state){state.hover=null;state.activeField=null;render(canvas);}tooltip.style.display='none';});
 }
@@ -268,22 +416,34 @@ function render(canvas) {
   if(state.hover!=null){const r=rows[state.hover],x=X(r[xfield]);ctx.strokeStyle=ink;ctx.globalAlpha=.35;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,p.t);ctx.lineTo(x,h-p.b);ctx.stroke();series.forEach(s=>{if(r[s.field]==null)return;ctx.fillStyle=colors[s.field];ctx.globalAlpha=1;ctx.beginPath();ctx.arc(x,Y(r[s.field]),state.activeField===s.field?7:4,0,Math.PI*2);ctx.fill();ctx.strokeStyle=getComputedStyle(document.body).backgroundColor;ctx.lineWidth=2;ctx.stroke();});}
 }
 async function update(){
+  if(updating)return;updating=true;
   try { const response=await fetch('/data',{cache:'no-store'}), payload=await response.json(), rows=payload.rows,meta=payload.meta||{};
     const age=payload.mtime_ns==null?null:Math.max(0,Math.floor((Date.now()-payload.mtime_ns/1e6)/1000));
     document.getElementById('status').textContent=rows.length?(age==null?'metrics loaded':`log changed ${age}s ago`):'waiting for metrics';
     document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
-    if(rows.length){const r=rows[rows.length-1], first=rows[0], dt=r.wall_s-first.wall_s, ds=r.step-first.step,lastVal=[...rows].reverse().find(x=>x.val!=null);
+    if(rows.length){const r=rows[rows.length-1], first=rows[0], dt=r.wall_s-first.wall_s, ds=r.step-first.step,lastVal=[...rows].reverse().find(x=>x.val!=null),lastSample=[...rows].reverse().find(x=>x.samples?.length),exact=rows.some(x=>x.task_exact);
       document.getElementById('step').textContent=r.step;
       document.getElementById('task').textContent=fmt(r.task);
+      document.getElementById('taskLabel').textContent=exact?'training loss · nats/byte · exact update':'training loss · nats/byte · report average';
+      document.getElementById('trainLegend').textContent=exact?'training loss · exact optimizer updates':'training loss · report-window averages';
       document.getElementById('val').textContent=lastVal?fmt(lastVal.val):'—';
       document.getElementById('valLabel').textContent=lastVal?`held-out loss · nats/byte · step ${lastVal.step}`:'held-out loss · nats/byte · not sampled';
       document.getElementById('weightDensity').textContent=fmt(meta.weight_density_pct??r.density_pct,5)+'%';
       document.getElementById('attentionDensity').textContent=meta.attention_density_pct==null?'—':fmt(meta.attention_density_pct,4)+'%';
+      const sample=lastSample?.samples[0],shortDoc=sample?.document?.split('/').pop();document.getElementById('sampleDoc').textContent=shortDoc??'—';document.getElementById('sampleOffset').textContent=sample?`${sample.author?`by ${sample.author} · `:''}${sample.gutenberg_id?`Gutenberg ${sample.gutenberg_id} · `:''}byte ${sample.document_offset?.toLocaleString()??'—'} · step ${lastSample.step}`:'latest training document';
       document.getElementById('rate').textContent=dt>0?fmt(ds/dt,3):'—';}
-    chart(document.getElementById('loss'),rows,[
+    const chartRows=withRunningMinimum(rows),validations=rows.filter(row=>row.val!=null),values=validations.map(row=>row.val),best=validations.reduce((a,b)=>a==null||b.val<a.val?b:a,null),lastVal=validations.at(-1);
+    chart(document.getElementById('loss'),chartRows,[
       {field:'task',alpha:.82,width:1.8,markers:true,markerSize:2.2},
       {field:'val',width:1.7,dash:[6,5],markers:true,markerSize:5,diamond:true},
+      {field:'val_min',width:1.5,alpha:.9},
     ],{ylabel:'loss (nats/byte)',xfield:xMode==='wall'?'wall_total_s':'step',xlabel:xMode==='wall'?'cumulative wall time (seconds)':'optimizer step'});
+    const passage=threshold=>validations.find(row=>row.val<=threshold),fraction=threshold=>values.length?100*values.filter(value=>value<=threshold).length/values.length:null;
+    document.getElementById('trajectoryFacts').innerHTML=values.length?`
+      <div class="fact"><b>Minimum</b><span>${fmt(best.val)} nats/byte at step ${best.step} / ${fmt(best.wall_total_s??best.wall_s,1)}s; ${values.length} probe evaluations</span></div>
+      <div class="fact"><b>Median and middle half</b><span>median ${fmt(quantile(values,.5))}; p25–p75 ${fmt(quantile(values,.25))}–${fmt(quantile(values,.75))} nats/byte</span></div>
+      <div class="fact"><b>First passage</b><span>≤3.5: ${passage(3.5)?`step ${passage(3.5).step} / ${fmt(passage(3.5).wall_total_s??passage(3.5).wall_s,1)}s`:'not observed'}; ≤3.0: ${passage(3.0)?`step ${passage(3.0).step} / ${fmt(passage(3.0).wall_total_s??passage(3.0).wall_s,1)}s`:'not observed'}</span></div>
+      <div class="fact"><b>Residence and current gap</b><span>${fmt(fraction(3.5),1)}% ≤3.5; ${fmt(fraction(3.0),1)}% ≤3.0; latest−best ${fmt(lastVal.val-best.val)} nats</span></div>`:'<div class="fact"><b>Waiting</b><span>no held-out evaluations in this log yet</span></div>';
     const exact=meta.row_degree_min===meta.row_degree_max&&meta.column_degree_min===meta.column_degree_max;
     const tokenFact=meta.attention_flavor==='dense-bidi'?'dense bidirectional; 100% of T²; full score matrix':meta.degree==null?'unknown':`strict k=${meta.degree}; ${fmt(meta.attention_density_pct,5)}% of T²; ${fmt(meta.score_reduction,1)}× fewer score cells`;
     document.getElementById('facts').innerHTML=`
@@ -295,11 +455,12 @@ async function update(){
     document.getElementById('topologySection').hidden=!topologyActive;
     if(topologyActive)chart(document.getElementById('topology'),rows,[{field:'nursery_pct',markers:true},{field:'young_pct',markers:true},{field:'tenured_pct',markers:true}],{ylabel:'share (%)'});
   } catch(error) { document.getElementById('status').textContent=String(error); }
+  finally { updating=false; }
 }
 function setAxis(mode){xMode=mode;document.getElementById('wallAxis').classList.toggle('active',mode==='wall');document.getElementById('stepAxis').classList.toggle('active',mode==='step');update();}
 document.getElementById('wallAxis').addEventListener('click',()=>setAxis('wall'));
 document.getElementById('stepAxis').addEventListener('click',()=>setAxis('step'));
-window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach(render)); update(); setInterval(update,750);
+window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach(render)); update(); setInterval(update,250);
 </script>
 """
 
@@ -307,6 +468,8 @@ window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach
 def handler_for(
     log_path: pathlib.Path, wall_offset_s: float = 0.0,
 ) -> type[BaseHTTPRequestHandler]:
+    catalog = load_corpus_catalog(parse_run_metadata(log_path).get("corpus_index"))
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib protocol name
             if self.path.split("?", 1)[0] == "/data":
@@ -314,6 +477,11 @@ def handler_for(
                 for row in rows:
                     if row["wall_s"] is not None:
                         row["wall_total_s"] = float(row["wall_s"]) + wall_offset_s
+                    if catalog is not None:
+                        for sample in row.get("samples", []):
+                            resolved = catalog.resolve(int(sample["global_start"]))
+                            if resolved is not None:
+                                sample.update(resolved)
                 metadata = parse_run_metadata(log_path)
                 metadata["wall_offset_s"] = wall_offset_s
                 body = json.dumps({
@@ -357,6 +525,17 @@ def self_test() -> None:
             "lambda": 1e-3, "ratio_set": .1, "nursery_pct": 0.0,
             "young_pct": 100.0, "tenured_pct": 0.0, "wall_s": 2.5,
         }]
+        path.write_text(
+            "UPDATE\t5\t4.1000\t2.400\t110:4.1000\n"
+            "5\t4.2\t3.9\t1.0\t1e-3\t.1\t0\t100\t0\t2.5\n",
+            encoding="utf-8",
+        )
+        merged = parse_metrics(path)
+        assert len(merged) == 1
+        assert merged[0]["task"] == 4.1 and merged[0]["task_average"] == 4.2
+        assert merged[0]["wall_s"] == 2.4 and merged[0]["report_wall_s"] == 2.5
+        assert merged[0]["task_exact"] is True
+        assert merged[0]["samples"] == [{"global_start": 110, "loss": 4.1}]
         assert parse_run_metadata(path) == {}
         path.write_text(
             "# arch = mini arm = g8 batch = 1\n"
@@ -380,6 +559,28 @@ def self_test() -> None:
         assert metadata["projection_impl"] == "Panel"
         assert metadata["corpus"] == "pulpsf_gutenberg"
         assert metadata["row_degree_min"] == metadata["column_degree_max"] == 10
+        assert metadata["corpus_index"] == "data/pulpsf_gutenberg.bin.spans.tsv"
+
+        archive = pathlib.Path(directory) / "books.zip"
+        with zipfile.ZipFile(archive, "w") as target:
+            target.writestr("bundle/pulp_meta.json", json.dumps({"pulp": [{
+                "Text#": "42", "Title": "A Better Name",
+                "Authors": "Example, Alice, 1900-1980; Artist, Ida [Illustrator]",
+            }]}))
+        spans = pathlib.Path(directory) / "tiny.bin.spans.tsv"
+        spans.write_text("# header\ntrain\t100\t200\tdoc-1\n", encoding="utf-8")
+        spans.with_name("tiny.bin.sources.jsonl").write_text(
+            json.dumps({
+                "document_id": "doc-1", "member": "books/pg42.txt", "archive": str(archive),
+            }) + "\n", encoding="utf-8",
+        )
+        catalog = load_corpus_catalog(str(spans))
+        assert catalog is not None
+        assert catalog.resolve(110) == {
+            "document_id": "doc-1", "document": "A Better Name", "document_offset": 10,
+            "source": "books/pg42.txt", "gutenberg_id": "42", "author": "Alice Example",
+        }
+        assert catalog.resolve(200) is None
     print("live_curves self-test: PASS")
 
 

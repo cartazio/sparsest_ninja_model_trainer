@@ -17,6 +17,7 @@ from typing import Iterable
 
 
 METRIC_ROW = re.compile(r"^[0-9]+\t")
+UPDATE_ROW = re.compile(r"^UPDATE\t")
 FIELDS = (
     "step", "task", "val", "density_pct", "lambda", "ratio_set",
     "nursery_pct", "young_pct", "tenured_pct", "wall_s",
@@ -36,25 +37,44 @@ def read_segment(spec: str) -> list[dict[str, float | int | None]]:
         text_path, text_offset = spec, "0"
     path = pathlib.Path(text_path)
     wall_offset = float(text_offset)
-    rows: list[dict[str, float | int | None]] = []
+    by_step: dict[int, dict[str, float | int | None]] = {}
     with path.open("r", encoding="utf-8", errors="replace") as source:
         for line in source:
+            if UPDATE_ROW.match(line):
+                values = line.rstrip("\n").split("\t")
+                if len(values) != 5:
+                    continue
+                try:
+                    step, task, wall = int(values[1]), float(values[2]), float(values[3])
+                except ValueError:
+                    continue
+                row = by_step.setdefault(step, {"step": step})
+                row.update({
+                    "task": task, "wall_s": wall,
+                    "wall_total_s": wall + wall_offset, "task_exact": 1,
+                })
+                continue
             if not METRIC_ROW.match(line):
                 continue
             values = line.rstrip("\n").split("\t")
             if len(values) != len(FIELDS):
                 continue
             try:
-                row: dict[str, float | int | None] = {"step": int(values[0])}
+                parsed: dict[str, float | int | None] = {"step": int(values[0])}
                 for field, value in zip(FIELDS[1:], values[1:]):
-                    parsed = float(value)
-                    row[field] = parsed if math.isfinite(parsed) else None
+                    number = float(value)
+                    parsed[field] = number if math.isfinite(number) else None
             except ValueError:
                 continue
-            wall = row["wall_s"]
+            step = int(parsed["step"])
+            row = by_step.setdefault(step, {"step": step})
+            if row.get("task_exact"):
+                parsed.pop("task")
+                parsed.pop("wall_s")
+            row.update(parsed)
+            wall = row.get("wall_s")
             row["wall_total_s"] = None if wall is None else float(wall) + wall_offset
-            rows.append(row)
-    return rows
+    return [by_step[step] for step in sorted(by_step)]
 
 
 def join_segments(specs: Iterable[str]) -> list[dict[str, float | int | None]]:
@@ -70,7 +90,7 @@ def observations(
 ) -> list[Observation]:
     result = []
     for row in rows:
-        value, wall = row[field], row["wall_total_s"]
+        value, wall = row.get(field), row.get("wall_total_s")
         if value is not None and wall is not None:
             result.append(Observation(int(row["step"]), float(wall), float(value)))
     return result
