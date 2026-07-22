@@ -101,13 +101,17 @@ def parse_run_metadata(path: pathlib.Path) -> dict[str, int | float | str | bool
                     metadata["corpus_index"] = match.group(1)
                     name = pathlib.Path(match.group(1)).name
                     metadata["corpus"] = name.removesuffix(".bin.spans.tsv")
-            elif line.startswith("# training sampler rolling-book"):
-                match = re.search(r"\bstride=(\d+) overlap=(\d+) boundary=(\S+)", line)
+            elif line.startswith("# training sampler"):
+                match = re.search(
+                    r"# training sampler (\S+) stride=(\d+) overlap=(\d+) boundary=(\S+)",
+                    line,
+                )
                 if match:
                     metadata.update({
-                        "sample_stride": int(match.group(1)),
-                        "sample_overlap": int(match.group(2)),
-                        "sample_boundary": match.group(3),
+                        "sample_mode": match.group(1),
+                        "sample_stride": int(match.group(2)),
+                        "sample_overlap": int(match.group(3)),
+                        "sample_boundary": match.group(4),
                     })
     if "degree" in metadata and "seq_len" in metadata:
         metadata["attention_density_pct"] = (
@@ -492,7 +496,7 @@ async function update(){
   try { const response=await fetch('/data',{cache:'no-store'}), payload=await response.json(), rows=payload.rows,meta=payload.meta||{};
     const age=payload.mtime_ns==null?null:Math.max(0,Math.floor((Date.now()-payload.mtime_ns/1e6)/1000));
     document.getElementById('status').textContent=rows.length?(age==null?'metrics loaded':`log changed ${age}s ago`):'waiting for metrics';
-    document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.sample_stride&&`rolling stride=${meta.sample_stride} overlap=${meta.sample_overlap}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
+    document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.sample_stride&&`${meta.sample_mode} stride=${meta.sample_stride} overlap=${meta.sample_overlap}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
     if(rows.length){const r=rows[rows.length-1], first=rows[0], dt=r.wall_s-first.wall_s, ds=r.step-first.step,lastVal=[...rows].reverse().find(x=>x.val!=null),lastSample=[...rows].reverse().find(x=>x.samples?.length),exact=rows.some(x=>x.task_exact);
       document.getElementById('step').textContent=r.step;
       document.getElementById('task').textContent=fmt(r.task);
@@ -660,6 +664,7 @@ def self_test() -> None:
         assert metadata["row_degree_min"] == metadata["column_degree_max"] == 10
         assert metadata["corpus_index"] == "data/pulpsf_gutenberg.bin.spans.tsv"
         assert metadata["sample_stride"] == 64 and metadata["sample_overlap"] == 193
+        assert metadata["sample_mode"] == "rolling-book"
 
         archive = pathlib.Path(directory) / "books.zip"
         with zipfile.ZipFile(archive, "w") as target:

@@ -2022,9 +2022,11 @@ impl CorpusSpans {
     }
 
     fn from_tsv(path: &str, wanted_split: &str, seq_len: usize,
-                data_len: usize) -> Result<Self, String> {
+                data_len: usize, merge_sequence_groups: bool) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut ranges = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut previous_split = "";
+        let mut previous_group = "";
         for (line_no, line) in text.lines().enumerate() {
             if line.is_empty() || line.starts_with('#') { continue; }
             let mut fields = line.split('\t');
@@ -2033,7 +2035,19 @@ impl CorpusSpans {
                 .parse::<usize>().map_err(|e| format!("{path}:{} bad start: {e}", line_no + 1))?;
             let end = fields.next().ok_or_else(|| format!("{path}:{} missing end", line_no + 1))?
                 .parse::<usize>().map_err(|e| format!("{path}:{} bad end: {e}", line_no + 1))?;
-            if split == wanted_split { ranges.push((start, end)); }
+            let _document_id = fields.next();
+            let sequence_group = fields.next().unwrap_or("");
+            if split == wanted_split {
+                if merge_sequence_groups && !sequence_group.is_empty()
+                    && previous_split == split && previous_group == sequence_group
+                {
+                    ranges.last_mut().expect("a previous matching sequence span").1 = end;
+                } else {
+                    ranges.push((start, end));
+                }
+            }
+            previous_split = split;
+            previous_group = sequence_group;
         }
         Self::from_ranges(ranges, seq_len, data_len)
             .map_err(|e| format!("{path} split={wanted_split}: {e}"))
@@ -2366,12 +2380,15 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
     let n_train = (data.len() as f64 * 0.95) as usize;
     let mut pos = Rng::new(data_seed);
     let span_path = gs("--corpus_spans", "");
+    let temporal_lists = gi("--sample_temporal_lists", 0) != 0;
     let (train_spans, val_spans) = if span_path.is_empty() {
         (CorpusSpans::from_ranges([(0, n_train)], t, data.len()).unwrap(),
          CorpusSpans::from_ranges([(n_train, data.len())], t, data.len()).unwrap())
     } else {
-        (CorpusSpans::from_tsv(&span_path, "train", t, data.len()).unwrap_or_else(|e| panic!("{e}")),
-         CorpusSpans::from_tsv(&span_path, "val", t, data.len()).unwrap_or_else(|e| panic!("{e}")))
+        (CorpusSpans::from_tsv(&span_path, "train", t, data.len(), temporal_lists)
+             .unwrap_or_else(|e| panic!("{e}")),
+         CorpusSpans::from_tsv(&span_path, "val", t, data.len(), temporal_lists)
+             .unwrap_or_else(|e| panic!("{e}")))
     };
     println!("# corpus spans train_docs={} train_windows={} val_docs={} val_windows={} index={}",
              train_spans.spans.len(), train_spans.total_starts,
@@ -2384,7 +2401,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         if sample_stride == 0 {
             "independent uniform windows".to_string()
         } else {
-            format!("rolling-book stride={sample_stride} overlap={sample_overlap} boundary=uniform-random-book-start")
+            format!("{} stride={sample_stride} overlap={sample_overlap} boundary={}",
+                if temporal_lists { "temporal-list" } else { "rolling-book" },
+                if temporal_lists { "random-list-then-chronological" }
+                else { "uniform-random-book-start" })
         });
     let win = |sampler: &mut TrainingSampler, pos: &mut Rng, spans: &CorpusSpans|
         -> (usize, Vec<usize>, Vec<usize>) {
@@ -2414,7 +2434,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let _ = writeln!(f, "code={}", env!("CODE_VERSION"));
             let _ = writeln!(f, "run_seed={seed}\ninit_seed={init_seed}\n\
                 dynamics_seed={dynamics_seed}\nelectrical_seed={electrical_root_seed}\n\
-                sample_stride={sample_stride}\nsample_overlap={sample_overlap}");
+                sample_stride={sample_stride}\nsample_overlap={sample_overlap}\n\
+                sample_temporal_lists={temporal_lists}");
         } }
     let mut quit_requested = false;
     let ckpt_every = gi("--ckpt_every", 200).max(0) as usize;
@@ -2786,10 +2807,11 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
             std::fs::rename(&tmp, &ckpt_path).unwrap();
             let _ = std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
+                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={} sample_temporal_lists={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
                  corpus_sha256={}\nwall_s={:.1}\n",
                 step, env!("CODE_VERSION"), arm, seed, init_seed, data_seed, dynamics_seed,
-                electrical_root_seed, sample_stride, sample_overlap, m.cfg.d_model, m.cfg.n_layer,
+                electrical_root_seed, sample_stride, sample_overlap, temporal_lists,
+                m.cfg.d_model, m.cfg.n_layer,
                 m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
                 m.cfg.attention_impl, corpus_sha, t0.elapsed().as_secs_f32()));
         }
@@ -2856,6 +2878,30 @@ mod tests {
             assert!(spans.spans.iter().any(|&(lo, hi)| lo <= start && start + 9 < hi),
                 "window at {start} crossed a document boundary");
         }
+    }
+
+    #[test]
+    fn temporal_span_index_merges_only_adjacent_same_list_and_split() {
+        let path = std::env::temp_dir().join(format!(
+            "nightroad-temporal-spans-{}.tsv", std::process::id(),
+        ));
+        std::fs::write(&path,
+            "# nightroad-corpus-spans-v2 split\tbody_start\tbody_end\tdocument_id\tsequence_group\n\
+             train\t10\t20\ta\tlist-a\n\
+             train\t30\t40\tb\tlist-a\n\
+             val\t50\t60\tc\tlist-a\n\
+             train\t60\t70\td\tlist-a\n\
+             train\t80\t90\te\tlist-b\n",
+        ).unwrap();
+        let temporal = CorpusSpans::from_tsv(
+            path.to_str().unwrap(), "train", 5, 100, true,
+        ).unwrap();
+        let messages = CorpusSpans::from_tsv(
+            path.to_str().unwrap(), "train", 5, 100, false,
+        ).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(temporal.spans, [(10, 40), (60, 70), (80, 90)]);
+        assert_eq!(messages.spans, [(10, 20), (30, 40), (60, 70), (80, 90)]);
     }
 
     #[test]
