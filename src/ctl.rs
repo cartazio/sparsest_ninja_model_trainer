@@ -14,8 +14,8 @@
 //! Non-blocking accept polled once per optimizer step: zero cost when idle
 //! (one accept4(EAGAIN) syscall). No signals, no threads, no dependencies.
 //!
-//! Dataset trace: every sampled training window start offset (u32 LE) in order, one
-//! per (step, batch-slot). With (corpus sha256, seed, t, batch) recorded in the .meta
+//! Dataset trace: every sampled training window start offset (u64 LE) in order, one
+//! per (step, batch-slot). With (corpus digest, seed, t, batch) recorded in the .meta
 //! sidecar this is a complete, replayable data lineage: which bytes fed which step —
 //! and therefore which structural events. Client example (python3):
 //!   import socket; s=socket.socket(socket.AF_UNIX); s.connect(p)
@@ -52,7 +52,10 @@ impl Ctl {
         }
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
-        Ok(Ctl { listener, path: path.to_string() })
+        Ok(Ctl {
+            listener,
+            path: path.to_string(),
+        })
     }
 
     /// Bind (unlinking any stale socket). Returns None (with a warning) rather than
@@ -115,35 +118,52 @@ impl Drop for Ctl {
 pub struct Trace {
     pub starts: Vec<u64>,
     flushed: usize,
-    path: String,
+    file: std::fs::File,
 }
 
 impl Trace {
-    pub fn new(path: &str, corpus_sha_hex: &str, seed: u64, t: usize, batch: usize) -> Trace {
+    pub fn new(
+        path: &str,
+        corpus_digest: &str,
+        seed: u64,
+        t: usize,
+        batch: usize,
+    ) -> std::io::Result<Trace> {
         let meta = format!(
-            "corpus_sha256={corpus_sha_hex}\nseed={seed}\nwindow_t={t}\nbatch={batch}\n\
-             format=u64le window start offsets, one per (step,batch-slot), sampling order\n");
-        let _ = std::fs::write(format!("{path}.meta"), meta);
-        Trace { starts: Vec::new(), flushed: 0, path: path.to_string() }
+            "corpus_digest={corpus_digest}\nseed={seed}\nwindow_t={t}\nbatch={batch}\n\
+             format=u64le window start offsets, one per (step,batch-slot), sampling order\n"
+        );
+        std::fs::write(format!("{path}.meta"), meta)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Trace {
+            starts: Vec::new(),
+            flushed: 0,
+            file,
+        })
     }
 
     #[inline]
-    pub fn record(&mut self, start: usize) { self.starts.push(start as u64); }
+    pub fn record(&mut self, start: usize) {
+        self.starts.push(start as u64);
+    }
 
     /// Append unflushed entries (atomic-enough: single append write of the delta).
-    pub fn flush(&mut self) -> usize {
+    pub fn flush(&mut self) -> std::io::Result<usize> {
         if self.flushed < self.starts.len() {
             use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true).append(true).open(&self.path)
-            {
-                let delta = &self.starts[self.flushed..];
-                let mut buf = Vec::with_capacity(delta.len() * 8);
-                for &s in delta { buf.extend_from_slice(&s.to_le_bytes()); }
-                if f.write_all(&buf).is_ok() { self.flushed = self.starts.len(); }
+            let delta = &self.starts[self.flushed..];
+            let mut buf = Vec::with_capacity(delta.len() * 8);
+            for &s in delta {
+                buf.extend_from_slice(&s.to_le_bytes());
             }
+            self.file.write_all(&buf)?;
+            self.file.flush()?;
+            self.flushed = self.starts.len();
         }
-        self.starts.len()
+        Ok(self.flushed)
     }
 }
 
@@ -198,10 +218,14 @@ mod tests {
         // Poll until the pending connection is served.
         for _ in 0..50 {
             ctl.poll(|c| {
-                if matches!(c, Cmd::Snapshot) { hits += 1; }
+                if matches!(c, Cmd::Snapshot) {
+                    hits += 1;
+                }
                 "OK snap step=7\n".to_string()
             });
-            if hits > 0 { break; }
+            if hits > 0 {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(hits, 1);
@@ -212,14 +236,20 @@ mod tests {
         let tp = root.join(format!("{unique}.trace"));
         let tp_s = tp.to_string_lossy().into_owned();
         let _ = std::fs::remove_file(&tp);
-        let mut tr = Trace::new(&tp_s, "deadbeef", 0, 64, 1);
-        tr.record(11); tr.record(22); tr.record(33);
-        assert_eq!(tr.flush(), 3);
+        let digest = "sha3-256:deadbeef";
+        let mut tr = Trace::new(&tp_s, digest, 0, 64, 1).unwrap();
+        tr.record(11);
+        tr.record(22);
+        tr.record(33);
+        assert_eq!(tr.flush().unwrap(), 3);
         tr.record(44);
-        assert_eq!(tr.flush(), 4);
+        assert_eq!(tr.flush().unwrap(), 4);
         let bytes = std::fs::read(&tp).unwrap();
         assert_eq!(bytes.len(), 32);
         assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 44);
+        let meta = std::fs::read_to_string(format!("{tp_s}.meta")).unwrap();
+        assert!(meta.contains(&format!("corpus_digest={digest}\n")));
+        assert!(!meta.contains("corpus_sha256="));
         let _ = std::fs::remove_file(&tp);
         let _ = std::fs::remove_file(format!("{tp_s}.meta"));
     }

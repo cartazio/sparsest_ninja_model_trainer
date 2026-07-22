@@ -4,21 +4,406 @@
 //! Other targets retain a scalar oracle for tests and portability.
 
 use numerical_layout::{Dense, Layout, PaddedDense};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::{Index, IndexMut};
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+pub struct FloatWorkspace {
+    plans: RefCell<HashMap<u64, AllocationPlan>>,
+    session: RefCell<WorkspaceSession>,
+}
+
+struct AllocationPlan {
+    storage: Box<[f32]>,
+    allocations: Vec<PlannedAllocation>,
+    events: Vec<AllocationEvent>,
+    peak_live: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedAllocation {
+    offset: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocationEvent {
+    Allocate { id: usize, len: usize },
+    Free { id: usize },
+}
+
+enum WorkspaceSession {
+    Idle,
+    Recording {
+        key: u64,
+        next_id: usize,
+        events: Vec<AllocationEvent>,
+        live_elements: usize,
+        peak_live: usize,
+        live_handles: usize,
+    },
+    Replaying {
+        key: u64,
+        next_id: usize,
+        event_cursor: usize,
+        live_handles: usize,
+    },
+}
+
+impl FloatWorkspace {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self {
+            plans: RefCell::new(HashMap::new()),
+            session: RefCell::new(WorkspaceSession::Idle),
+        })
+    }
+
+    pub fn begin(&self, key: u64) {
+        let mut session = self.session.borrow_mut();
+        assert!(
+            matches!(*session, WorkspaceSession::Idle),
+            "tensor workspace sessions cannot nest"
+        );
+        let replay = self.plans.borrow().contains_key(&key);
+        *session = if replay {
+            WorkspaceSession::Replaying {
+                key,
+                next_id: 0,
+                event_cursor: 0,
+                live_handles: 0,
+            }
+        } else {
+            WorkspaceSession::Recording {
+                key,
+                next_id: 0,
+                events: Vec::new(),
+                live_elements: 0,
+                peak_live: 0,
+                live_handles: 0,
+            }
+        };
+    }
+
+    pub fn finish(&self) {
+        let session = std::mem::replace(&mut *self.session.borrow_mut(), WorkspaceSession::Idle);
+        match session {
+            WorkspaceSession::Idle => panic!("tensor workspace finish without begin"),
+            WorkspaceSession::Recording {
+                key,
+                next_id,
+                events,
+                live_elements,
+                peak_live,
+                live_handles,
+            } => {
+                assert_eq!(
+                    live_handles, 0,
+                    "recorded tensor buffers escaped their request"
+                );
+                assert_eq!(
+                    live_elements, 0,
+                    "recorded tensor bytes escaped their request"
+                );
+                let plan = plan_allocations(next_id, events, peak_live);
+                self.plans.borrow_mut().insert(key, plan);
+            }
+            WorkspaceSession::Replaying {
+                key,
+                next_id,
+                event_cursor,
+                live_handles,
+            } => {
+                assert_eq!(
+                    live_handles, 0,
+                    "replayed tensor buffers escaped their request"
+                );
+                let plans = self.plans.borrow();
+                let plan = &plans[&key];
+                assert_eq!(
+                    next_id,
+                    plan.allocations.len(),
+                    "tensor replay performed fewer allocations than its trace"
+                );
+                assert_eq!(
+                    event_cursor,
+                    plan.events.len(),
+                    "tensor replay ended before its recorded releases"
+                );
+            }
+        }
+    }
+
+    pub fn planned_elements(&self, key: u64) -> Option<usize> {
+        self.plans.borrow().get(&key).map(|plan| plan.storage.len())
+    }
+
+    pub fn peak_live_elements(&self, key: u64) -> Option<usize> {
+        self.plans.borrow().get(&key).map(|plan| plan.peak_live)
+    }
+
+    fn allocate(self: &Rc<Self>, len: usize, clear: bool) -> FloatBuffer {
+        let mut session = self.session.borrow_mut();
+        match &mut *session {
+            WorkspaceSession::Idle => panic!("tensor allocation outside a workspace session"),
+            WorkspaceSession::Recording {
+                next_id,
+                events,
+                live_elements,
+                peak_live,
+                live_handles,
+                ..
+            } => {
+                let id = *next_id;
+                *next_id += 1;
+                events.push(AllocationEvent::Allocate { id, len });
+                *live_elements = live_elements
+                    .checked_add(len)
+                    .expect("tensor workspace live-byte overflow");
+                *peak_live = (*peak_live).max(*live_elements);
+                *live_handles += 1;
+                FloatBuffer::Owned {
+                    data: vec![0.0; len],
+                    lease: Some(WorkspaceLease {
+                        workspace: Rc::clone(self),
+                        id,
+                        len,
+                    }),
+                }
+            }
+            WorkspaceSession::Replaying {
+                key,
+                next_id,
+                event_cursor,
+                live_handles,
+            } => {
+                let id = *next_id;
+                *next_id += 1;
+                let mut plans = self.plans.borrow_mut();
+                let plan = plans.get_mut(key).expect("replay plan exists");
+                assert_eq!(
+                    plan.events.get(*event_cursor),
+                    Some(&AllocationEvent::Allocate { id, len }),
+                    "tensor replay allocation order or size changed"
+                );
+                *event_cursor += 1;
+                let allocation = plan
+                    .allocations
+                    .get(id)
+                    .unwrap_or_else(|| panic!("tensor replay performed extra allocation {id}"));
+                *live_handles += 1;
+                let pointer = unsafe { plan.storage.as_mut_ptr().add(allocation.offset) };
+                if clear {
+                    unsafe {
+                        pointer.write_bytes(0, len);
+                    }
+                }
+                FloatBuffer::Arena(ArenaBuffer {
+                    lease: WorkspaceLease {
+                        workspace: Rc::clone(self),
+                        id,
+                        len,
+                    },
+                    pointer: NonNull::new(pointer).expect("workspace slab is non-null"),
+                    len,
+                })
+            }
+        }
+    }
+
+    fn release(&self, id: usize, len: usize) {
+        match &mut *self.session.borrow_mut() {
+            WorkspaceSession::Recording {
+                events,
+                live_elements,
+                live_handles,
+                ..
+            } => {
+                events.push(AllocationEvent::Free { id });
+                *live_elements = live_elements
+                    .checked_sub(len)
+                    .expect("tensor workspace live-byte underflow");
+                *live_handles = live_handles
+                    .checked_sub(1)
+                    .expect("tensor workspace live-handle underflow");
+            }
+            WorkspaceSession::Replaying {
+                key,
+                event_cursor,
+                live_handles,
+                ..
+            } => {
+                let plans = self.plans.borrow();
+                assert_eq!(
+                    plans[key].events.get(*event_cursor),
+                    Some(&AllocationEvent::Free { id }),
+                    "tensor replay release order changed"
+                );
+                *event_cursor += 1;
+                *live_handles = live_handles
+                    .checked_sub(1)
+                    .expect("tensor workspace live-handle underflow");
+            }
+            WorkspaceSession::Idle => panic!("tensor buffer outlived its workspace request"),
+        }
+    }
+}
+
+fn plan_allocations(
+    count: usize,
+    events: Vec<AllocationEvent>,
+    peak_live: usize,
+) -> AllocationPlan {
+    let mut allocations = vec![PlannedAllocation { offset: 0, len: 0 }; count];
+    let mut cursor = 0usize;
+    for event in events.iter().copied() {
+        match event {
+            AllocationEvent::Allocate { id, len } => {
+                allocations[id] = PlannedAllocation {
+                    offset: cursor,
+                    len,
+                };
+                cursor = cursor
+                    .checked_add(len)
+                    .expect("tensor workspace bump capacity overflow");
+            }
+            AllocationEvent::Free { .. } => {}
+        }
+    }
+    assert!(
+        cursor >= peak_live,
+        "bump capacity cannot be below peak live elements"
+    );
+    AllocationPlan {
+        storage: vec![0.0; cursor].into_boxed_slice(),
+        allocations,
+        events,
+        peak_live,
+    }
+}
+
+pub(crate) struct WorkspaceLease {
+    workspace: Rc<FloatWorkspace>,
+    id: usize,
+    len: usize,
+}
+impl Drop for WorkspaceLease {
+    fn drop(&mut self) {
+        self.workspace.release(self.id, self.len);
+    }
+}
+
+pub(crate) struct ArenaBuffer {
+    lease: WorkspaceLease,
+    pointer: NonNull<f32>,
+    len: usize,
+}
+
+impl ArenaBuffer {
+    fn as_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
+    }
+}
+
+pub(crate) enum FloatBuffer {
+    Owned {
+        data: Vec<f32>,
+        lease: Option<WorkspaceLease>,
+    },
+    Arena(ArenaBuffer),
+}
+
+impl FloatBuffer {
+    pub(crate) fn zeros(len: usize) -> Self {
+        Self::Owned {
+            data: vec![0.0; len],
+            lease: None,
+        }
+    }
+    pub(crate) fn zeros_in(workspace: &Rc<FloatWorkspace>, len: usize) -> Self {
+        workspace.allocate(len, true)
+    }
+    pub(crate) fn overwrite_in(workspace: &Rc<FloatWorkspace>, len: usize) -> Self {
+        workspace.allocate(len, false)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Owned { data, .. } => data,
+            Self::Arena(data) => data.as_slice(),
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [f32] {
+        match self {
+            Self::Owned { data, .. } => data,
+            Self::Arena(data) => data.as_mut_slice(),
+        }
+    }
+
+    fn workspace(&self) -> Option<&Rc<FloatWorkspace>> {
+        match self {
+            Self::Owned { lease, .. } => lease.as_ref().map(|lease| &lease.workspace),
+            Self::Arena(data) => Some(&data.lease.workspace),
+        }
+    }
+}
 
 /// Flat token-major model storage with logical XYZ axes `[feature, token]`.
 /// Features are unit-stride and the distance between token rows is exactly
 /// `features`; unlike `Vec<Vec<f32>>`, both facts are representation laws.
-#[derive(Clone)]
 pub struct TokenMatrix {
     layout: Dense<2>,
-    data: Vec<f32>,
+    data: FloatBuffer,
+}
+
+impl Clone for TokenMatrix {
+    fn clone(&self) -> Self {
+        let mut clone = if let Some(workspace) = self.data.workspace() {
+            Self::overwrite_in(workspace, self.tokens(), self.features())
+        } else {
+            Self::zeros(self.tokens(), self.features())
+        };
+        clone
+            .data
+            .as_mut_slice()
+            .copy_from_slice(self.data.as_slice());
+        clone
+    }
 }
 
 impl TokenMatrix {
     pub fn zeros(tokens: usize, features: usize) -> Self {
         let layout = Dense::row([features, tokens]);
-        Self { data: vec![0.0; layout.len()], layout }
+        Self {
+            data: FloatBuffer::zeros(layout.len()),
+            layout,
+        }
+    }
+
+    pub fn zeros_in(workspace: &Rc<FloatWorkspace>, tokens: usize, features: usize) -> Self {
+        let layout = Dense::row([features, tokens]);
+        Self {
+            data: FloatBuffer::zeros_in(workspace, layout.len()),
+            layout,
+        }
+    }
+
+    pub(crate) fn overwrite_in(
+        workspace: &Rc<FloatWorkspace>,
+        tokens: usize,
+        features: usize,
+    ) -> Self {
+        let layout = Dense::row([features, tokens]);
+        Self {
+            data: FloatBuffer::overwrite_in(workspace, layout.len()),
+            layout,
+        }
     }
 
     pub fn from_fn(
@@ -35,47 +420,74 @@ impl TokenMatrix {
         matrix
     }
 
-    pub fn tokens(&self) -> usize { self.layout.logical_shape()[1] }
-    pub fn features(&self) -> usize { self.layout.logical_shape()[0] }
+    pub fn from_fn_in(
+        workspace: &Rc<FloatWorkspace>,
+        tokens: usize,
+        features: usize,
+        mut value: impl FnMut(usize, usize) -> f32,
+    ) -> Self {
+        let mut matrix = Self::overwrite_in(workspace, tokens, features);
+        for token in 0..tokens {
+            for feature in 0..features {
+                matrix[token][feature] = value(token, feature);
+            }
+        }
+        matrix
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.layout.logical_shape()[1]
+    }
+    pub fn features(&self) -> usize {
+        self.layout.logical_shape()[0]
+    }
 
     pub fn row(&self, token: usize) -> &[f32] {
         assert!(token < self.tokens(), "token-matrix row out of bounds");
         if self.features() == 0 {
-            return &self.data[0..0];
+            return &self.data.as_slice()[0..0];
         }
-        let start = self.layout.to_address([0, token])
+        let start = self
+            .layout
+            .to_address([0, token])
             .expect("valid token-matrix row");
-        &self.data[start..start + self.features()]
+        &self.data.as_slice()[start..start + self.features()]
     }
 
     pub fn row_mut(&mut self, token: usize) -> &mut [f32] {
         assert!(token < self.tokens(), "token-matrix row out of bounds");
         if self.features() == 0 {
-            return &mut self.data[0..0];
+            return &mut self.data.as_mut_slice()[0..0];
         }
-        let start = self.layout.to_address([0, token])
+        let start = self
+            .layout
+            .to_address([0, token])
             .expect("valid token-matrix row");
         let features = self.features();
-        &mut self.data[start..start + features]
+        &mut self.data.as_mut_slice()[start..start + features]
     }
 
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f32]> {
-        self.data.chunks_exact(self.features())
+        self.data.as_slice().chunks_exact(self.features())
     }
 
     pub fn rows_mut(&mut self) -> impl ExactSizeIterator<Item = &mut [f32]> {
         let features = self.features();
-        self.data.chunks_exact_mut(features)
+        self.data.as_mut_slice().chunks_exact_mut(features)
     }
 }
 
 impl Index<usize> for TokenMatrix {
     type Output = [f32];
-    fn index(&self, token: usize) -> &Self::Output { self.row(token) }
+    fn index(&self, token: usize) -> &Self::Output {
+        self.row(token)
+    }
 }
 
 impl IndexMut<usize> for TokenMatrix {
-    fn index_mut(&mut self, token: usize) -> &mut Self::Output { self.row_mut(token) }
+    fn index_mut(&mut self, token: usize) -> &mut Self::Output {
+        self.row_mut(token)
+    }
 }
 
 /// Flat head-major attention storage with logical XYZ axes
@@ -95,7 +507,7 @@ pub struct HeadPanel {
 /// padding is a property of this representation, not of the model shape.
 pub struct FeaturePanel {
     layout: PaddedDense<2>,
-    data: Vec<f32>,
+    data: FloatBuffer,
 }
 
 /// Copyable read capability. Copying this view is the explicit fan-out/split
@@ -117,13 +529,24 @@ impl FeaturePanel {
 
     pub fn zeros(features: usize, logical_tokens: usize) -> Self {
         let physical_tokens = logical_tokens.div_ceil(Self::TOKEN_BLOCK) * Self::TOKEN_BLOCK;
-        let layout = PaddedDense::row(
-            [logical_tokens, features],
-            [physical_tokens, features],
-        )
-        .expect("rounded feature-panel allocation covers its logical shape");
+        let layout = PaddedDense::row([logical_tokens, features], [physical_tokens, features])
+            .expect("rounded feature-panel allocation covers its logical shape");
         Self {
-            data: vec![0.0; layout.allocation_len()],
+            data: FloatBuffer::zeros(layout.allocation_len()),
+            layout,
+        }
+    }
+
+    pub fn zeros_in(
+        workspace: &Rc<FloatWorkspace>,
+        features: usize,
+        logical_tokens: usize,
+    ) -> Self {
+        let physical_tokens = logical_tokens.div_ceil(Self::TOKEN_BLOCK) * Self::TOKEN_BLOCK;
+        let layout = PaddedDense::row([logical_tokens, features], [physical_tokens, features])
+            .expect("rounded feature-panel allocation covers its logical shape");
+        Self {
+            data: FloatBuffer::zeros_in(workspace, layout.allocation_len()),
             layout,
         }
     }
@@ -133,43 +556,102 @@ impl FeaturePanel {
         let mut panel = Self::zeros(features, rows.tokens());
         for (token, row) in rows.rows().enumerate() {
             for (feature, &value) in row.iter().enumerate() {
-                let address = panel.layout.to_address([token, feature])
+                let address = panel
+                    .layout
+                    .to_address([token, feature])
                     .expect("valid feature-panel coordinate");
-                panel.data[address] = value;
+                panel.data.as_mut_slice()[address] = value;
             }
         }
         panel
     }
 
+    pub fn from_token_matrix_in(workspace: &Rc<FloatWorkspace>, rows: &TokenMatrix) -> Self {
+        let physical_tokens = rows.tokens().div_ceil(Self::TOKEN_BLOCK) * Self::TOKEN_BLOCK;
+        let layout = PaddedDense::row(
+            [rows.tokens(), rows.features()],
+            [physical_tokens, rows.features()],
+        )
+        .expect("rounded feature-panel allocation covers its logical shape");
+        let mut panel = Self {
+            data: FloatBuffer::overwrite_in(workspace, layout.allocation_len()),
+            layout,
+        };
+        for (token, row) in rows.rows().enumerate() {
+            for (feature, &value) in row.iter().enumerate() {
+                let address = panel
+                    .layout
+                    .to_address([token, feature])
+                    .expect("valid feature-panel coordinate");
+                panel.data.as_mut_slice()[address] = value;
+            }
+        }
+        for feature in 0..panel.features() {
+            panel.feature_mut(feature)[rows.tokens()..].fill(0.0);
+        }
+        panel
+    }
+
     fn feature(&self, feature: usize) -> &[f32] {
-        let start = self.layout.to_address([0, feature])
+        let start = self
+            .layout
+            .to_address([0, feature])
             .expect("valid feature-panel coordinate");
-        &self.data[start..start + self.physical_tokens()]
+        &self.data.as_slice()[start..start + self.physical_tokens()]
     }
 
     fn feature_mut(&mut self, feature: usize) -> &mut [f32] {
-        let start = self.layout.to_address([0, feature])
+        let start = self
+            .layout
+            .to_address([0, feature])
             .expect("valid feature-panel coordinate");
         let physical_tokens = self.physical_tokens();
-        &mut self.data[start..start + physical_tokens]
+        &mut self.data.as_mut_slice()[start..start + physical_tokens]
     }
 
-    pub fn logical_tokens(&self) -> usize { self.layout.logical_shape()[0] }
-    pub fn physical_tokens(&self) -> usize { self.layout.allocation_shape()[0] }
-    pub fn features(&self) -> usize { self.layout.logical_shape()[1] }
+    pub fn logical_tokens(&self) -> usize {
+        self.layout.logical_shape()[0]
+    }
+    pub fn physical_tokens(&self) -> usize {
+        self.layout.allocation_shape()[0]
+    }
+    pub fn features(&self) -> usize {
+        self.layout.logical_shape()[1]
+    }
 
-    pub fn read(&self) -> PanelRead<'_> { PanelRead { panel: self } }
+    pub fn read(&self) -> PanelRead<'_> {
+        PanelRead { panel: self }
+    }
 
-    pub fn sum(&mut self) -> PanelSum<'_> { PanelSum { panel: self } }
+    pub fn sum(&mut self) -> PanelSum<'_> {
+        PanelSum { panel: self }
+    }
 
     pub fn into_token_matrix(self) -> TokenMatrix {
         let [logical_tokens, features] = self.layout.logical_shape();
         let mut rows = TokenMatrix::zeros(logical_tokens, features);
         for (token, row) in rows.rows_mut().enumerate() {
             for (feature, value) in row.iter_mut().enumerate() {
-                let address = self.layout.to_address([token, feature])
+                let address = self
+                    .layout
+                    .to_address([token, feature])
                     .expect("valid feature-panel coordinate");
-                *value = self.data[address];
+                *value = self.data.as_slice()[address];
+            }
+        }
+        rows
+    }
+
+    pub fn into_token_matrix_in(self, workspace: &Rc<FloatWorkspace>) -> TokenMatrix {
+        let [logical_tokens, features] = self.layout.logical_shape();
+        let mut rows = TokenMatrix::overwrite_in(workspace, logical_tokens, features);
+        for (token, row) in rows.rows_mut().enumerate() {
+            for (feature, value) in row.iter_mut().enumerate() {
+                let address = self
+                    .layout
+                    .to_address([token, feature])
+                    .expect("valid feature-panel coordinate");
+                *value = self.data.as_slice()[address];
             }
         }
         rows
@@ -181,9 +663,15 @@ impl<'a> PanelRead<'a> {
         self.panel.feature(feature)
     }
 
-    pub fn logical_tokens(self) -> usize { self.panel.logical_tokens() }
-    pub fn physical_tokens(self) -> usize { self.panel.physical_tokens() }
-    pub fn features(self) -> usize { self.panel.features() }
+    pub fn logical_tokens(self) -> usize {
+        self.panel.logical_tokens()
+    }
+    pub fn physical_tokens(self) -> usize {
+        self.panel.physical_tokens()
+    }
+    pub fn features(self) -> usize {
+        self.panel.features()
+    }
 }
 
 impl<'a> PanelSum<'a> {
@@ -191,9 +679,19 @@ impl<'a> PanelSum<'a> {
         PanelSum { panel: self.panel }
     }
 
-    pub fn logical_tokens(&self) -> usize { self.panel.logical_tokens() }
-    pub fn physical_tokens(&self) -> usize { self.panel.physical_tokens() }
-    pub fn features(&self) -> usize { self.panel.features() }
+    pub fn logical_tokens(&self) -> usize {
+        self.panel.logical_tokens()
+    }
+    pub fn physical_tokens(&self) -> usize {
+        self.panel.physical_tokens()
+    }
+    pub fn features(&self) -> usize {
+        self.panel.features()
+    }
+
+    pub(crate) fn feature_mut(&mut self, feature: usize) -> &mut [f32] {
+        self.panel.feature_mut(feature)
+    }
 
     pub fn add_scaled(&mut self, feature: usize, scale: f32, source: &[f32]) {
         panel_axpy(scale, source, self.panel.feature_mut(feature));
@@ -245,7 +743,10 @@ pub fn panel_dot(left: &[f32], right: &[f32]) -> f32 {
         return result;
     }
     #[cfg(not(target_arch = "aarch64"))]
-    left.iter().zip(right).map(|(left, right)| left * right).sum()
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| left * right)
+        .sum()
 }
 
 impl HeadPanel {
@@ -431,20 +932,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_replays_peak_live_plan_without_aliasing() {
+        let workspace = FloatWorkspace::new();
+        workspace.begin(41);
+        let first = FloatBuffer::zeros_in(&workspace, 3);
+        let second = FloatBuffer::zeros_in(&workspace, 7);
+        assert!(matches!(first, FloatBuffer::Owned { .. }));
+        assert!(matches!(second, FloatBuffer::Owned { .. }));
+        drop((first, second));
+        workspace.finish();
+        assert_eq!(workspace.planned_elements(41), Some(10));
+        assert_eq!(workspace.peak_live_elements(41), Some(10));
+
+        workspace.begin(41);
+        let mut three = FloatBuffer::zeros_in(&workspace, 3);
+        let mut seven = FloatBuffer::zeros_in(&workspace, 7);
+        assert!(matches!(seven, FloatBuffer::Arena(_)));
+        seven.as_mut_slice().fill(7.0);
+        three.as_mut_slice().fill(3.0);
+        assert_eq!(seven.as_slice(), &[7.0; 7]);
+        assert_eq!(three.as_slice(), &[3.0; 3]);
+        drop((three, seven));
+        workspace.finish();
+    }
+
+    #[test]
+    fn workspace_bump_capacity_is_the_sum_of_requests() {
+        let workspace = FloatWorkspace::new();
+        workspace.begin(73);
+        drop(FloatBuffer::zeros_in(&workspace, 11));
+        drop(FloatBuffer::zeros_in(&workspace, 11));
+        workspace.finish();
+        assert_eq!(workspace.peak_live_elements(73), Some(11));
+        assert_eq!(workspace.planned_elements(73), Some(22));
+
+        workspace.begin(73);
+        drop(FloatBuffer::zeros_in(&workspace, 11));
+        drop(FloatBuffer::zeros_in(&workspace, 11));
+        workspace.finish();
+    }
+
+    #[test]
+    #[should_panic(expected = "allocation order or size changed")]
+    fn workspace_rejects_a_replay_whose_request_shape_changed() {
+        let workspace = FloatWorkspace::new();
+        workspace.begin(9);
+        drop(FloatBuffer::zeros_in(&workspace, 4));
+        workspace.finish();
+        workspace.begin(9);
+        drop(FloatBuffer::zeros_in(&workspace, 5));
+    }
+
+    #[test]
     fn sgemm_transpose_combinations_match_hand_products() {
         let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
         let mut nn = [0.0; 4];
-        sgemm(Transpose::No, Transpose::No, 2, 2, 3, 1.0, &a, &b, 0.0, &mut nn);
+        sgemm(
+            Transpose::No,
+            Transpose::No,
+            2,
+            2,
+            3,
+            1.0,
+            &a,
+            &b,
+            0.0,
+            &mut nn,
+        );
         assert_eq!(nn, [58.0, 64.0, 139.0, 154.0]);
 
         let mut nt = [0.0; 4];
-        sgemm(Transpose::No, Transpose::Yes, 2, 2, 3, 1.0, &a, &b, 0.0, &mut nt);
+        sgemm(
+            Transpose::No,
+            Transpose::Yes,
+            2,
+            2,
+            3,
+            1.0,
+            &a,
+            &b,
+            0.0,
+            &mut nt,
+        );
         assert_eq!(nt, [50.0, 68.0, 122.0, 167.0]);
 
         let left = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0];
         let mut tn = [1.0; 4];
-        sgemm(Transpose::Yes, Transpose::No, 2, 2, 3, 1.0, &left, &b, 2.0, &mut tn);
+        sgemm(
+            Transpose::Yes,
+            Transpose::No,
+            2,
+            2,
+            3,
+            1.0,
+            &left,
+            &b,
+            2.0,
+            &mut tn,
+        );
         assert_eq!(tn, [60.0, 66.0, 141.0, 156.0]);
     }
 
@@ -474,8 +1060,14 @@ mod tests {
         assert_eq!(panel.logical_tokens(), 3);
         assert_eq!(panel.physical_tokens(), 16);
         assert_eq!(&panel.read().feature(0)[..3], &[1.0, 2.0, 3.0]);
-        assert!(panel.read().feature(0)[3..].iter().all(|value| *value == 0.0));
-        assert!(panel.into_token_matrix().rows().zip(rows.rows()).all(|(a, b)| a == b));
+        assert!(panel.read().feature(0)[3..]
+            .iter()
+            .all(|value| *value == 0.0));
+        assert!(panel
+            .into_token_matrix()
+            .rows()
+            .zip(rows.rows())
+            .all(|(a, b)| a == b));
     }
 
     #[test]

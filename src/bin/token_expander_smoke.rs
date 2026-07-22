@@ -1,4 +1,4 @@
-use sparse_cml::rng::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
+use sparsest_ninja_model_trainer::rng::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
 
 type Incoming = Vec<Vec<Vec<usize>>>;
 
@@ -19,9 +19,14 @@ fn matching(
         let mut destination: Vec<usize> = (0..tokens).collect();
         shuffle(&mut destination, rng);
         let mut source_for_target = vec![0usize; tokens];
-        for source in 0..tokens { source_for_target[destination[source]] = source; }
-        if allow_overlap || source_for_target.iter().enumerate()
-            .all(|(target, source)| !used_sources[target].contains(source))
+        for source in 0..tokens {
+            source_for_target[destination[source]] = source;
+        }
+        if allow_overlap
+            || source_for_target
+                .iter()
+                .enumerate()
+                .all(|(target, source)| !used_sources[target].contains(source))
         {
             return source_for_target;
         }
@@ -39,7 +44,9 @@ fn expander_support(
     for layer in &mut result {
         for _ in 0..path_covers {
             let source_for_target = matching(tokens, layer, allow_overlap, rng);
-            for target in 0..tokens { layer[target].push(source_for_target[target]); }
+            for target in 0..tokens {
+                layer[target].push(source_for_target[target]);
+            }
         }
         for sources in layer {
             sources.sort_unstable();
@@ -50,28 +57,39 @@ fn expander_support(
 }
 
 fn local_support(layers: usize, tokens: usize, radius: usize) -> Incoming {
-    (0..layers).map(|_| {
-        (0..tokens).map(|target| {
-            let first = target.saturating_sub(radius);
-            let end = (target + radius + 1).min(tokens);
-            (first..end).collect()
-        }).collect()
-    }).collect()
+    (0..layers)
+        .map(|_| {
+            (0..tokens)
+                .map(|target| {
+                    let first = target.saturating_sub(radius);
+                    let end = (target + radius + 1).min(tokens);
+                    (first..end).collect()
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn support_union(left: &Incoming, right: &Incoming) -> Incoming {
     assert_eq!(left.len(), right.len());
-    left.iter().zip(right).map(|(left_layer, right_layer)| {
-        assert_eq!(left_layer.len(), right_layer.len());
-        left_layer.iter().zip(right_layer).map(|(left_sources, right_sources)| {
-            let mut sources = Vec::with_capacity(left_sources.len() + right_sources.len());
-            sources.extend(left_sources);
-            sources.extend(right_sources);
-            sources.sort_unstable();
-            sources.dedup();
-            sources
-        }).collect()
-    }).collect()
+    left.iter()
+        .zip(right)
+        .map(|(left_layer, right_layer)| {
+            assert_eq!(left_layer.len(), right_layer.len());
+            left_layer
+                .iter()
+                .zip(right_layer)
+                .map(|(left_sources, right_sources)| {
+                    let mut sources = Vec::with_capacity(left_sources.len() + right_sources.len());
+                    sources.extend(left_sources);
+                    sources.extend(right_sources);
+                    sources.sort_unstable();
+                    sources.dedup();
+                    sources
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn set_bit(words: &mut [u64], index: usize) {
@@ -81,27 +99,40 @@ fn set_bit(words: &mut [u64], index: usize) {
 fn report(name: &str, support: &Incoming, tokens: usize) {
     let word_count = tokens.div_ceil(64);
     let mut receptive = vec![vec![0u64; word_count]; tokens];
-    for (token, set) in receptive.iter_mut().enumerate() { set_bit(set, token); }
-    println!("TOKEN_RECEPTIVE pattern={name} depth=0 min=1 mean=1.000 max=1 coverage_mean={:.9}",
-        1.0 / tokens as f64);
+    for (token, set) in receptive.iter_mut().enumerate() {
+        set_bit(set, token);
+    }
+    println!(
+        "TOKEN_RECEPTIVE pattern={name} depth=0 min=1 mean=1.000 max=1 coverage_mean={:.9}",
+        1.0 / tokens as f64
+    );
     let mut total_edges = 0usize;
     for (depth, layer) in support.iter().enumerate() {
         let mut next = vec![vec![0u64; word_count]; tokens];
         for (target, sources) in layer.iter().enumerate() {
             total_edges += sources.len();
             for &source in sources {
-                for word in 0..word_count { next[target][word] |= receptive[source][word]; }
+                for word in 0..word_count {
+                    next[target][word] |= receptive[source][word];
+                }
             }
         }
         receptive = next;
-        let counts: Vec<usize> = receptive.iter().map(|set| {
-            set.iter().map(|word| word.count_ones() as usize).sum()
-        }).collect();
+        let counts: Vec<usize> = receptive
+            .iter()
+            .map(|set| set.iter().map(|word| word.count_ones() as usize).sum())
+            .collect();
         let min = *counts.iter().min().unwrap();
         let max = *counts.iter().max().unwrap();
         let mean = counts.iter().sum::<usize>() as f64 / tokens as f64;
-        println!("TOKEN_RECEPTIVE pattern={name} depth={} min={} mean={:.3} max={} coverage_mean={:.9}",
-            depth + 1, min, mean, max, mean / tokens as f64);
+        println!(
+            "TOKEN_RECEPTIVE pattern={name} depth={} min={} mean={:.3} max={} coverage_mean={:.9}",
+            depth + 1,
+            min,
+            mean,
+            max,
+            mean / tokens as f64
+        );
     }
     let dense_edges = support.len() * tokens * tokens;
     println!("TOKEN_SUPPORT pattern={name} layers={} tokens={} score_edges={} dense_edges={} dense_fraction={:.9} dense_reduction={:.3}",
@@ -113,26 +144,35 @@ fn report(name: &str, support: &Incoming, tokens: usize) {
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     let integer = |name: &str, default: usize| {
-        arguments.windows(2).find(|pair| pair[0] == name)
+        arguments
+            .windows(2)
+            .find(|pair| pair[0] == name)
             .map(|pair| pair[1].parse().expect("invalid integer argument"))
             .unwrap_or(default)
     };
     let tokens = integer("--tokens", 257);
     let layers = integer("--layers", 8);
-    let path_covers = arguments.windows(2)
+    let path_covers = arguments
+        .windows(2)
         .find(|pair| pair[0] == "--path-covers")
         .or_else(|| arguments.windows(2).find(|pair| pair[0] == "--families"))
         .map(|pair| pair[1].parse().expect("invalid path-cover count"))
         .unwrap_or(4usize);
     let local_radius = integer("--local-radius", 4);
-    let allow_overlap = arguments.iter().any(|argument| argument == "--allow-overlap");
+    let allow_overlap = arguments
+        .iter()
+        .any(|argument| argument == "--allow-overlap");
     assert!(tokens > 1 && layers > 0 && path_covers > 0 && path_covers <= tokens);
-    let supplied_seed = arguments.windows(2).find(|pair| pair[0] == "--seed")
+    let supplied_seed = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--seed")
         .map(|pair| ExperimentSeed::from_hex(&pair[1]).expect("invalid --seed value"));
     let (root, seed_origin) = match supplied_seed {
         Some(root) => (root, "recorded-reuse"),
-        None => (ExperimentSeed::from_system_entropy()
-            .expect("operating system CSPRNG unavailable"), "system-csprng"),
+        None => (
+            ExperimentSeed::from_system_entropy().expect("operating system CSPRNG unavailable"),
+            "system-csprng",
+        ),
     };
     let mut rng = root.stream::<TokenAttentionTopology>(0);
     let expander = expander_support(layers, tokens, path_covers, allow_overlap, &mut rng);
@@ -155,7 +195,12 @@ mod tests {
     fn edge_disjoint_path_covers_supply_strict_degree_per_target() {
         let root = ExperimentSeed::from_u64(0x70ce_5eed);
         let support = expander_support(
-            3, 17, 4, false, &mut root.stream::<TokenAttentionTopology>(0));
+            3,
+            17,
+            4,
+            false,
+            &mut root.stream::<TokenAttentionTopology>(0),
+        );
         for layer in support {
             assert!(layer.iter().all(|sources| sources.len() == 4));
             let edge_count: usize = layer.iter().map(Vec::len).sum();

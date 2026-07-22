@@ -1,5 +1,5 @@
 [package]
-name = "sparse_cml"
+name = "sparsest_ninja_model_trainer"
 version = "0.1.0"
 edition = "2021"
 authors = ["Carter Schonwald <carter@cstheory.net>"]
@@ -8,6 +8,7 @@ authors = ["Carter Schonwald <carter@cstheory.net>"]
 approx-chol = { path = "vendor/approx-chol" }
 getrandom = "0.4"
 memmap2 = "0.9"
+minicbor = { version = "2.2.3", default-features = false, features = ["alloc"] }
 numerical-layout = { path = "crates/numerical-layout" }
 rand_chacha = { version = "0.9", default-features = false }
 tracy-client = { version = "=0.18.4", optional = true, default-features = false, features = [

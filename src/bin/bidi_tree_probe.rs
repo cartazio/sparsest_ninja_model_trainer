@@ -1,4 +1,4 @@
-use sparse_cml::bidi_tree::{
+use sparsest_ninja_model_trainer::bidi_tree::{
     train_probe, ExperimentSeed, Mechanism, ProbeConfig, ProbeTask, PARAM_NAMES,
 };
 
@@ -30,8 +30,7 @@ fn main() {
     let (seed, seed_origin) = match supplied_seed {
         Some(seed) => (seed, "recorded-reuse"),
         None => (
-            ExperimentSeed::from_system_entropy()
-                .expect("operating system CSPRNG unavailable"),
+            ExperimentSeed::from_system_entropy().expect("operating system CSPRNG unavailable"),
             "system-csprng",
         ),
     };

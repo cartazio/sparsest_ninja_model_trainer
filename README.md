@@ -1,4 +1,4 @@
-# sparse_cml Nightroad
+# Sparsest Ninja Model Trainer — formerly sparse_cml Nightroad
 
 Bare-metal Rust experiments for decoder language models whose linear operators are never
 materialized densely. Each projection is `W = U V^T + S`, where `S` is mutable scalar CSR
