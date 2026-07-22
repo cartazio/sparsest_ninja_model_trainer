@@ -101,6 +101,14 @@ def parse_run_metadata(path: pathlib.Path) -> dict[str, int | float | str | bool
                     metadata["corpus_index"] = match.group(1)
                     name = pathlib.Path(match.group(1)).name
                     metadata["corpus"] = name.removesuffix(".bin.spans.tsv")
+            elif line.startswith("# training sampler rolling-book"):
+                match = re.search(r"\bstride=(\d+) overlap=(\d+) boundary=(\S+)", line)
+                if match:
+                    metadata.update({
+                        "sample_stride": int(match.group(1)),
+                        "sample_overlap": int(match.group(2)),
+                        "sample_boundary": match.group(3),
+                    })
     if "degree" in metadata and "seq_len" in metadata:
         metadata["attention_density_pct"] = (
             100.0 * int(metadata["degree"]) / int(metadata["seq_len"])
@@ -237,10 +245,18 @@ def load_corpus_catalog(index_text: object) -> CorpusCatalog | None:
                 document_id = record.get("document_id")
                 if not isinstance(document_id, str):
                     continue
-                label = record.get("title") or record.get("name") or record.get("member")
+                label = (
+                    record.get("title") or record.get("subject")
+                    or record.get("name") or record.get("member")
+                )
                 if not label:
                     label = record.get("url") or record.get("dataset") or document_id[:12]
-                labels[document_id] = {"document": str(label), "source": str(label)}
+                source_label = record.get("channel") or record.get("dataset") or label
+                labels[document_id] = {"document": str(label), "source": str(source_label)}
+                for field in ("author", "channel", "date", "subject"):
+                    value = record.get(field)
+                    if value:
+                        labels[document_id][field] = str(value)
                 member, archive = record.get("member"), record.get("archive")
                 match = re.search(r"(?:^|/)pg(\d+)\.txt$", member) if isinstance(member, str) else None
                 if match and isinstance(archive, str):
@@ -471,7 +487,7 @@ async function update(){
   try { const response=await fetch('/data',{cache:'no-store'}), payload=await response.json(), rows=payload.rows,meta=payload.meta||{};
     const age=payload.mtime_ns==null?null:Math.max(0,Math.floor((Date.now()-payload.mtime_ns/1e6)/1000));
     document.getElementById('status').textContent=rows.length?(age==null?'metrics loaded':`log changed ${age}s ago`):'waiting for metrics';
-    document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
+    document.getElementById('identity').textContent=[meta.arch&&meta.arm&&`${meta.arch}/${meta.arm}`,meta.attention_flavor,meta.projection_impl&&`${meta.projection_impl.toLowerCase()} projection`,meta.objective&&`objective ${meta.objective}`,meta.seq_len&&`T=${meta.seq_len}`,meta.sample_stride&&`rolling stride=${meta.sample_stride} overlap=${meta.sample_overlap}`,meta.d_model&&`d=${meta.d_model}`,meta.layers&&`${meta.layers} layers`,meta.heads&&`${meta.heads} heads`,meta.corpus,meta.code&&`code ${meta.code}`,meta.run_seed&&`root ${meta.run_seed}`].filter(Boolean).join(' · ');
     if(rows.length){const r=rows[rows.length-1], first=rows[0], dt=r.wall_s-first.wall_s, ds=r.step-first.step,lastVal=[...rows].reverse().find(x=>x.val!=null),lastSample=[...rows].reverse().find(x=>x.samples?.length),exact=rows.some(x=>x.task_exact);
       document.getElementById('step').textContent=r.step;
       document.getElementById('task').textContent=fmt(r.task);
@@ -622,7 +638,8 @@ def self_test() -> None:
             "objective=final-next-byte projection_impl Panel born 0.99731% -> target 0.99731% density "
             "(1000003 live / 100270080 ambient)\n"
             "# attention support layers=17 row_degree=10..10 column_degree=10..10\n"
-            "# corpus spans train_docs=2504 index=data/pulpsf_gutenberg.bin.spans.tsv\n",
+            "# corpus spans train_docs=2504 index=data/pulpsf_gutenberg.bin.spans.tsv\n"
+            "# training sampler rolling-book stride=64 overlap=193 boundary=uniform-random-book-start\n",
             encoding="utf-8",
         )
         metadata = parse_run_metadata(path)
@@ -637,6 +654,7 @@ def self_test() -> None:
         assert metadata["corpus"] == "pulpsf_gutenberg"
         assert metadata["row_degree_min"] == metadata["column_degree_max"] == 10
         assert metadata["corpus_index"] == "data/pulpsf_gutenberg.bin.spans.tsv"
+        assert metadata["sample_stride"] == 64 and metadata["sample_overlap"] == 193
 
         archive = pathlib.Path(directory) / "books.zip"
         with zipfile.ZipFile(archive, "w") as target:
@@ -656,6 +674,25 @@ def self_test() -> None:
         assert catalog.resolve(110) == {
             "document_id": "doc-1", "document": "A Better Name", "document_offset": 10,
             "source": "books/pg42.txt", "gutenberg_id": "42", "author": "Alice Example",
+        }
+
+        thread_spans = pathlib.Path(directory) / "threads.bin.spans.tsv"
+        thread_spans.write_text("# header\ntrain\t200\t300\tdoc-2\n", encoding="utf-8")
+        thread_spans.with_name("threads.bin.sources.jsonl").write_text(
+            json.dumps({
+                "document_id": "doc-2", "subject": "Type classes and fractions",
+                "author": "Alice Example", "channel": "comp.lang.functional",
+                "date": "1997/12/24",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        thread_catalog = load_corpus_catalog(str(thread_spans))
+        assert thread_catalog is not None
+        assert thread_catalog.resolve(211) == {
+            "document_id": "doc-2", "document": "Type classes and fractions",
+            "document_offset": 11, "source": "comp.lang.functional",
+            "subject": "Type classes and fractions", "author": "Alice Example",
+            "channel": "comp.lang.functional", "date": "1997/12/24",
         }
         assert catalog.resolve(200) is None
     print("live_curves self-test: PASS")
