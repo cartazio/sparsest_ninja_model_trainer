@@ -342,7 +342,7 @@ PAGE = r"""
     <div class="explain-grid">
       <p><b>Vertical axis.</b> Loss is −ln(probability assigned to the correct next byte). A loss of 3 nats means about 5% probability for the correct byte.</p>
       <p><b>Nats versus bits.</b> exp(loss) is perplexity, an “equally likely choices” equivalent. 3 nats ≈ 20.1 choices; 3 bits = 8 choices; 8 choices = ln(8) ≈ 2.079 nats.</p>
-      <p><b>Blue.</b> Actual training measurements, each averaged over 5 optimizer steps. Units: nats/byte.</p>
+      <p><b>Blue.</b> Actual training measurements. Instrumented logs show every optimizer update; older logs show report-window averages. Units: nats/byte.</p>
       <p><b>Orange diamonds.</b> Actual held-out measurements, each averaged over the same 8 fixed unseen bytes. Units: nats/byte. Dashed segments are visual guides, not intermediate samples.</p>
       <p><b>Green.</b> Running minimum of the observed held-out values. It records best-so-far arrival and never substitutes for the orange trajectory.</p>
       <p><b>Horizontal axis.</b> Optimizer step. Lower loss is better; held-out loss matters most for comparing model flavors.</p>
@@ -467,16 +467,24 @@ window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach
 
 def handler_for(
     log_path: pathlib.Path, wall_offset_s: float = 0.0,
+    history_logs: tuple[pathlib.Path, ...] = (),
 ) -> type[BaseHTTPRequestHandler]:
     catalog = load_corpus_catalog(parse_run_metadata(log_path).get("corpus_index"))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib protocol name
             if self.path.split("?", 1)[0] == "/data":
-                rows = parse_metrics(log_path)
+                by_step: dict[int, dict[str, object]] = {}
+                for segment, offset in (
+                    *((history, 0.0) for history in history_logs),
+                    (log_path, wall_offset_s),
+                ):
+                    for row in parse_metrics(segment):
+                        if row["wall_s"] is not None:
+                            row["wall_total_s"] = float(row["wall_s"]) + offset
+                        by_step[int(row["step"])] = row
+                rows = [by_step[step] for step in sorted(by_step)]
                 for row in rows:
-                    if row["wall_s"] is not None:
-                        row["wall_total_s"] = float(row["wall_s"]) + wall_offset_s
                     if catalog is not None:
                         for sample in row.get("samples", []):
                             resolved = catalog.resolve(int(sample["global_start"]))
@@ -487,7 +495,10 @@ def handler_for(
                 body = json.dumps({
                     "rows": rows,
                     "meta": metadata,
-                    "mtime_ns": log_path.stat().st_mtime_ns if log_path.exists() else None,
+                    "mtime_ns": max(
+                        (path.stat().st_mtime_ns for path in (*history_logs, log_path) if path.exists()),
+                        default=None,
+                    ),
                 }, separators=(",", ":")).encode()
                 content_type = "application/json"
             elif self.path.split("?", 1)[0] == "/":
@@ -593,6 +604,10 @@ def main() -> None:
         "--wall-offset", type=float, default=0.0,
         help="seconds completed before this resumed log segment",
     )
+    parser.add_argument(
+        "--history-log", action="append", type=pathlib.Path, default=[],
+        help="earlier zero-based wall-time segment; repeat in chronological order",
+    )
     parser.add_argument("--open", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -602,7 +617,10 @@ def main() -> None:
     if args.log is None:
         parser.error("log is required unless --self-test is used")
     server = ThreadingHTTPServer(
-        (args.host, args.port), handler_for(args.log.resolve(), args.wall_offset)
+        (args.host, args.port), handler_for(
+            args.log.resolve(), args.wall_offset,
+            tuple(path.resolve() for path in args.history_log),
+        )
     )
     url = f"http://{args.host}:{server.server_port}/"
     print(f"NightRoad live curves: {url} <- {args.log.resolve()}", flush=True)
