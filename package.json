@@ -1,0 +1,11 @@
+{
+  "name": "nightroad-science-dashboard",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local visualization support for NightRoad experiments",
+  "author": "Carter Schonwald",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "echarts": "6.1.0"
+  }
+}

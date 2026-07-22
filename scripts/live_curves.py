@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --script
-"""Serve a live, dependency-free dashboard from a NightRoad console log."""
+"""Serve a live NightRoad dashboard from a console log."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ FIELDS = (
     "step", "task", "val", "density_pct", "lambda", "ratio_set",
     "nursery_pct", "young_pct", "tenured_pct", "wall_s",
 )
+ECHARTS_JS = pathlib.Path(__file__).resolve().parents[1] / "node_modules/echarts/dist/echarts.min.js"
 
 
 def parse_run_metadata(path: pathlib.Path) -> dict[str, int | float | str | bool]:
@@ -152,6 +153,9 @@ def parse_metrics(path: pathlib.Path) -> list[dict[str, object]]:
             try:
                 parsed_row: dict[str, int | float | None] = {"step": int(values[0])}
                 for field, text in zip(FIELDS[1:], values[1:]):
+                    if text == "NA":
+                        parsed_row[field] = None
+                        continue
                     value = float(text)
                     parsed_row[field] = value if math.isfinite(value) else None
             except ValueError:
@@ -297,6 +301,7 @@ PAGE = r"""
   .subtitle { margin: 3px 0 8px; opacity: .62; font-size: 11px; }
   .chart { position: relative; border: 1px solid color-mix(in srgb, CanvasText 12%, transparent); border-radius: 9px; padding: 4px; }
   canvas { width: 100%; height: 360px; display: block; touch-action: none; }
+  #loss { width:100%; height:420px; }
   .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; margin: 8px 0; }
   .key::before { content: ""; display: inline-block; width: 12px; height: 3px; margin: 0 6px 2px 0; background: var(--c); }
   .plot-tools { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:7px 0; font-size:11px; }
@@ -307,6 +312,9 @@ PAGE = r"""
   .tooltip b { font-size: 12px; }
   .tooltip .row { display:flex; justify-content:space-between; gap:16px; }
   .tooltip .row.active { margin: 1px -5px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, CanvasText 8%, transparent); font-weight: 650; }
+  .echarts-tip { max-width:min(520px,calc(100vw - 24px)); padding:9px 11px !important; border-radius:7px !important; font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace !important; }
+  .echarts-tip b { font-size:12px; }
+  .echarts-tip .row { display:flex; justify-content:space-between; gap:18px; }
   .tip-label { display:flex; align-items:center; gap:7px; }
   .tip-mark { display:inline-block; flex:0 0 auto; width:13px; height:3px; background:var(--c); }
   .tip-mark.dot { width:7px; height:7px; border-radius:50%; }
@@ -323,8 +331,10 @@ PAGE = r"""
   .explain-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:8px 18px; margin-top:8px; }
   .explain-grid p { margin:0; }
   #topologySection[hidden] { display:none; }
+  #returnLive { margin-left:auto; }
+  #returnLive:disabled { opacity:.35; cursor:default; }
   #topology { height: 180px; }
-  @media (max-width: 650px) { canvas { height: 300px; } main { padding-top:16px; } }
+  @media (max-width: 650px) { canvas,#loss { height: 300px; } main { padding-top:16px; } }
 </style>
 <main>
 <header><h1>NightRoad live curves</h1><span id="status">waiting for metrics</span></header>
@@ -352,9 +362,14 @@ PAGE = r"""
       <p><b>Horizontal axis.</b> Optimizer step. Lower loss is better; held-out loss matters most for comparing model flavors.</p>
     </div>
   </details>
-  <div class="legend"><span id="trainLegend" class="key" style="--c:#4f8cff">training loss measurements</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span><span class="key" style="--c:#41a66a">held-out running minimum</span></div>
-  <div class="plot-tools"><span>horizontal axis:</span><button id="wallAxis" class="active" type="button">wall time · primary</button><button id="stepAxis" type="button">optimizer step · diagnostic</button></div>
-  <div class="chart"><canvas id="loss" aria-label="Training and validation loss chart"></canvas></div>
+  <div class="legend"><span id="trainLegend" class="key" style="--c:#4f8cff">training loss measurements</span><span class="key" style="--c:#293f72">training 31-update mean</span><span class="key" style="--c:#9b6dd6">training record birth/death staircase</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span><span class="key" style="--c:#41a66a">held-out running minimum</span></div>
+  <div class="plot-tools"><span>horizontal axis:</span><button id="wallAxis" class="active" type="button">wall time · primary</button><button id="stepAxis" type="button">optimizer step · diagnostic</button><span>bottom handles = time · right handles = loss range</span><button id="returnLive" type="button" disabled>return to live</button></div>
+  <div class="chart"><div id="loss" role="img" aria-label="Training and validation loss chart with an interactive overview navigator"></div></div>
+</section>
+<section>
+  <h2>Training-loss lifecycle</h2>
+  <div class="subtitle">exact update losses; 31-update rolling statistics; each new record is born when it replaces the previous incumbent</div>
+  <div id="trainingFacts" class="facts"></div>
 </section>
 <section>
   <h2>Held-out trajectory statistics</h2>
@@ -379,15 +394,42 @@ PAGE = r"""
 </section>
 <div id="tooltip" class="tooltip" role="status"></div>
 </main>
+<script src="/echarts.min.js"></script>
 <script>
-const colors = {task:'#4f8cff', val:'#ef7d57', val_min:'#41a66a', nursery_pct:'#b276e8', young_pct:'#d9a441', tenured_pct:'#d85c8d'};
+const colors = {task:'#4f8cff', task_mean:'#293f72', task_min:'#9b6dd6', val:'#ef7d57', val_min:'#41a66a', nursery_pct:'#b276e8', young_pct:'#d9a441', tenured_pct:'#d85c8d'};
 const states = new WeakMap(), tooltip=document.getElementById('tooltip');
-let xMode='wall',updating=false;
+let xMode='wall',updating=false,allChartRows=[],zoomLive=true,zoomWidth=180,yZoomStart=0,yZoomEnd=100,applyingZoom=false,renderedLastStep=null,lossChartReady=false;
+const lossElement=document.getElementById('loss'),lossChart=echarts.init(lossElement,null,{renderer:'canvas'});
 function niceStep(span,target=5){const raw=span/target,p=10**Math.floor(Math.log10(raw)),n=raw/p;return (n<=1?1:n<=2?2:n<=5?5:10)*p;}
 function fmt(v,n=4){return v==null?'—':Number(v).toFixed(n)}
 function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function quantile(values,p){if(!values.length)return null;const xs=[...values].sort((a,b)=>a-b),h=(xs.length-1)*p,lo=Math.floor(h),hi=Math.ceil(h);return xs[lo]*(hi-h)+xs[hi]*(h-lo);}
-function withRunningMinimum(rows){let best=null;return rows.map(row=>{if(row.val!=null)best=best==null?row.val:Math.min(best,row.val);return {...row,val_min:best};});}
+function quantile(values,p){if(!values.length)return null;const xs=[...values].sort((a,b)=>a-b),h=(xs.length-1)*p,lo=Math.floor(h),hi=Math.ceil(h);if(lo===hi)return xs[lo];return xs[lo]*(hi-h)+xs[hi]*(h-lo);}
+function withLossStats(rows,windowSize=31){let valBest=null,taskBest=null,births=0;return rows.map((row,index)=>{if(row.val!=null)valBest=valBest==null?row.val:Math.min(valBest,row.val);let taskRecordBirth=false;if(row.task!=null&&(taskBest==null||row.task<taskBest)){taskBest=row.task;taskRecordBirth=true;births++;}const recent=rows.slice(Math.max(0,index-windowSize+1),index+1).map(item=>item.task).filter(value=>value!=null);return {...row,val_min:valBest,task_min:taskBest,task_record_birth:taskRecordBirth,task_record_count:births,task_roll_mean:recent.reduce((sum,value)=>sum+value,0)/recent.length,task_roll_p10:quantile(recent,.1),task_roll_median:quantile(recent,.5),task_roll_p90:quantile(recent,.9)};});}
+function wallOf(row){return row.wall_total_s??row.wall_s;}
+function point(row,index,field){return row[field]==null?null:{value:[xMode==='wall'?wallOf(row):row.step,row[field]],rowIndex:index};}
+function lossTooltip(params){
+  const task=params.find(p=>p.seriesName==='training'),any=task??params[0];if(!any)return '';
+  const row=allChartRows[any.data.rowIndex],kind=row.task_exact?'exact optimizer update':'report-window average';
+  const samples=(row.samples||[]).map((sample,index)=>`<div class="row"><span>${row.samples.length>1?`sample ${index+1} · `:''}${esc(sample.document??('global '+sample.global_start))}${sample.author?` — ${esc(sample.author)}`:''}</span><span>${sample.gutenberg_id?`Gutenberg ${esc(sample.gutenberg_id)} · `:''}${sample.document_offset==null?'':`offset ${sample.document_offset.toLocaleString()} · `}${fmt(sample.loss)} nats</span></div>`).join('');
+  return `<b>step ${row.step}</b><div class="row"><span>cumulative wall time</span><span>${fmt(wallOf(row),2)} seconds</span></div><div class="row"><span>training · ${kind}</span><span>${fmt(row.task)} nats/byte</span></div><div class="row"><span>training · 31-update mean</span><span>${fmt(row.task_roll_mean)} nats/byte</span></div><div class="row"><span>training record incumbent${row.task_record_birth?' · born here':''}</span><span>${fmt(row.task_min)} nats/byte</span></div>${samples}<div class="row"><span>held-out · fixed 8-window probe</span><span>${row.val==null?'not sampled here':fmt(row.val)+' nats/byte'}</span></div><div class="row"><span>best held-out through step</span><span>${fmt(row.val_min)} nats/byte</span></div>`;
+}
+function lossSeries(){const common={type:'line',connectNulls:false,animation:false,clip:true};return [
+    {...common,id:'training',name:'training',data:allChartRows.map((row,index)=>point(row,index,'task')),showSymbol:false,sampling:'minmax',lineStyle:{color:colors.task,width:1.2,opacity:.62},itemStyle:{color:colors.task}},
+    {...common,id:'training-mean',name:'training 31-update mean',data:allChartRows.map((row,index)=>point(row,index,'task_roll_mean')),showSymbol:false,lineStyle:{color:colors.task_mean,width:2.2},itemStyle:{color:colors.task_mean}},
+    {...common,id:'training-record',name:'training record incumbent',data:allChartRows.map((row,index)=>point(row,index,'task_min')),step:'end',showSymbol:false,lineStyle:{color:colors.task_min,width:1.5},itemStyle:{color:colors.task_min}},
+    {type:'scatter',id:'training-births',name:'training record births',data:allChartRows.map((row,index)=>row.task_record_birth?point(row,index,'task_min'):null).filter(Boolean),symbol:'circle',symbolSize:6,itemStyle:{color:colors.task_min},animation:false},
+    {...common,id:'held-out',name:'held-out',data:allChartRows.map((row,index)=>point(row,index,'val')).filter(Boolean),symbol:'diamond',symbolSize:8,showSymbol:true,lineStyle:{color:colors.val,width:1.7,type:'dashed'},itemStyle:{color:colors.val}},
+    {...common,id:'held-out-record',name:'held-out running minimum',data:allChartRows.map((row,index)=>point(row,index,'val_min')).filter(Boolean),showSymbol:false,lineStyle:{color:colors.val_min,width:1.5},itemStyle:{color:colors.val_min}},
+  ];}
+function renderLoss(reset=false){
+  if(!allChartRows.length)return;const first=xMode==='wall'?wallOf(allChartRows[0]):allChartRows[0].step,latest=xMode==='wall'?wallOf(allChartRows.at(-1)):allChartRows.at(-1).step,span=Math.max(1,latest-first),width=Math.min(span,zoomWidth),start=zoomLive?Math.max(0,100*(latest-width-first)/span):undefined;
+  const series=lossSeries();
+  if(lossChartReady&&!reset){lossChart.setOption({series},{lazyUpdate:true});renderedLastStep=allChartRows.at(-1).step;return;}
+  applyingZoom=true;
+  lossChart.setOption({animation:false,textStyle:{fontFamily:'ui-monospace, SFMono-Regular, Menlo, monospace'},grid:{left:70,right:58,top:18,bottom:78},tooltip:{trigger:'axis',axisPointer:{type:'cross',snap:true},className:'echarts-tip',confine:true,formatter:lossTooltip},xAxis:{type:'value',name:xMode==='wall'?'cumulative wall time (seconds)':'optimizer step',nameLocation:'middle',nameGap:28,axisLabel:{formatter:xMode==='wall'?'{value}s':'{value}'}},yAxis:{type:'value',name:'loss (nats/byte)',nameLocation:'middle',nameGap:48,scale:true,splitLine:{lineStyle:{opacity:.18}}},dataZoom:[{id:'x-inside',type:'inside',xAxisIndex:0,filterMode:'none',zoomOnMouseWheel:true,moveOnMouseMove:true,moveOnMouseWheel:false,start:zoomLive?start:undefined,end:zoomLive?100:undefined},{id:'x-slider',type:'slider',xAxisIndex:0,filterMode:'none',height:34,bottom:8,showDataShadow:true,realtime:true,brushSelect:true,start:zoomLive?start:undefined,end:zoomLive?100:undefined},{id:'y-slider',type:'slider',yAxisIndex:0,filterMode:'none',width:18,right:8,top:22,bottom:78,showDataShadow:false,realtime:true,start:yZoomStart,end:yZoomEnd}],series},{notMerge:true,lazyUpdate:false});
+  applyingZoom=false;lossChartReady=true;renderedLastStep=allChartRows.at(-1).step;document.getElementById('returnLive').disabled=zoomLive;
+}
+lossChart.on('datazoom',event=>{if(applyingZoom||!allChartRows.length)return;for(const zoom of (event.batch??[event])){const id=zoom.dataZoomId??event.dataZoomId??'';if(id==='y-slider'){yZoomStart=zoom.start??yZoomStart;yZoomEnd=zoom.end??yZoomEnd;continue;}if(!id.startsWith('x-'))continue;const start=zoom.start??0,end=zoom.end??100,first=xMode==='wall'?wallOf(allChartRows[0]):allChartRows[0].step,latest=xMode==='wall'?wallOf(allChartRows.at(-1)):allChartRows.at(-1).step;zoomWidth=Math.max(1,(end-start)/100*Math.max(1,latest-first));zoomLive=end>=99.5;}document.getElementById('returnLive').disabled=zoomLive;});
 function installHover(canvas){if(canvas.dataset.hover)return;canvas.dataset.hover='yes';
   canvas.addEventListener('pointermove',event=>{const state=states.get(canvas);if(!state||!state.rows.length)return;const rect=canvas.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;
     if(x<state.plot.l||x>rect.width-state.plot.r){state.hover=null;tooltip.style.display='none';render(canvas);return;}
@@ -441,12 +483,13 @@ async function update(){
       document.getElementById('attentionDensity').textContent=meta.attention_density_pct==null?'—':fmt(meta.attention_density_pct,4)+'%';
       const sample=lastSample?.samples[0],shortDoc=sample?.document?.split('/').pop();document.getElementById('sampleDoc').textContent=shortDoc??'—';document.getElementById('sampleOffset').textContent=sample?`${sample.author?`by ${sample.author} · `:''}${sample.gutenberg_id?`Gutenberg ${sample.gutenberg_id} · `:''}byte ${sample.document_offset?.toLocaleString()??'—'} · step ${lastSample.step}`:'latest training document';
       document.getElementById('rate').textContent=dt>0?fmt(ds/dt,3):'—';}
-    const chartRows=withRunningMinimum(rows),validations=rows.filter(row=>row.val!=null),values=validations.map(row=>row.val),best=validations.reduce((a,b)=>a==null||b.val<a.val?b:a,null),lastVal=validations.at(-1);
-    chart(document.getElementById('loss'),chartRows,[
-      {field:'task',alpha:.82,width:1.8,markers:true,markerSize:2.2},
-      {field:'val',width:1.7,dash:[6,5],markers:true,markerSize:5,diamond:true},
-      {field:'val_min',width:1.5,alpha:.9},
-    ],{ylabel:'loss (nats/byte)',xfield:xMode==='wall'?'wall_total_s':'step',xlabel:xMode==='wall'?'cumulative wall time (seconds)':'optimizer step'});
+    allChartRows=withLossStats(rows);if(allChartRows.at(-1)?.step!==renderedLastStep)renderLoss();const training=allChartRows.filter(row=>row.task!=null),trainingValues=training.map(row=>row.task),trainingBest=training.reduce((a,b)=>a==null||b.task<a.task?b:a,null),trainingLast=training.at(-1),incumbent=[...training].reverse().find(row=>row.task_record_birth),trainPassage=threshold=>training.find(row=>row.task<=threshold),trainFraction=threshold=>trainingValues.length?100*trainingValues.filter(value=>value<=threshold).length/trainingValues.length:null;
+    document.getElementById('trainingFacts').innerHTML=trainingValues.length?`
+      <div class="fact"><b>Minimum</b><span>${fmt(trainingBest.task)} nats/byte at step ${trainingBest.step} / ${fmt(wallOf(trainingBest),1)}s; ${trainingValues.length} exact updates</span></div>
+      <div class="fact"><b>Median and middle half</b><span>median ${fmt(quantile(trainingValues,.5))}; p10–p90 ${fmt(quantile(trainingValues,.1))}–${fmt(quantile(trainingValues,.9))} nats/byte</span></div>
+      <div class="fact"><b>First passage and residence</b><span>≤3.5: ${trainPassage(3.5)?`step ${trainPassage(3.5).step}`:'not observed'}; ≤3.0: ${trainPassage(3.0)?`step ${trainPassage(3.0).step}`:'not observed'}; ${fmt(trainFraction(3.0),1)}% ≤3.0</span></div>
+      <div class="fact"><b>Record births and deaths</b><span>${trainingLast.task_record_count} births; ${Math.max(0,trainingLast.task_record_count-1)} replaced incumbents; current record born step ${incumbent.step}, age ${trainingLast.step-incumbent.step} updates / ${fmt(wallOf(trainingLast)-wallOf(incumbent),1)}s</span></div>`:'<div class="fact"><b>Waiting</b><span>no exact training updates in this log yet</span></div>';
+    const validations=rows.filter(row=>row.val!=null),values=validations.map(row=>row.val),best=validations.reduce((a,b)=>a==null||b.val<a.val?b:a,null),lastVal=validations.at(-1);
     const passage=threshold=>validations.find(row=>row.val<=threshold),fraction=threshold=>values.length?100*values.filter(value=>value<=threshold).length/values.length:null;
     document.getElementById('trajectoryFacts').innerHTML=values.length?`
       <div class="fact"><b>Minimum</b><span>${fmt(best.val)} nats/byte at step ${best.step} / ${fmt(best.wall_total_s??best.wall_s,1)}s; ${values.length} probe evaluations</span></div>
@@ -468,10 +511,11 @@ async function update(){
   } catch(error) { document.getElementById('status').textContent=String(error); }
   finally { updating=false; }
 }
-function setAxis(mode){xMode=mode;document.getElementById('wallAxis').classList.toggle('active',mode==='wall');document.getElementById('stepAxis').classList.toggle('active',mode==='step');update();}
+function setAxis(mode){xMode=mode;zoomWidth=mode==='wall'?180:300;zoomLive=true;lossChartReady=false;document.getElementById('wallAxis').classList.toggle('active',mode==='wall');document.getElementById('stepAxis').classList.toggle('active',mode==='step');renderLoss(true);}
 document.getElementById('wallAxis').addEventListener('click',()=>setAxis('wall'));
 document.getElementById('stepAxis').addEventListener('click',()=>setAxis('step'));
-window.addEventListener('resize',()=>document.querySelectorAll('canvas').forEach(render)); update(); setInterval(update,250);
+document.getElementById('returnLive').addEventListener('click',()=>{zoomLive=true;lossChartReady=false;renderLoss(true);});
+window.addEventListener('resize',()=>{lossChart.resize();document.querySelectorAll('#topology').forEach(render);}); update(); setInterval(update,250);
 </script>
 """
 
@@ -512,6 +556,12 @@ def handler_for(
                     ),
                 }, separators=(",", ":")).encode()
                 content_type = "application/json"
+            elif self.path.split("?", 1)[0] == "/echarts.min.js":
+                if not ECHARTS_JS.exists():
+                    self.send_error(503, "run npm install to provide the local ECharts asset")
+                    return
+                body = ECHARTS_JS.read_bytes()
+                content_type = "text/javascript; charset=utf-8"
             elif self.path.split("?", 1)[0] == "/":
                 body = PAGE.encode()
                 content_type = "text/html; charset=utf-8"
@@ -547,6 +597,11 @@ def self_test() -> None:
             "lambda": 1e-3, "ratio_set": .1, "nursery_pct": 0.0,
             "young_pct": 100.0, "tenured_pct": 0.0, "wall_s": 2.5,
         }]
+        path.write_text(
+            "5\t4.2\tNA\t1.0\t1e-3\t.1\t0\t100\t0\t2.5\n",
+            encoding="utf-8",
+        )
+        assert parse_metrics(path)[0]["val"] is None
         path.write_text(
             "UPDATE\t5\t4.1000\t2.400\t110:4.1000\n"
             "5\t4.2\t3.9\t1.0\t1e-3\t.1\t0\t100\t0\t2.5\n",

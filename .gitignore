@@ -13,4 +13,5 @@
 /data/
 /.corpus-cache/
 /tmp/
+/node_modules/
 notes/*.log
