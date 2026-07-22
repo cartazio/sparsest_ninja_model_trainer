@@ -126,7 +126,11 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
     span_records = 0
     with spans_path.open(encoding="utf-8") as spans:
         header = next(spans, "").rstrip("\n")
-        if header != "# nightroad-corpus-spans-v1 split\tbody_start\tbody_end\tdocument_id":
+        valid_headers = {
+            "# nightroad-corpus-spans-v1 split\tbody_start\tbody_end\tdocument_id",
+            "# nightroad-corpus-spans-v2 split\tbody_start\tbody_end\tdocument_id\tsequence_group",
+        }
+        if header not in valid_headers:
             fail(errors, "unexpected spans header")
         for span_records, _line in enumerate(spans, 1):
             pass
