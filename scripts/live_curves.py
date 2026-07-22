@@ -221,9 +221,10 @@ def load_corpus_catalog(index_text: object) -> CorpusCatalog | None:
     candidates = [supplied]
     if not supplied.is_absolute():
         candidates.extend([pathlib.Path.cwd() / supplied, pathlib.Path(__file__).parent.parent / supplied])
-    span_path = next((candidate.resolve() for candidate in candidates if candidate.exists()), None)
-    if span_path is None:
+    span_alias = next((candidate for candidate in candidates if candidate.exists()), None)
+    if span_alias is None:
         return None
+    span_path = span_alias.resolve()
     spans = []
     with span_path.open("r", encoding="utf-8", errors="replace") as source:
         for line in source:
@@ -234,8 +235,12 @@ def load_corpus_catalog(index_text: object) -> CorpusCatalog | None:
                 spans.append((int(fields[1]), int(fields[2]), fields[3]))
     labels: dict[str, dict[str, str]] = {}
     archive_documents: dict[str, dict[str, str]] = {}
-    ledger_path = span_path.with_name(span_path.name.removesuffix(".spans.tsv") + ".sources.jsonl")
-    if ledger_path.exists():
+    ledger_paths = (
+        span_alias.with_name(span_alias.name.removesuffix(".spans.tsv") + ".sources.jsonl"),
+        span_path.with_name(span_path.name.removesuffix(".spans.tsv") + ".sources.jsonl"),
+    )
+    ledger_path = next((candidate for candidate in ledger_paths if candidate.exists()), None)
+    if ledger_path is not None:
         with ledger_path.open("r", encoding="utf-8", errors="replace") as source:
             for line in source:
                 try:
@@ -694,6 +699,13 @@ def self_test() -> None:
             "subject": "Type classes and fractions", "author": "Alice Example",
             "channel": "comp.lang.functional", "date": "1997/12/24",
         }
+        span_alias = pathlib.Path(directory) / "current.bin.spans.tsv"
+        ledger_alias = pathlib.Path(directory) / "current.bin.sources.jsonl"
+        span_alias.symlink_to(thread_spans.name)
+        ledger_alias.symlink_to(thread_spans.with_name("threads.bin.sources.jsonl").name)
+        alias_catalog = load_corpus_catalog(str(span_alias))
+        assert alias_catalog is not None
+        assert alias_catalog.resolve(211)["document"] == "Type classes and fractions"
         assert catalog.resolve(200) is None
     print("live_curves self-test: PASS")
 
