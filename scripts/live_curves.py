@@ -374,26 +374,28 @@ PAGE = r"""
   <div class="metric sample"><b id="sampleDoc">—</b><span id="sampleOffset">latest training document</span></div>
 </div>
 <section>
-  <h2>Next-byte prediction loss</h2>
-  <div class="subtitle">Every vertical value is loss in nats per byte; lower is better. Hover for exact values.</div>
+  <h2>Held-out next-byte loss</h2>
+  <div class="subtitle">Primary quality curve: the same fixed unseen probes throughout the run. Lower is better.</div>
   <details class="explainer">
     <summary>How to read this chart and its units</summary>
     <div class="explain-grid">
       <p><b>Vertical axis.</b> Loss is −ln(probability assigned to the correct next byte). A loss of 3 nats means about 5% probability for the correct byte.</p>
       <p><b>Nats versus bits.</b> exp(loss) is perplexity, an “equally likely choices” equivalent. 3 nats ≈ 20.1 choices; 3 bits = 8 choices; 8 choices = ln(8) ≈ 2.079 nats.</p>
-      <p><b>Blue.</b> Actual training measurements. Instrumented logs show every optimizer update; older logs show report-window averages. Units: nats/byte.</p>
       <p><b>Orange diamonds.</b> Actual held-out measurements, each averaged over the same 8 fixed unseen bytes. Units: nats/byte. Dashed segments are visual guides, not intermediate samples.</p>
       <p><b>Green.</b> Running minimum of the observed held-out values. It records best-so-far arrival and never substitutes for the orange trajectory.</p>
-      <p><b>Horizontal axis.</b> Optimizer step. Lower loss is better; held-out loss matters most for comparing model flavors.</p>
+      <p><b>Training loss.</b> Kept in the diagnostic chart below because it is conditional on whichever corpus window arrived at that update.</p>
+      <p><b>Horizontal axis.</b> Wall time by default, with optimizer step available as a diagnostic view.</p>
     </div>
   </details>
-  <div class="legend"><span id="trainLegend" class="key" style="--c:#4f8cff">training loss measurements</span><span class="key" style="--c:#293f72">training 31-update mean</span><span class="key" style="--c:#9b6dd6">training record birth/death staircase</span><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span><span class="key" style="--c:#41a66a">held-out running minimum</span></div>
+  <div class="legend"><span class="key" style="--c:#ef7d57">held-out loss · actual 8-byte averages</span><span class="key" style="--c:#41a66a">held-out running minimum</span></div>
   <div class="plot-tools"><span>horizontal axis:</span><button id="wallAxis" class="active" type="button">wall time · primary</button><button id="stepAxis" type="button">optimizer step · diagnostic</button><span>bottom handles = time · right handles = loss range</span><button id="returnLive" type="button" disabled>return to live</button></div>
   <div class="chart"><div id="loss" role="img" aria-label="Training and validation loss chart with an interactive overview navigator"></div></div>
 </section>
 <section>
-  <h2>Training-loss lifecycle</h2>
-  <div class="subtitle">exact update losses; 31-update rolling statistics; each new record is born when it replaces the previous incumbent</div>
+  <h2>Training-window diagnostics</h2>
+  <div class="subtitle">sample shocks, not the primary quality curve: exact update losses with 31-update rolling statistics</div>
+  <div class="legend"><span id="trainLegend" class="key" style="--c:#4f8cff">training loss measurements</span><span class="key" style="--c:#293f72">training 31-update mean</span><span class="key" style="--c:#9b6dd6">training record incumbent</span></div>
+  <div class="chart"><canvas id="training" aria-label="Training-window loss diagnostic chart"></canvas></div>
   <div id="trainingFacts" class="facts"></div>
 </section>
 <section>
@@ -433,16 +435,12 @@ function withLossStats(rows,windowSize=31){let valBest=null,taskBest=null,births
 function wallOf(row){return row.wall_total_s??row.wall_s;}
 function point(row,index,field){return row[field]==null?null:{value:[xMode==='wall'?wallOf(row):row.step,row[field]],rowIndex:index};}
 function lossTooltip(params){
-  const task=params.find(p=>p.seriesName==='training'),any=task??params[0];if(!any)return '';
+  const any=params.find(p=>p.seriesName==='held-out')??params[0];if(!any)return '';
   const row=allChartRows[any.data.rowIndex],kind=row.task_exact?'exact optimizer update':'report-window average';
   const samples=(row.samples||[]).map((sample,index)=>`<div class="row"><span>${row.samples.length>1?`sample ${index+1} · `:''}${esc(sample.document??('global '+sample.global_start))}</span><span>${sample.document_offset==null?'':`offset ${sample.document_offset.toLocaleString()} · `}${fmt(sample.loss)} nats</span></div>`).join('');
   return `<b>step ${row.step}</b><div class="row"><span>cumulative wall time</span><span>${fmt(wallOf(row),2)} seconds</span></div><div class="row"><span>training · ${kind}</span><span>${fmt(row.task)} nats/byte</span></div><div class="row"><span>training · 31-update mean</span><span>${fmt(row.task_roll_mean)} nats/byte</span></div><div class="row"><span>training record incumbent${row.task_record_birth?' · born here':''}</span><span>${fmt(row.task_min)} nats/byte</span></div>${samples}<div class="row"><span>held-out · fixed 8-window probe</span><span>${row.val==null?'not sampled here':fmt(row.val)+' nats/byte'}</span></div><div class="row"><span>best held-out through step</span><span>${fmt(row.val_min)} nats/byte</span></div>`;
 }
 function lossSeries(){const common={type:'line',connectNulls:false,animation:false,clip:true};return [
-    {...common,id:'training',name:'training',data:allChartRows.map((row,index)=>point(row,index,'task')),showSymbol:false,sampling:'minmax',lineStyle:{color:colors.task,width:1.2,opacity:.62},itemStyle:{color:colors.task}},
-    {...common,id:'training-mean',name:'training 31-update mean',data:allChartRows.map((row,index)=>point(row,index,'task_roll_mean')),showSymbol:false,lineStyle:{color:colors.task_mean,width:2.2},itemStyle:{color:colors.task_mean}},
-    {...common,id:'training-record',name:'training record incumbent',data:allChartRows.map((row,index)=>point(row,index,'task_min')),step:'end',showSymbol:false,lineStyle:{color:colors.task_min,width:1.5},itemStyle:{color:colors.task_min}},
-    {type:'scatter',id:'training-births',name:'training record births',data:allChartRows.map((row,index)=>row.task_record_birth?point(row,index,'task_min'):null).filter(Boolean),symbol:'circle',symbolSize:6,itemStyle:{color:colors.task_min},animation:false},
     {...common,id:'held-out',name:'held-out',data:allChartRows.map((row,index)=>point(row,index,'val')).filter(Boolean),symbol:'diamond',symbolSize:8,showSymbol:true,lineStyle:{color:colors.val,width:1.7,type:'dashed'},itemStyle:{color:colors.val}},
     {...common,id:'held-out-record',name:'held-out running minimum',data:allChartRows.map((row,index)=>point(row,index,'val_min')).filter(Boolean),showSymbol:false,lineStyle:{color:colors.val_min,width:1.5},itemStyle:{color:colors.val_min}},
   ];}
@@ -509,6 +507,7 @@ async function update(){
       const sample=lastSample?.samples[0],shortDoc=sample?.document?.split('/').pop();document.getElementById('sampleDoc').textContent=shortDoc??'—';document.getElementById('sampleOffset').textContent=sample?`byte ${sample.document_offset?.toLocaleString()??'—'} · step ${lastSample.step}`:'latest training subject';
       document.getElementById('rate').textContent=dt>0?fmt(ds/dt,3):'—';}
     allChartRows=withLossStats(rows);if(allChartRows.at(-1)?.step!==renderedLastStep)renderLoss();const training=allChartRows.filter(row=>row.task!=null),trainingValues=training.map(row=>row.task),trainingBest=training.reduce((a,b)=>a==null||b.task<a.task?b:a,null),trainingLast=training.at(-1),incumbent=[...training].reverse().find(row=>row.task_record_birth),trainPassage=threshold=>training.find(row=>row.task<=threshold),trainFraction=threshold=>trainingValues.length?100*trainingValues.filter(value=>value<=threshold).length/trainingValues.length:null;
+    chart(document.getElementById('training'),training,[{field:'task',alpha:.48,width:1},{field:'task_roll_mean',width:2.2},{field:'task_min',width:1.5}],{ylabel:'training loss (nats/byte)',xlabel:'optimizer step'});
     document.getElementById('trainingFacts').innerHTML=trainingValues.length?`
       <div class="fact"><b>Minimum</b><span>${fmt(trainingBest.task)} nats/byte at step ${trainingBest.step} / ${fmt(wallOf(trainingBest),1)}s; ${trainingValues.length} exact updates</span></div>
       <div class="fact"><b>Median and middle half</b><span>median ${fmt(quantile(trainingValues,.5))}; p10–p90 ${fmt(quantile(trainingValues,.1))}–${fmt(quantile(trainingValues,.9))} nats/byte</span></div>
