@@ -2061,6 +2061,55 @@ impl CorpusSpans {
     }
 }
 
+#[derive(Debug)]
+struct TrainingSampler {
+    stride: usize,
+    cursor: Option<(usize, usize)>, // (span index, next global byte offset)
+}
+
+impl TrainingSampler {
+    fn new(stride: usize, seq_len: usize) -> Self {
+        assert!(stride == 0 || stride < seq_len,
+            "--sample_stride must be 0 (independent) or less than seq_len={seq_len} for overlap");
+        Self { stride, cursor: None }
+    }
+
+    fn sample_start(&mut self, spans: &CorpusSpans, rng: &mut Rng, seq_len: usize) -> usize {
+        if self.stride == 0 {
+            return spans.sample_start(rng);
+        }
+        let (span_index, start) = self.cursor.take().unwrap_or_else(|| {
+            let bound = spans.spans.len() as u64;
+            let threshold = bound.wrapping_neg() % bound;
+            let span_index = loop {
+                let draw = rng.next_u64();
+                if draw >= threshold { break (draw % bound) as usize; }
+            };
+            (span_index, spans.spans[span_index].0)
+        });
+        let (_, span_end) = spans.spans[span_index];
+        let next = start.saturating_add(self.stride);
+        if next < span_end.saturating_sub(seq_len) {
+            self.cursor = Some((span_index, next));
+        }
+        start
+    }
+
+    fn checkpoint_state(&self) -> (u64, u64) {
+        self.cursor
+            .map(|(span, start)| (span as u64 + 1, start as u64))
+            .unwrap_or((0, 0))
+    }
+
+    fn restore_checkpoint_state(&mut self, span_plus_one: u64, start: u64) {
+        self.cursor = if span_plus_one == 0 {
+            None
+        } else {
+            Some(((span_plus_one - 1) as usize, start as usize))
+        };
+    }
+}
+
 fn corpus_window(data: &[u8], start: usize, seq_len: usize) -> (Vec<usize>, Vec<usize>) {
     let toks = (0..seq_len).map(|i| data[start + i] as usize).collect();
     let tgts = (0..seq_len).map(|i| data[start + i + 1] as usize).collect();
@@ -2328,8 +2377,18 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
              train_spans.spans.len(), train_spans.total_starts,
              val_spans.spans.len(), val_spans.total_starts,
              if span_path.is_empty() { "legacy-95/5" } else { &span_path });
-    let win = |pos: &mut Rng, spans: &CorpusSpans| -> (usize, Vec<usize>, Vec<usize>) {
-        let s = spans.sample_start(pos);
+    let sample_stride = gi("--sample_stride", 0).max(0) as usize;
+    let mut train_sampler = TrainingSampler::new(sample_stride, t);
+    let sample_overlap = if sample_stride == 0 { 0 } else { t - sample_stride };
+    println!("# training sampler {}",
+        if sample_stride == 0 {
+            "independent uniform windows".to_string()
+        } else {
+            format!("rolling-book stride={sample_stride} overlap={sample_overlap} boundary=uniform-random-book-start")
+        });
+    let win = |sampler: &mut TrainingSampler, pos: &mut Rng, spans: &CorpusSpans|
+        -> (usize, Vec<usize>, Vec<usize>) {
+        let s = sampler.sample_start(spans, pos, t);
         let (toks, tgts) = corpus_window(data, s, t);
         (s, toks, tgts)
     };
@@ -2354,7 +2413,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         {
             let _ = writeln!(f, "code={}", env!("CODE_VERSION"));
             let _ = writeln!(f, "run_seed={seed}\ninit_seed={init_seed}\n\
-                dynamics_seed={dynamics_seed}\nelectrical_seed={electrical_root_seed}");
+                dynamics_seed={dynamics_seed}\nelectrical_seed={electrical_root_seed}\n\
+                sample_stride={sample_stride}\nsample_overlap={sample_overlap}");
         } }
     let mut quit_requested = false;
     let ckpt_every = gi("--ckpt_every", 200).max(0) as usize;
@@ -2363,7 +2423,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
 
     // ---- finite-difference gradient check (skipped on resume) ----
     if !resume && gi("--grad_check", if gemma4 { 0 } else { 1 }) != 0 {
-    let (_s0, tk, tg) = win(&mut pos, &train_spans);
+    let saved_pos = pos.state();
+    let (_s0, tk, tg) = win(&mut train_sampler, &mut pos, &train_spans);
+    pos = Rng::from_state(saved_pos);
+    train_sampler.cursor = None;
     m.zero_grad();
     let l0 = m.loss_and_grad(&tk, &tg, true);
     let eps = 1e-3f32;
@@ -2412,7 +2475,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 m.load_ckpt(&mut r).expect("model ckpt");
                 use crate::ckpt::rsc;
                 let first = rsc(&mut r);
-                let ckpt_code = if first == 0xC0DE_5161_C0DE_5161u64 {
+                let checkpoint_has_sampler = first == 0xC0DE_5162_C0DE_5162u64;
+                let ckpt_code = if first == 0xC0DE_5161_C0DE_5161u64 || checkpoint_has_sampler {
                     let n = rsc(&mut r) as usize;
                     let mut b = vec![0u8; n];
                     use std::io::Read as _; r.read_exact(&mut b).map_err(|e| e.to_string()).expect("ckpt code str");
@@ -2429,6 +2493,13 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 }
                 pos = Rng::from_state(rsc(&mut r));
                 rng = Rng::from_state(rsc(&mut r));
+                if checkpoint_has_sampler {
+                    let span_plus_one = rsc(&mut r);
+                    let next_start = rsc(&mut r);
+                    train_sampler.restore_checkpoint_state(span_plus_one, next_start);
+                } else if sample_stride > 0 {
+                    panic!("rolling sampler cannot resume a checkpoint without sampler cursor state");
+                }
                 let mut f4 = [0f32; 4];
                 for x in f4.iter_mut() { *x = f32::from_bits(rsc(&mut r) as u32); }
                 ctrl.ckpt_restore((f4[0], f4[1], f4[2], f4[3]));
@@ -2461,7 +2532,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
         let mut l = 0.0f32;
         let mut step_samples = Vec::with_capacity(batch);
         for _ in 0..batch {
-            let (ws, tk, tg) = win(&mut pos, &train_spans);
+            let (ws, tk, tg) = win(&mut train_sampler, &mut pos, &train_spans);
             trace.record(ws);
             m.mb_snapshot();
             let sample_loss = m.loss_and_grad(&tk, &tg, true);
@@ -2691,7 +2762,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 // provenance: sentinel + length-prefixed code version string. The
                 // sentinel lets the loader distinguish this from legacy (step-first)
                 // loop-state layouts unambiguously — a step count can never collide.
-                crate::ckpt::wsc(&mut wtr, 0xC0DE_5161_C0DE_5161u64);
+                crate::ckpt::wsc(&mut wtr, 0xC0DE_5162_C0DE_5162u64);
                 let cv = env!("CODE_VERSION").as_bytes();
                 crate::ckpt::wsc(&mut wtr, cv.len() as u64);
                 use std::io::Write as _; wtr.write_all(cv).unwrap();
@@ -2699,6 +2770,9 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
                 wsc(&mut wtr, step as u64);
                 wsc(&mut wtr, pos.state());
                 wsc(&mut wtr, rng.state());
+                let sampler_state = train_sampler.checkpoint_state();
+                wsc(&mut wtr, sampler_state.0);
+                wsc(&mut wtr, sampler_state.1);
                 let cs = ctrl.ckpt_state();
                 for x in [cs.0, cs.1, cs.2, cs.3, installed_ratio_set] {
                     wsc(&mut wtr, x.to_bits() as u64);
@@ -2712,10 +2786,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
             let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
             std::fs::rename(&tmp, &ckpt_path).unwrap();
             let _ = std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
+                "step={}\ncode={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
                  corpus_sha256={}\nwall_s={:.1}\n",
                 step, env!("CODE_VERSION"), arm, seed, init_seed, data_seed, dynamics_seed,
-                electrical_root_seed, m.cfg.d_model, m.cfg.n_layer,
+                electrical_root_seed, sample_stride, sample_overlap, m.cfg.d_model, m.cfg.n_layer,
                 m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
                 m.cfg.attention_impl, corpus_sha, t0.elapsed().as_secs_f32()));
         }
@@ -2759,6 +2833,50 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_sampler_overlaps_without_crossing_document_boundary() {
+        let spans = CorpusSpans::from_ranges([(10, 35), (50, 75)], 9, 100).unwrap();
+        let mut sampler = TrainingSampler::new(4, 9);
+        sampler.cursor = Some((0, 10));
+        let mut rng = Rng::new(0x5011);
+        let starts: Vec<usize> = (0..4)
+            .map(|_| sampler.sample_start(&spans, &mut rng, 9))
+            .collect();
+        assert_eq!(starts, [10, 14, 18, 22]);
+        assert_eq!(9 - (starts[1] - starts[0]), 5);
+        assert_eq!(sampler.cursor, None, "the next stride would cross the first span");
+        let next_book = sampler.sample_start(&spans, &mut rng, 9);
+        assert!(next_book == 10 || next_book == 50,
+            "a boundary must restart at a uniformly selected document start");
+
+        for _ in 0..100 {
+            let start = sampler.sample_start(&spans, &mut rng, 9);
+            assert!(spans.spans.iter().any(|&(lo, hi)| lo <= start && start + 9 < hi),
+                "window at {start} crossed a document boundary");
+        }
+    }
+
+    #[test]
+    fn rolling_sampler_replays_and_restores_its_cursor() {
+        let spans = CorpusSpans::from_ranges([(0, 41), (60, 101)], 9, 120).unwrap();
+        let mut a = TrainingSampler::new(4, 9);
+        let mut b = TrainingSampler::new(4, 9);
+        let mut rng_a = Rng::new(0xA11CE);
+        let mut rng_b = Rng::new(0xA11CE);
+        let starts_a: Vec<usize> = (0..40)
+            .map(|_| a.sample_start(&spans, &mut rng_a, 9))
+            .collect();
+        let starts_b: Vec<usize> = (0..40)
+            .map(|_| b.sample_start(&spans, &mut rng_b, 9))
+            .collect();
+        assert_eq!(starts_a, starts_b);
+
+        let state = a.checkpoint_state();
+        let mut restored = TrainingSampler::new(4, 9);
+        restored.restore_checkpoint_state(state.0, state.1);
+        assert_eq!(restored.cursor, a.cursor);
+    }
 
     #[test]
     fn grouped_query_hand_adjoint_matches_finite_difference() {
