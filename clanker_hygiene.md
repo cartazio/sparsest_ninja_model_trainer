@@ -154,6 +154,22 @@ and are intentionally mutually exclusive.
 - `notes/`: stamped measurements and handoffs.
 - `docs/`: architecture, lineage, scientific reports, and maps.
 
+### Corpus catalog portability debt
+
+The live dashboard currently resolves human book titles and authors for the
+PulpSF corpus by reopening the local source ZIP named in the corpus ledger and
+joining its `pulp_meta.json` records to `pgNNN.txt` members. This is acceptable
+for Carter's local runs, and much better than presenting storage filenames as
+document names, but it is deliberately a debt instrument rather than a portable
+artifact contract.
+
+Repayment: corpus construction must emit a self-contained catalog sidecar keyed
+by `document_id`, carrying at least title, primary author, stable upstream ID,
+and source label. Run bundles and dashboards should consume that sidecar and
+must not require the original iCloud/archive path. Until then, missing local
+metadata must degrade visibly to a provenance ID; it must never fabricate a
+title from body text or silently imply portability.
+
 ## Experimental evidence protocol
 
 Every result intended as evidence should record:
