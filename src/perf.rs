@@ -4,6 +4,7 @@
 //! or unsupported counter remains explicitly unavailable in the report; it is never replaced
 //! by a timer and mislabeled as a hardware event.
 
+#[cfg(target_os = "linux")]
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ struct PerfEventAttr {
     bp_type: u32,
 }
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn syscall(number: isize, ...) -> isize;
     fn ioctl(fd: i32, request: usize, ...) -> i32;
@@ -204,6 +206,7 @@ impl Counter {
         }
     }
     fn start(&mut self) {
+        #[cfg(target_os = "linux")]
         if let Some(fd) = self.fd {
             unsafe {
                 ioctl(fd, IOC_RESET, 0usize);
@@ -212,6 +215,7 @@ impl Counter {
         }
     }
     fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
         if let Some(fd) = self.fd {
             unsafe {
                 ioctl(fd, IOC_DISABLE, 0usize);
@@ -229,6 +233,7 @@ impl Counter {
 
 impl Drop for Counter {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
         if let Some(fd) = self.fd {
             unsafe {
                 close(fd);

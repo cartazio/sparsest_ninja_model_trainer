@@ -21,7 +21,9 @@
 //!   import socket; s=socket.socket(socket.AF_UNIX); s.connect(p)
 //!   s.sendall(b's'); print(s.recv(64))
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +34,13 @@ pub enum Cmd {
 }
 
 pub struct Ctl {
+    #[cfg(unix)]
     listener: UnixListener,
     pub path: String,
 }
 
 impl Ctl {
+    #[cfg(unix)]
     pub fn try_bind(path: &str) -> std::io::Result<Ctl> {
         use std::os::unix::fs::FileTypeExt;
         match std::fs::symlink_metadata(path) {
@@ -61,6 +65,13 @@ impl Ctl {
     /// Bind (unlinking any stale socket). Returns None (with a warning) rather than
     /// panicking: the control plane is an observer and must never kill a run.
     pub fn bind(path: &str) -> Option<Ctl> {
+        #[cfg(not(unix))]
+        {
+            println!("# ctl: Unix sockets are unavailable; control plane disabled");
+            let _ = path;
+            return None;
+        }
+        #[cfg(unix)]
         match Ctl::try_bind(path) {
             Ok(ctl) => {
                 println!("# ctl: listening on {path}");
@@ -75,6 +86,7 @@ impl Ctl {
 
     /// Poll pending connections; execute `reply` for each decoded command so the
     /// caller can answer after acting. Never blocks.
+    #[cfg(unix)]
     pub fn poll(&self, mut on_cmd: impl FnMut(Cmd) -> String) {
         loop {
             match self.listener.accept() {
@@ -96,6 +108,9 @@ impl Ctl {
             }
         }
     }
+
+    #[cfg(not(unix))]
+    pub fn poll(&self, _on_cmd: impl FnMut(Cmd) -> String) {}
 }
 
 #[inline]
@@ -110,6 +125,7 @@ pub fn decode_command(byte: u8) -> Option<Cmd> {
 
 impl Drop for Ctl {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -170,7 +186,9 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
 
     #[test]
@@ -182,6 +200,7 @@ mod tests {
         assert_eq!(decode_command(b'x'), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_never_deletes_a_non_socket_path() {
         let path = std::env::temp_dir().join(format!(
@@ -198,6 +217,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn ctl_snapshot_roundtrip_and_trace_flush() {
         let root = std::env::temp_dir();

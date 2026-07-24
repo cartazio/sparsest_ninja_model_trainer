@@ -950,6 +950,103 @@ pub struct StaticPagedAttentionWorkspace {
     values: Vec<f32>,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn horizontal_max_16_avx2(values: *const f32) -> f32 {
+    use std::arch::x86_64::*;
+    let maxima = _mm256_max_ps(_mm256_loadu_ps(values), _mm256_loadu_ps(values.add(8)));
+    let mut reduced = _mm_max_ps(
+        _mm256_castps256_ps128(maxima),
+        _mm256_extractf128_ps(maxima, 1),
+    );
+    reduced = _mm_max_ps(reduced, _mm_movehl_ps(reduced, reduced));
+    reduced = _mm_max_ss(reduced, _mm_shuffle_ps(reduced, reduced, 0x55));
+    _mm_cvtss_f32(reduced)
+}
+
+#[inline]
+fn horizontal_max_16(values: &[f32]) -> f32 {
+    assert_eq!(values.len(), 16);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { horizontal_max_16_avx2(values.as_ptr()) };
+    }
+    values.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let valid = _mm256_cmp_ps(value, _mm256_set1_ps(f32::NEG_INFINITY), _CMP_GT_OQ);
+    let value = _mm256_max_ps(value, _mm256_set1_ps(-88.376_26));
+    let value = _mm256_min_ps(value, _mm256_set1_ps(88.376_26));
+
+    let scaled = _mm256_fmadd_ps(
+        value,
+        _mm256_set1_ps(std::f32::consts::LOG2_E),
+        _mm256_set1_ps(0.5),
+    );
+    let exponent = _mm256_cvttps_epi32(scaled);
+    let exponent_float = _mm256_cvtepi32_ps(exponent);
+    let correction = _mm256_and_ps(
+        _mm256_cmp_ps(exponent_float, scaled, _CMP_GT_OQ),
+        _mm256_set1_ps(1.0),
+    );
+    let exponent_float = _mm256_sub_ps(exponent_float, correction);
+    let exponent = _mm256_cvttps_epi32(exponent_float);
+
+    let reduced = _mm256_fnmadd_ps(exponent_float, _mm256_set1_ps(0.693_359_4), value);
+    let reduced = _mm256_fnmadd_ps(exponent_float, _mm256_set1_ps(-2.121_944_4e-4), reduced);
+    let square = _mm256_mul_ps(reduced, reduced);
+
+    let mut polynomial = _mm256_set1_ps(1.987_569_1e-4);
+    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(1.398_2e-3));
+    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(8.333_452e-3));
+    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(4.166_579_6e-2));
+    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(1.666_666_6e-1));
+    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(5.000_000_1e-1));
+    polynomial = _mm256_fmadd_ps(polynomial, square, reduced);
+    polynomial = _mm256_add_ps(polynomial, _mm256_set1_ps(1.0));
+
+    let power_of_two = _mm256_slli_epi32(_mm256_add_epi32(exponent, _mm256_set1_epi32(127)), 23);
+    _mm256_and_ps(
+        _mm256_mul_ps(polynomial, _mm256_castsi256_ps(power_of_two)),
+        valid,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn normalize_exp_sum_16_avx2(values: *mut f32, maximum: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let maximum = _mm256_set1_ps(maximum);
+    let low = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(values), maximum));
+    let high = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(values.add(8)), maximum));
+    _mm256_storeu_ps(values, low);
+    _mm256_storeu_ps(values.add(8), high);
+    let sum = _mm256_add_ps(low, high);
+    let mut reduced = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    reduced = _mm_hadd_ps(reduced, reduced);
+    reduced = _mm_hadd_ps(reduced, reduced);
+    _mm_cvtss_f32(reduced)
+}
+
+#[inline]
+fn normalize_exp_sum_16(values: &mut [f32], maximum: f32) -> f32 {
+    assert_eq!(values.len(), 16);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return unsafe { normalize_exp_sum_16_avx2(values.as_mut_ptr(), maximum) };
+    }
+    let mut sum = 0.0;
+    for value in values {
+        *value = (*value - maximum).exp();
+        sum += *value;
+    }
+    sum
+}
+
 impl StaticPagedAttentionWorkspace {
     pub fn new(query_capacity: usize, page_capacity: usize, lanes: usize) -> Self {
         assert!(query_capacity > 0 && page_capacity > 0 && lanes > 0);
@@ -1027,16 +1124,17 @@ fn accumulate_segment<const PAGE: usize>(
             workspace
                 .score_weights
                 .with_tile_mut(tile_query, source, |tile| {
-                    let row = &mut tile[local_query * 16..local_query * 16 + source_count];
-                    for (local_source, score) in row.iter_mut().enumerate() {
-                        if full_rectangle
-                            || attends(target, source_start + source + local_source, sinks, window)
-                        {
-                            segment_maxima[query] = segment_maxima[query].max(*score);
-                        } else {
-                            *score = f32::NEG_INFINITY;
+                    let row = &mut tile[local_query * 16..local_query * 16 + 16];
+                    if !full_rectangle {
+                        for (local_source, score) in row[..source_count].iter_mut().enumerate() {
+                            if !attends(target, source_start + source + local_source, sinks, window)
+                            {
+                                *score = f32::NEG_INFINITY;
+                            }
                         }
                     }
+                    row[source_count..].fill(f32::NEG_INFINITY);
+                    segment_maxima[query] = segment_maxima[query].max(horizontal_max_16(row));
                 });
         }
         if !segment_maxima[query].is_finite() {
@@ -1044,18 +1142,11 @@ fn accumulate_segment<const PAGE: usize>(
         }
         any = true;
         for source in (0..sources.next_multiple_of(16)).step_by(16) {
-            let source_count = (sources - source.min(sources)).min(16);
             workspace
                 .score_weights
                 .with_tile_mut(tile_query, source, |tile| {
-                    for score in &mut tile[local_query * 16..local_query * 16 + source_count] {
-                        if score.is_finite() {
-                            *score = (*score - segment_maxima[query]).exp();
-                            segment_sums[query] += *score;
-                        } else {
-                            *score = 0.0;
-                        }
-                    }
+                    let row = &mut tile[local_query * 16..local_query * 16 + 16];
+                    segment_sums[query] += normalize_exp_sum_16(row, segment_maxima[query]);
                 });
         }
     }
