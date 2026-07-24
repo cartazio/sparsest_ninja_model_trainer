@@ -1,4 +1,4 @@
-//! Zero-box action algebra corresponding to Orange's `Random` carrier.
+//! Zero-box sampling action algebra corresponding to Orange's `Random` carrier.
 
 /// State with a meaningful, engine-defined split operation.
 ///

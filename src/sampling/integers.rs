@@ -1,13 +1,11 @@
+//! Integer sampling combinators and shared bounded-word policy.
+
 use super::{Action, SplitState};
 
 /// Sample the closed interval `[min(lo, hi), max(lo, hi)]`.
 ///
 /// As in Orange, a singleton interval is pure and consumes no random action.
-pub fn sample_word_range<S, W>(
-    word: &mut W,
-    state: S,
-    (lo, hi): (u64, u64),
-) -> (u64, S)
+pub fn sample_word_range<S, W>(word: &mut W, state: S, (lo, hi): (u64, u64)) -> (u64, S)
 where
     S: SplitState,
     W: Action<S, Output = u64>,
@@ -64,7 +62,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distribution::FnAction;
+    use crate::sampling::FnAction;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct BinaryState(u64);

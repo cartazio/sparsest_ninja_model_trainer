@@ -6,7 +6,7 @@
 
 use crate::dense_kernels::{FloatBuffer, FloatWorkspace, TokenMatrix};
 use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel};
-use crate::rng::Rng;
+use crate::sampling::Rng;
 use numerical_layout::{Dense, Layout};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,7 +306,7 @@ struct AttentionProbeSpec {
     head: Option<usize>,
     query: Option<usize>,
     reconstruction_budgets: Vec<usize>,
-    control_seed: Option<crate::rng::ExperimentSeed>,
+    control_seed: Option<crate::sampling::ExperimentSeed>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -521,7 +521,7 @@ impl Model {
                         cfg.seq_len,
                         degree,
                         switches_per_edge,
-                        crate::rng::ExperimentSeed::from_u64(seed),
+                        crate::sampling::ExperimentSeed::from_u64(seed),
                         bi as u64,
                     );
                     crate::attention_support::add_local_radius(&mut support.incoming, local_radius);
@@ -570,7 +570,7 @@ impl Model {
         head: Option<usize>,
         query: Option<usize>,
         reconstruction_budgets: Vec<usize>,
-        control_seed: Option<crate::rng::ExperimentSeed>,
+        control_seed: Option<crate::sampling::ExperimentSeed>,
     ) {
         if let Some(layer) = layer {
             assert!(
@@ -1146,7 +1146,7 @@ impl Model {
                                 .wrapping_mul(nh as u64)
                                 .wrapping_add(head as u64);
                             let mut random = control_seed
-                                .stream::<crate::rng::domain::AttentionProbeControl>(
+                                .stream::<crate::sampling::domain::AttentionProbeControl>(
                                     logical_object,
                                 );
                             for &budget in &probe.reconstruction_budgets {
@@ -3351,10 +3351,10 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
         let control_seed = reconstruction.then(|| {
             let replay = gs("--attention_probe_control_seed", "");
             if replay.is_empty() {
-                crate::rng::ExperimentSeed::from_system_entropy()
+                crate::sampling::ExperimentSeed::from_system_entropy()
                     .expect("system entropy for attention reconstruction control")
             } else {
-                crate::rng::ExperimentSeed::from_hex(&replay)
+                crate::sampling::ExperimentSeed::from_hex(&replay)
                     .unwrap_or_else(|error| panic!("invalid attention control seed: {error}"))
             }
         });
@@ -3810,7 +3810,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
                 // dimensions must not perturb the collector/training RNG when their quota
                 // admits no coordinates; otherwise sampler ablations are confounded.
                 let electrical_seed = electrical_root_seed ^ (step as u64).rotate_left(29);
-                let mut electrical_rng = crate::rng::Rng::new(electrical_seed);
+                let mut electrical_rng = crate::sampling::Rng::new(electrical_seed);
                 match m.install_g8_path_admissions(g8_tile, g8_paths,
                     g8_resistance_dims, g8_leverage_tiles, g8_bridge_tiles, g8_quiet_tiles,
                     g8_conductance_span,

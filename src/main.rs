@@ -32,12 +32,12 @@ mod sparse;
 mod tiled;
 mod transformer;
 
-pub use sparsest_ninja_model_trainer::{attention_support, budget, electrical, keccak, perf, rng};
+pub use sparsest_ninja_model_trainer::{attention_support, budget, electrical, keccak, perf, sampling};
 
 use ckpt::{read_header, read_string, rf32, rsc, wf32, write_header, write_string, wsc, KIND_MLP};
 use layer::{embed_gather, relu, relu_bwd, Layer};
 use memmap2::{Mmap, MmapOptions};
-use rng::Rng;
+use sampling::Rng;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::time::Instant;

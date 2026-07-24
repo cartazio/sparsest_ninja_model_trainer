@@ -449,7 +449,7 @@ mod tests {
     #[ignore] // run explicitly: cargo test --release bench_tile -- --ignored --nocapture
     fn bench_tile_kernel_program_shape() {
         use super::*;
-        use crate::rng::Rng;
+        use crate::sampling::Rng;
         // Program shape: one attn matrix's live budget as tiles.
         // 512x512 grid = 64x64 tiles; 3745 live scalars ~= 58 tiles of 64.
         let (rows, cols, ntile) = (512usize, 512usize, 58usize);
@@ -507,7 +507,7 @@ mod tests {
     #[ignore] // run explicitly: cargo test --release bench_tile_backward -- --ignored --nocapture
     fn bench_tile_backward_program_shape() {
         use super::*;
-        use crate::rng::Rng;
+        use crate::sampling::Rng;
 
         let (rows, cols, ntile) = (512usize, 512usize, 58usize);
         let mut rng = Rng::new(29);
@@ -558,7 +558,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::rng::Rng;
+    use crate::sampling::Rng;
 
     fn dense_from(m: &TiledMat, rows: usize, cols: usize) -> Vec<f32> {
         let mut d = vec![0.0f32; rows * cols];

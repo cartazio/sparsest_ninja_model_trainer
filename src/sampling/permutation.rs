@@ -1,3 +1,5 @@
+//! Permutation sampling combinators.
+
 use super::{sample_word_range, Action, SplitState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +38,8 @@ where
         });
     }
     for (source, target) in targets.iter_mut().enumerate() {
-        let (sample, residual) = sample_word_range(
-            word,
-            state,
-            (source as u64, u64::from(size - 1)),
-        );
+        let (sample, residual) =
+            sample_word_range(word, state, (source as u64, u64::from(size - 1)));
         *target = sample as u32;
         state = residual;
     }
@@ -85,7 +84,7 @@ pub fn apply_permutation_plan<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distribution::FnAction;
+    use crate::sampling::FnAction;
 
     #[derive(Clone, Copy)]
     struct State(u64);

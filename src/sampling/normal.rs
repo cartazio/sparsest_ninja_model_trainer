@@ -1,3 +1,5 @@
+//! Normal-distribution sampling combinators.
+
 use super::{Action, SplitState};
 
 /// Orange's one-output Marsaglia polar recipe.
@@ -40,14 +42,17 @@ where
         // `signed <- return ...` is the final pure bind in the Orange source.
         let (_, continuation) = state.split();
         let signed = if positive { 1.0 } else { -1.0 };
-        return (signed * x * (-2.0 * squared.ln()).sqrt() / radius, continuation);
+        return (
+            signed * x * (-2.0 * squared.ln()).sqrt() / radius,
+            continuation,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distribution::FnAction;
+    use crate::sampling::FnAction;
 
     #[derive(Clone, Copy)]
     struct State(u64);

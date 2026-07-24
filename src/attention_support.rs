@@ -1,6 +1,6 @@
 //! Exact regular token-attention supports built as colored path covers.
 
-use crate::rng::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
+use crate::sampling::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
 
 #[derive(Clone, Debug)]
 pub struct RegularSupport {

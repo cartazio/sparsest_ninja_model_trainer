@@ -141,9 +141,11 @@ global buffer caches.
 ### Persistence, randomness, and hashing
 
 - `src/ckpt.rs`: checkpoint schema, kind tags, and primitive serialization.
-- `src/rng.rs`: deterministic PRNG state used after an experiment seed has been
-  chosen. A PRNG does not justify choosing literal or sequential experimental
-  seeds.
+- `src/sampling/`: distribution combinators, typed streams, and the public
+  sampling API.
+- `src/sampling/rng/`: deterministic PRNG engines used after an experiment seed
+  has been chosen. A PRNG does not justify choosing literal or sequential
+  experimental seeds.
 - `src/keccak.rs`: local Keccak implementation and reference tests.
 
 Checkpoint changes must preserve schema/version reasoning, optimizer arrays,
@@ -345,6 +347,7 @@ src/model/
 src/sparse/
 src/kernels/
 src/math/
+src/sampling/
 src/storage/
 src/observability/
 src/bin/

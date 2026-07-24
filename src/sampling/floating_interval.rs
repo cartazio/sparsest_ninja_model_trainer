@@ -1,3 +1,5 @@
+//! Floating-interval sampling combinators.
+
 use super::{Action, SplitState};
 
 /// Orange's fast/sloppy dyadic sampler for `[0, 1)`.
@@ -19,7 +21,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distribution::FnAction;
+    use crate::sampling::FnAction;
 
     #[derive(Clone, Copy)]
     struct State;

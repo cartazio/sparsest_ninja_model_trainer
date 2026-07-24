@@ -13,7 +13,7 @@
 use crate::ckpt::{rf32, rsc, ru32, wf32, wsc, wu32};
 use crate::keccak::keccak256;
 use crate::layout::Csr;
-use crate::rng::Rng;
+use crate::sampling::Rng;
 use std::io::{Read, Write};
 
 /// Deterministic, coordinate-stable initial-age for a born-live Young coordinate.
