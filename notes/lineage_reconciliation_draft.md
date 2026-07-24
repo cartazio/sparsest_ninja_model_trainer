@@ -4,6 +4,11 @@
 **Created:** 2026-07-24
 **Status:** DRAFT. Not final evidence. Verification status marked per claim.
 
+**Naming note:** `GOLF` = `layout_golf_rs` (2026-05-21). Deliberately NOT "G0" —
+that would collide with the G1--G8 sparse-mutation arm families, which are
+unrelated. `C0` = the 6-module `crates/numerical-layout` on main. `L1`--`L4`
+are the four lineages.
+
 ## Changelog
 - 2026-07-24: Initial. Four lineage audits, ancestry resolved, two retractions recorded.
 
@@ -30,7 +35,7 @@ wellposed/numerical (Haskell)          design authority, 3792 LOC layout/array c
    │             ├── L2 = carter/wip/spilling_rng_seeds @ dc2bc0c
    │             └── L3 = the numerical_layout_snapgit zips (v2/v3)
    ├── wellposed/numerical_rust @ 2558ecc   DEAD END
-   └── G0 = layout_golf_rs (2026-05-21, 443 LOC)  ← C0's stated parent
+   └── GOLF = layout_golf_rs (2026-05-21, 443 LOC)  ← C0's stated parent
 
 L4 = sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5
      (semantic-cells / ANF / Wirtinger + src/layer/ split; NOT a layout lineage)
@@ -45,14 +50,14 @@ renames `nextAddress`→`nextAddr` and `nextIndex`→`seek` and adds `RSlice`; C
 
 **[V] All four pkg3 patches apply cleanly to L4** — `-p2`, `-p2`, `-p2`, `-p4`, zero fuzz.
 
-**[U] Whether L2/L3's `paged.rs` descend from G0 or independently re-derived it.**
-No textual trace of G0 in either tree (`grep golf|layout_golf|PageAddr` → nothing).
+**[U] Whether L2/L3's `paged.rs` descend from GOLF or independently re-derived it.**
+No textual trace of GOLF in either tree (`grep golf|layout_golf|PageAddr` → nothing).
 
 ---
 
 ## 2. What each lineage is
 
-### G0 — layout_golf_rs, 443 LOC, one file
+### GOLF — layout_golf_rs, 443 LOC, one file
 **[V] Has all four combinators from the locality sketch**: `Nest` (:245), `Tile`
 (:225), `Page` + `PageAddr{chunk,inner}` (:291,:298), `EntryCache` + `EcAddr`
 (:360,:366). Plus `Array<L,T,R>` + `Stream` (:50,:73) and `copy_layout` (:378),
@@ -79,7 +84,7 @@ that was inlined in `TrainingSampler`.
 `transformer.rs:2486,3089,3090,3091,3805`, `rng/mod.rs:277` (last is defensible —
 SplitMix64 golden gamma). **Net: 26/34 known violations fixed.**
 **[V] `paged.rs` is the layout combinator, not PagedAttention.**
-`StaticPagedAddress{page, inner}` mirrors G0's `PageAddr{chunk, inner}`. Adds a
+`StaticPagedAddress{page, inner}` mirrors GOLF's `PageAddr{chunk, inner}`. Adds a
 heterogeneous variant `Paged<R>` over `ErasedPage<R>(Arc<dyn DynamicPage<R>>)` —
 existential on the *layout*; the address still dodges via a manifest ordinal.
 **[V] The kernel uses it as a combinator**:
@@ -92,7 +97,7 @@ makes tiling type-enforced. Score: 2 fixed, 1 partial, 5 left, 0 worse.
 
 ### L3 — the zips (pkg2 = v0.2.0, pkg3 = v0.3.0 = pkg2 + patches/ + results/)
 **[V] `numerical-layout/src` is byte-identical between pkg2 and pkg3.**
-**[V] `paged.rs` is a strict superset of G0's `Page`** on every axis except
+**[V] `paged.rs` is a strict superset of GOLF's `Page`** on every axis except
 heterogeneity, where both punt identically to `Vec<L>`.
 **[V] Repaired the `addr_as_usize` regression**: renamed `address_rank`,
 redocumented as a *count* not a buffer offset, gave it a default derived from
@@ -100,7 +105,7 @@ redocumented as a *count* not a buffer offset, gave it a default derived from
 actually runs on composites. Score: 1 fixed, 1 partial, 5 left, 1 worse (h).
 **[V] `elim.rs` is a real type-level port** of the Haskell slice GADT.
 **[V] Two genuine inventions**: `access.rs` and `leapfrog.rs` — no ancestor in
-numerical, numerical_rust, or G0.
+numerical, numerical_rust, or GOLF.
 **[V] The patches do NOT reproduce the shipped tree.** `leapfrog.rs` is absent
 from all four patches, and the shipped `layout_array.rs` carries a `View::project_from`
 bugfix the patches lack — before it, `ProjectArray::project` handed `View` the whole
@@ -180,7 +185,7 @@ the *core sequence geometry*. This is higher priority than `EntryCache` or `copy
 - **The layout laws.** **[V]** `tests/PropLayout.hs` is `layoutProperties = undefined`;
   `tests/Main.hs` runs only `unitTestShape` (`unitTestLayout` commented out). The laws
   exist as prose in three places and are mechanized nowhere. A law suite is greenfield.
-- **`copy_layout`.** Present in G0, absent from C0, L2, and L3.
+- **`copy_layout`.** Present in GOLF, absent from C0, L2, and L3.
 - **The falsification apparatus for the phase-projective design.** Its §12/§13 specify
   gauge-randomization invariance, a same-parameter real baseline, and phase ablation.
   **[V]** None implemented. 110 tests verify the arithmetic; none test whether the
