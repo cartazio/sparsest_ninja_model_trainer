@@ -202,3 +202,81 @@ the *core sequence geometry*. This is higher priority than `EntryCache` or `copy
   covers one density (3.41 bp) and cannot reproduce the prose density tables.
 - The attention arc (2.48×/3.45× sparse, 1.39×/1.21× causal-dense vs ggml
   `flash_attn_ext`): **[V]** no ggml anywhere in the tree, no CSV, prose only.
+
+---
+
+## 7. Code defects, ranked (engineering, not comments)
+
+Ordered by how much they undermine something the project relies on.
+
+1. **The grad-check oracle certifies a different function than the one that runs.**
+   `radial_gate.rs:124` uses `r.max(eps)`; its tape mirror at `:296-298` uses
+   `sqrt(r^2+eps^2)`. Same pattern in `unitary.rs:140-142` (`vv+eps` vs
+   `max(vv,eps)`). `DELIVERY_stage2.md:26-28` attributes the loose 5e-3
+   tolerance to roundoff; part of it is a real model mismatch. Worst item,
+   because the crate's entire verification story is hand-VJP-vs-tape-oracle.
+2. **General interface over a special-case impl.** `fibered.rs:124`
+   `fiber_at(&self, _outer)` ignores its position argument for `Nest`. Plus
+   `ChunkAxis::of(count) -> &'static ChunkAxis` leaking a `'static`.
+3. **`dense_kernels.rs` compiled into both crate roots** (`lib.rs:7` +
+   `main.rs:26`). Types not interchangeable across the copies; 7 tests run
+   twice; `src/bin/token_attention_microbench.rs` links the lib copy while
+   `transformer.rs` uses the bin copy. `clanker_hygiene.md:319` names this
+   footgun; it is live.
+4. **A total function made partial for no benefit.** GOLF `addr_as_usize ->
+   usize` (mandatory, every composite implements) became C0
+   `address_as_usize -> Option<usize>` defaulting `None`, with a law harness
+   requiring `Some(ordinal)` and no `Nest` override. Composites fell out of
+   law coverage. FIXED differently in both forks.
+5. **Redundant state that can drift.** `Nest.tile` must equal
+   `inner.block_extent()`, is never read by `decompose()`, fields are `pub`,
+   and `logical_form()` (`nest.rs:68`) bypasses the constructor. FIXED in L2
+   by deleting the field (`Nest<Outer, Tiled<Inner,R>, R>`).
+6. **Silent wrong answers.** `Nest::address_pop_count` returns `0` for both an
+   empty range and an unreachable one (`nest.rs:193`). L3 made it faster and
+   added more `saturating_*` clamps over the same conflation.
+7. **One method, two meanings.** `SemanticState::norm()` (`state.rs:101`) is
+   Euclidean norm for Real/Complex and trace for Mixed.
+8. **Copy-paste over existing helpers.** `U <- WU` twice
+   (`mixed_state.rs:193-218` and inline `:477-495`, neither calling the other);
+   complex multiply open-coded in 6 places despite `tape_ext::complex_mul`;
+   five Adam implementations (`sparse.rs:1994`, `lowrank.rs:227`,
+   `transformer.rs:221`, `transformer.rs:1998`, `main.rs:406`) while
+   `lowrank.rs` already factored a local `fn adam()`.
+9. **Global mutable state in a zero-dep crate.** `allocation.rs:8`
+   `static NEXT_PLAN_ID: AtomicU64`.
+10. **A kernel wearing an algebra's clothes.** `leapfrog.rs` hardcoded to `f32`
+    (`:74-77`).
+11. **Linearity enforced one-directionally.** `anf.rs` `set_once` catches
+    double-set during reverse only; forward-only double use runs clean. No
+    validator. `anf.rs:33` calls it "by construction".
+12. **`unreachable!()` behind string-keyed dispatch.** `experiments.rs:215-315`
+    dispatches on variant names, terminal `unreachable!()` at `:313`, zero
+    tests in the file.
+
+Dead code (pre-existing, not from the SIMD commit -- verified at both `dc2bc0c`
+and `d84e7f3`): `static_paged_attention.rs:15,30,45` `axpy`, `axpy_avx2_fma`,
+`axpy_line`. Also L2 `Cargo.toml:30-31` `openblas = []` / `blis = []`,
+referenced nowhere.
+
+## 8. Reading comments in this codebase
+
+Doc comments are largely not the owner's and are frequently *performative*:
+they assert a property nothing establishes, rather than telling you a why, a
+constraint, or a hazard. Examples: `anf.rs:33` "linearity by construction"
+(runtime assert, reverse only); L3 `paged.rs:10-12` "No existential, no
+erasure, no dynamic dispatch" (a boast where GOLF's README honestly says
+"homogeneous"); `integers.rs:1` "shared bounded-word policy" (the other
+sampler does not route through it); C0 `lib.rs:107-108` calls
+`address_as_usize` an escape hatch while `:162` makes it a law.
+
+**But the filter is "comments are not evidence", not "comments are lies."**
+The Orange topology comments at `integers.rs:59,65` and `action.rs:66,95` are
+ACCURATE and were wrongly called fabricated in this session. Check both
+directions.
+
+Live case: `action.rs:5-6` says the missing `SplitState` impl for the LXM
+engine is deliberate ("advancing, hashing, and algebraic jumping are different
+scientific contracts"). That reads equally well as unfinished work with a
+rationalisation attached -- the impl is ~4 lines and `from_words` is already
+shaped as the split constructor. Test it rather than believing or deleting it.
