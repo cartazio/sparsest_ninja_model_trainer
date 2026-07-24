@@ -11,6 +11,7 @@ memmap2 = "0.9"
 minicbor = { version = "2.2.3", default-features = false, features = ["alloc"] }
 numerical-layout = { path = "crates/numerical-layout" }
 rand_chacha = { version = "0.9", default-features = false }
+semantic-cells = { path = "crates/semantic-cells" }
 tracy-client = { version = "=0.18.4", optional = true, default-features = false, features = [
   "enable",
   "system-tracing",

@@ -219,11 +219,11 @@ pub const KIND_TRANSFORMER: u32 = 0x54524146; // 'TRAF'
 pub const KIND_MLP: u32 = 0x4D4C5042; // 'MLPB'
 pub const LOOP_STATE_MAGIC: u64 = 0xC0DE_5200_C0DE_5200;
 
-pub fn write_header(w: &mut impl Write, kind: u32) {
+pub fn write_header<W: Write + ?Sized>(w: &mut W, kind: u32) {
     write_header_version(w, kind, FORMAT_VERSION);
 }
 
-fn write_header_version(w: &mut impl Write, kind: u32, version: FormatVersion) {
+fn write_header_version<W: Write + ?Sized>(w: &mut W, kind: u32, version: FormatVersion) {
     w.write_all(&MAGIC).unwrap();
     for component in [version.a, version.b, version.c, version.d] {
         w.write_all(&component.to_le_bytes()).unwrap();
@@ -231,7 +231,7 @@ fn write_header_version(w: &mut impl Write, kind: u32, version: FormatVersion) {
     w.write_all(&kind.to_le_bytes()).unwrap();
 }
 
-pub fn read_header(r: &mut impl Read, expected_kind: u32) -> Result<FormatVersion, String> {
+pub fn read_header<R: Read + ?Sized>(r: &mut R, expected_kind: u32) -> Result<FormatVersion, String> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m).map_err(|e| e.to_string())?;
     if m != MAGIC {
@@ -272,12 +272,12 @@ pub fn read_header(r: &mut impl Read, expected_kind: u32) -> Result<FormatVersio
     Ok(version)
 }
 
-pub fn write_string(w: &mut impl Write, value: &str) {
+pub fn write_string<W: Write + ?Sized>(w: &mut W, value: &str) {
     wsc(w, value.len() as u64);
     w.write_all(value.as_bytes()).unwrap();
 }
 
-pub fn read_string(r: &mut impl Read, maximum_bytes: usize, label: &str) -> Result<String, String> {
+pub fn read_string<R: Read + ?Sized>(r: &mut R, maximum_bytes: usize, label: &str) -> Result<String, String> {
     let mut length = [0u8; 8];
     r.read_exact(&mut length)
         .map_err(|error| format!("{label} length: {error}"))?;
@@ -294,22 +294,22 @@ pub fn read_string(r: &mut impl Read, maximum_bytes: usize, label: &str) -> Resu
     String::from_utf8(bytes).map_err(|error| format!("{label} is not UTF-8: {error}"))
 }
 
-pub fn wsc(w: &mut impl Write, x: u64) {
+pub fn wsc<W: Write + ?Sized>(w: &mut W, x: u64) {
     w.write_all(&x.to_le_bytes()).unwrap();
 }
-pub fn rsc(r: &mut impl Read) -> u64 {
+pub fn rsc<R: Read + ?Sized>(r: &mut R) -> u64 {
     let mut b = [0u8; 8];
     r.read_exact(&mut b).unwrap();
     u64::from_le_bytes(b)
 }
 
-pub fn wf32(w: &mut impl Write, x: &[f32]) {
+pub fn wf32<W: Write + ?Sized>(w: &mut W, x: &[f32]) {
     wsc(w, x.len() as u64);
     for &v in x {
         w.write_all(&v.to_le_bytes()).unwrap();
     }
 }
-pub fn rf32(r: &mut impl Read) -> Vec<f32> {
+pub fn rf32<R: Read + ?Sized>(r: &mut R) -> Vec<f32> {
     let n = rsc(r) as usize;
     let mut v = Vec::with_capacity(n);
     let mut b = [0u8; 4];
@@ -319,13 +319,13 @@ pub fn rf32(r: &mut impl Read) -> Vec<f32> {
     }
     v
 }
-pub fn wu32(w: &mut impl Write, x: &[u32]) {
+pub fn wu32<W: Write + ?Sized>(w: &mut W, x: &[u32]) {
     wsc(w, x.len() as u64);
     for &v in x {
         w.write_all(&v.to_le_bytes()).unwrap();
     }
 }
-pub fn ru32(r: &mut impl Read) -> Vec<u32> {
+pub fn ru32<R: Read + ?Sized>(r: &mut R) -> Vec<u32> {
     let n = rsc(r) as usize;
     let mut v = Vec::with_capacity(n);
     let mut b = [0u8; 4];

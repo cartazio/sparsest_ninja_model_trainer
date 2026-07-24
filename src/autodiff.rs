@@ -52,7 +52,7 @@ impl Tape {
 /// Builds y = Sx + U(Vᵀx) on the tape, L = ⟨dy, y⟩, backprops, and compares node grads to the
 /// hand-written Layer.backward. Replaces finite differences — agreement is to float roundoff.
 pub fn check_layer(seed: u64) -> f32 {
-    use crate::layer::Layer;
+    use crate::layer::{Layer, TrainableBranch};
     use crate::rng::Rng;
     let mut rng = Rng::new(seed);
     let (rows, cols, rank) = (24u32, 16u32, 4usize);
@@ -118,4 +118,96 @@ pub fn check_layer(seed: u64) -> f32 {
     for i in 0..un.len() { cmp(gu_hand[i], g[un[i]], &mut worst); }
     for i in 0..vn.len() { cmp(gv_hand[i], g[vn[i]], &mut worst); }
     worst
+}
+
+/// Grad-check every branch of a Layer through the generic `check_trainable_branch`
+/// oracle. Verifies each linear branch (LowRank, SparseMat, and the merged Layer
+/// itself) satisfies both the linearity contract and the hand-VJP correctness
+/// against an exact reference gradient assembled from column probes.
+///
+/// This is the trait-generic sibling of [`check_layer`]. Where `check_layer`
+/// grad-checks the concrete `Layer` type via a hand-written tape mirror,
+/// `check_layer_branches` treats each branch as opaque and probes it through
+/// the `TrainableBranch` interface alone. Same guarantee (up to float
+/// roundoff), zero coupling to internal parameter shape.
+#[cfg(test)]
+pub fn check_layer_branches(seed: u64) -> crate::layer::BranchCheck {
+    use crate::layer::{check_trainable_branch, Layer};
+    use crate::rng::Rng;
+    let mut rng = Rng::new(seed);
+    let (rows, cols, rank) = (24u32, 16u32, 4usize);
+    let live = 120usize;
+    let mut lyr = Layer::new(rows, cols, live, rank, 0.3, false, &mut rng);
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_normal()).collect();
+    let dy: Vec<f32> = (0..rows).map(|_| rng.next_normal()).collect();
+
+    check_trainable_branch(&mut lyr, &x, &dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layer::{assert_branch_contract, BranchContractOpts, Layer};
+    use crate::lowrank::LowRank;
+    use crate::rng::Rng;
+    use crate::sparse::SparseMat;
+
+    #[test]
+    fn check_layer_tape_matches_hand_vjp() {
+        let worst = check_layer(0xDEADBEEF);
+        assert!(worst < 1e-4, "Layer tape mismatch: worst {}", worst);
+    }
+
+    #[test]
+    fn lowrank_passes_branch_contract() {
+        assert_branch_contract(
+            |seed| {
+                let mut rng = Rng::new(seed);
+                LowRank::new(20, 12, 3, &mut rng)
+            },
+            &BranchContractOpts {
+                linearity_tol: 5e-5,
+                adjoint_tol: 1e-4,
+                ..BranchContractOpts::default()
+            },
+        );
+    }
+
+    #[test]
+    fn sparsemat_passes_branch_contract() {
+        assert_branch_contract(
+            |seed| {
+                let mut rng = Rng::new(seed);
+                SparseMat::new_random(18, 10, 80, 0.3, &mut rng)
+            },
+            &BranchContractOpts {
+                linearity_tol: 5e-5,
+                adjoint_tol: 1e-4,
+                ..BranchContractOpts::default()
+            },
+        );
+    }
+
+    #[test]
+    fn layer_passes_branch_contract() {
+        assert_branch_contract(
+            |seed| {
+                let mut rng = Rng::new(seed);
+                Layer::new(16, 12, 40, 2, 0.3, false, &mut rng)
+            },
+            &BranchContractOpts {
+                linearity_tol: 5e-5,
+                adjoint_tol: 1e-4,
+                ..BranchContractOpts::default()
+            },
+        );
+    }
+
+    #[test]
+    fn many_seeds_all_check() {
+        for seed in 0..8u64 {
+            let worst = check_layer(seed);
+            assert!(worst < 1e-4, "check_layer seed {seed} worst {worst}");
+        }
+    }
 }

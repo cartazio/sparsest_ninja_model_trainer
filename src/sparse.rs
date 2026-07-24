@@ -1672,7 +1672,7 @@ impl SparseMat {
     }
 
     /// v6 layout: adds generation/age_checks/cold_checks after side_col.
-    pub fn save(&self, w: &mut impl Write) {
+    pub fn save<W: Write + ?Sized>(&self, w: &mut W) {
         wsc(w, self.rows as u64);
         wsc(w, self.cols as u64);
         wsc(w, self.head as u64);
@@ -1700,7 +1700,7 @@ impl SparseMat {
         assert_eq!(age32.len(), n);
         assert_eq!(cold32.len(), n);
     }
-    pub fn load_into(&mut self, r: &mut impl Read) {
+    pub fn load_into<R: Read + ?Sized>(&mut self, r: &mut R) {
         self.rows = rsc(r) as u32;
         self.cols = rsc(r) as u32;
         self.head = rsc(r) as usize;
@@ -1749,7 +1749,7 @@ impl SparseMat {
 
     /// Apply the same sparse operator to a whole physical token panel. The
     /// support remains scalar CSR; only the activation traversal is blocked.
-    pub fn forward_panel(
+    pub fn forward_panel_add(
         &self,
         input: crate::dense_kernels::PanelRead<'_>,
         mut output: crate::dense_kernels::PanelSum<'_>,
@@ -1819,7 +1819,7 @@ impl SparseMat {
         &self.grad
     }
 
-    pub fn backward(&mut self, x: &[f32], dy: &[f32], dx: &mut [f32]) {
+    pub fn backward_add(&mut self, x: &[f32], dy: &[f32], dx: &mut [f32]) {
         for r in 0..self.rows as usize {
             let d = dy[r];
             let (lo, hi) = (
@@ -1840,10 +1840,10 @@ impl SparseMat {
         }
     }
 
-    /// Panel adjoint for [`Self::forward_panel`]. Gradient reduction includes
+    /// Panel adjoint for [`Self::forward_panel_add`]. Gradient reduction includes
     /// only logical tokens because the physical edge is zero-filled. Side
     /// energy keeps the scalar trainer's exact chronological EMA recurrence.
-    pub fn backward_panel(
+    pub fn backward_panel_add(
         &mut self,
         input: crate::dense_kernels::PanelRead<'_>,
         output_adjoint: crate::dense_kernels::PanelRead<'_>,
@@ -2229,7 +2229,7 @@ mod g1_tests {
         }
         let mut scalar_input_adjoint = vec![vec![0.0; COLS]; TOKENS];
         for token in 0..TOKENS {
-            scalar.backward(
+            scalar.backward_add(
                 &input[token],
                 &output_adjoint[token],
                 &mut scalar_input_adjoint[token],
@@ -2245,7 +2245,7 @@ mod g1_tests {
         assert_eq!(input_panel.logical_tokens(), TOKENS);
         assert_eq!(input_panel.physical_tokens(), 32);
         let mut output_panel = crate::dense_kernels::FeaturePanel::zeros(ROWS, TOKENS);
-        panel.forward_panel(input_panel.read(), output_panel.sum());
+        panel.forward_panel_add(input_panel.read(), output_panel.sum());
         let panel_output = output_panel.into_token_matrix();
         let output_adjoint_matrix =
             crate::dense_kernels::TokenMatrix::from_fn(TOKENS, ROWS, |token, feature| {
@@ -2254,7 +2254,7 @@ mod g1_tests {
         let output_adjoint_panel =
             crate::dense_kernels::FeaturePanel::from_token_matrix(&output_adjoint_matrix);
         let mut input_adjoint_panel = crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
-        panel.backward_panel(
+        panel.backward_panel_add(
             input_panel.read(),
             output_adjoint_panel.read(),
             input_adjoint_panel.sum(),
@@ -3286,5 +3286,77 @@ mod g1_tests {
             head0 + 1,
             "ring must advance by exactly 1 per optimizer step"
         );
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LinearBranch / TrainableBranch impls: SparseMat as the `S` branch of the
+// Layer algebra. The sparse branch owns the per-example snapshot / accumulate
+// / finalize pattern (needed to compute both the mean gradient and the
+// contribution event `mean_b(g_b²)` used by the turnover laws).
+// -----------------------------------------------------------------------------
+
+impl crate::layer::LinearBranch for SparseMat {
+    fn rows(&self) -> usize {
+        self.rows as usize
+    }
+
+    fn cols(&self) -> usize {
+        self.cols as usize
+    }
+
+    fn forward_add(&self, x: &[f32], y_acc: &mut [f32]) {
+        SparseMat::forward_add(self, x, y_acc);
+    }
+
+    fn forward_panel_add(
+        &self,
+        x: crate::dense_kernels::PanelRead<'_>,
+        y_acc: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        SparseMat::forward_panel_add(self, x, y_acc);
+    }
+}
+
+impl crate::layer::TrainableBranch for SparseMat {
+    fn backward_add(&mut self, x: &[f32], dy: &[f32], dx_acc: &mut [f32]) {
+        SparseMat::backward_add(self, x, dy, dx_acc);
+    }
+
+    fn backward_panel_add(
+        &mut self,
+        x: crate::dense_kernels::PanelRead<'_>,
+        dy: crate::dense_kernels::PanelRead<'_>,
+        dx_acc: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        SparseMat::backward_panel_add(self, x, dy, dx_acc);
+    }
+
+    fn zero_grad(&mut self) {
+        SparseMat::zero_grad(self);
+    }
+
+    fn mb_snapshot(&mut self) {
+        SparseMat::mb_snapshot(self);
+    }
+
+    fn mb_accum(&mut self) {
+        SparseMat::mb_accum(self);
+    }
+
+    fn mb_finalize(&mut self, b: f32) {
+        SparseMat::mb_finalize(self, b);
+    }
+
+    fn adam(&mut self, lr: f32, b1: f32, b2: f32, eps: f32, t: i32) {
+        SparseMat::adam_step(self, lr, b1, b2, eps, t);
+    }
+
+    fn save(&self, w: &mut dyn std::io::Write) {
+        SparseMat::save(self, w);
+    }
+
+    fn load_into(&mut self, r: &mut dyn std::io::Read) {
+        SparseMat::load_into(self, r);
     }
 }

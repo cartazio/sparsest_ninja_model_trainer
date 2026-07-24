@@ -43,12 +43,12 @@ impl LowRank {
     pub fn gu_ref(&self) -> &[f32] { &self.gu }
     pub fn gv_ref(&self) -> &[f32] { &self.gv }
 
-    pub fn save(&self, w: &mut impl Write) {
+    pub fn save<W: Write + ?Sized>(&self, w: &mut W) {
         wf32(w, &self.u); wf32(w, &self.v);
         wf32(w, &self.um); wf32(w, &self.uv);
         wf32(w, &self.vm); wf32(w, &self.vv);
     }
-    pub fn load_into(&mut self, r: &mut impl Read) {
+    pub fn load_into<R: Read + ?Sized>(&mut self, r: &mut R) {
         self.u = rf32(r); self.v = rf32(r);
         self.um = rf32(r); self.uv = rf32(r);
         self.vm = rf32(r); self.vv = rf32(r);
@@ -124,7 +124,7 @@ impl LowRank {
 
     /// Given dy (len rows), accumulate dx (len cols) and ACCUMULATE grads for U,V
     /// (sum over sequence positions). Recomputes z = Vᵀx from x (stateless).
-    pub fn backward(&mut self, x: &[f32], dy: &[f32], dx: &mut [f32]) {
+    pub fn backward_add(&mut self, x: &[f32], dy: &[f32], dx: &mut [f32]) {
         let r = self.r;
         if r == 0 { return; }
         let mut z = vec![0.0f32; r];
@@ -158,7 +158,7 @@ impl LowRank {
     /// Panel adjoint for [`Self::forward_panel_add`]. The latent rank axis is
     /// itself represented as a feature panel, so both primal and adjoint stay
     /// in the same token-blocked address space.
-    pub fn backward_panel(
+    pub fn backward_panel_add(
         &mut self,
         input: crate::dense_kernels::PanelRead<'_>,
         output_adjoint: crate::dense_kernels::PanelRead<'_>,
@@ -268,7 +268,7 @@ mod tests {
         let mut scalar_input_adjoint = vec![vec![0.0; COLS]; TOKENS];
         for token in 0..TOKENS {
             scalar.forward_add(&input[token], &mut scalar_output[token]);
-            scalar.backward(
+            scalar.backward_add(
                 &input[token],
                 &output_adjoint[token],
                 &mut scalar_input_adjoint[token],
@@ -288,7 +288,7 @@ mod tests {
             crate::dense_kernels::FeaturePanel::from_token_matrix(&output_adjoint_matrix);
         let mut input_adjoint_panel =
             crate::dense_kernels::FeaturePanel::zeros(COLS, TOKENS);
-        panel.backward_panel(
+        panel.backward_panel_add(
             input_panel.read(),
             output_adjoint_panel.read(),
             input_adjoint_panel.sum(),
@@ -316,5 +316,78 @@ mod tests {
         for (&left, &right) in scalar.gv.iter().zip(&panel.gv) {
             assert!(close(left, right), "V adjoint: {left} vs {right}");
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LinearBranch / TrainableBranch impls: LowRank as the `U Vᵀ` branch of the
+// Layer algebra. The bodies are one-line delegations to the inherent methods
+// above, which keeps the type's own vocabulary intact while letting the branch
+// participate in generic fanout and Layer composition.
+// -----------------------------------------------------------------------------
+
+impl crate::layer::LinearBranch for LowRank {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn cols(&self) -> usize {
+        self.cols
+    }
+
+    fn forward_add(&self, x: &[f32], y_acc: &mut [f32]) {
+        LowRank::forward_add(self, x, y_acc);
+    }
+
+    fn forward_panel_add(
+        &self,
+        x: crate::dense_kernels::PanelRead<'_>,
+        y_acc: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        LowRank::forward_panel_add(self, x, y_acc);
+    }
+}
+
+impl crate::layer::TrainableBranch for LowRank {
+    fn backward_add(&mut self, x: &[f32], dy: &[f32], dx_acc: &mut [f32]) {
+        LowRank::backward_add(self, x, dy, dx_acc);
+    }
+
+    fn backward_panel_add(
+        &mut self,
+        x: crate::dense_kernels::PanelRead<'_>,
+        dy: crate::dense_kernels::PanelRead<'_>,
+        dx_acc: crate::dense_kernels::PanelSum<'_>,
+    ) {
+        LowRank::backward_panel_add(self, x, dy, dx_acc);
+    }
+
+    fn zero_grad(&mut self) {
+        LowRank::zero_grad(self);
+    }
+
+    fn mb_snapshot(&mut self) {
+        // No per-example state — LowRank accumulates directly into gu/gv.
+    }
+
+    fn mb_accum(&mut self) {
+        // No per-example squared-gradient ring for the low-rank branch.
+    }
+
+    fn mb_finalize(&mut self, b: f32) {
+        // Historical convention: scale accumulated grad by 1/B at batch end.
+        self.scale_grad(1.0 / b);
+    }
+
+    fn adam(&mut self, lr: f32, b1: f32, b2: f32, eps: f32, t: i32) {
+        LowRank::adam_step(self, lr, b1, b2, eps, t);
+    }
+
+    fn save(&self, w: &mut dyn std::io::Write) {
+        LowRank::save(self, w);
+    }
+
+    fn load_into(&mut self, r: &mut dyn std::io::Read) {
+        LowRank::load_into(self, r);
     }
 }
