@@ -54,9 +54,12 @@ fn interval_tree(probabilities: &[f32], fanout: usize) -> (f64, Vec<HaarDetail>)
         }
         debug_assert_eq!(cursor, end);
 
-        let means: Vec<f64> = ranges.iter().map(|&(child_first, child_end)| {
-            visit(probabilities, child_first, child_end, fanout, details)
-        }).collect();
+        let means: Vec<f64> = ranges
+            .iter()
+            .map(|&(child_first, child_end)| {
+                visit(probabilities, child_first, child_end, fanout, details)
+            })
+            .collect();
         let mut prefix_weight = (ranges[0].1 - ranges[0].0) as f64;
         let mut prefix_mean = means[0];
         for child in 1..children {
@@ -97,7 +100,11 @@ fn mixed_e_fanout(first: usize, end: usize, depth: usize) -> usize {
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^= value >> 31;
     let unit = value as f64 / (u64::MAX as f64 + 1.0);
-    if unit < MIXED_E_TERNARY_FRACTION { 3 } else { 2 }
+    if unit < MIXED_E_TERNARY_FRACTION {
+        3
+    } else {
+        2
+    }
 }
 
 fn weighted_ranges(
@@ -113,12 +120,14 @@ fn weighted_ranges(
         let extra = length % children;
         let extra_from = children - extra;
         let mut cursor = first;
-        return (0..children).map(|child| {
-            let child_length = base + usize::from(child >= extra_from);
-            let range = (cursor, cursor + child_length);
-            cursor += child_length;
-            range
-        }).collect();
+        return (0..children)
+            .map(|child| {
+                let child_length = base + usize::from(child >= extra_from);
+                let range = (cursor, cursor + child_length);
+                cursor += child_length;
+                range
+            })
+            .collect();
     }
 
     let mut ranges = Vec::with_capacity(children);
@@ -163,9 +172,19 @@ fn weighted_mixed_interval_tree(
         }
         let children = mixed_e_fanout(first, end, depth).min(end - first);
         let ranges = weighted_ranges(prefix_weight, first, end, children);
-        let means: Vec<f64> = ranges.iter().map(|&(child_first, child_end)| {
-            visit(probabilities, prefix_weight, child_first, child_end, depth + 1, details)
-        }).collect();
+        let means: Vec<f64> = ranges
+            .iter()
+            .map(|&(child_first, child_end)| {
+                visit(
+                    probabilities,
+                    prefix_weight,
+                    child_first,
+                    child_end,
+                    depth + 1,
+                    details,
+                )
+            })
+            .collect();
         let mut prefix_count = (ranges[0].1 - ranges[0].0) as f64;
         let mut prefix_mean = means[0];
         for child in 1..children {
@@ -187,7 +206,9 @@ fn weighted_mixed_interval_tree(
     }
 
     assert_eq!(probabilities.len(), importance.len());
-    assert!(importance.iter().all(|weight| weight.is_finite() && *weight >= 0.0));
+    assert!(importance
+        .iter()
+        .all(|weight| weight.is_finite() && *weight >= 0.0));
     let mut prefix_weight = Vec::with_capacity(importance.len() + 1);
     prefix_weight.push(0.0);
     for &weight in importance {
@@ -195,22 +216,37 @@ fn weighted_mixed_interval_tree(
     }
     let mut details = Vec::with_capacity(probabilities.len().saturating_sub(1));
     let mean = visit(
-        probabilities, &prefix_weight, 0, probabilities.len(), 0, &mut details,
+        probabilities,
+        &prefix_weight,
+        0,
+        probabilities.len(),
+        0,
+        &mut details,
     );
     debug_assert_eq!(details.len(), probabilities.len() - 1);
     (mean, details)
 }
 
 fn haar_detail_coefficients(probabilities: &[f32]) -> Vec<f64> {
-    interval_tree(probabilities, 2).1.into_iter()
-        .map(|detail| detail.coefficient).collect()
+    interval_tree(probabilities, 2)
+        .1
+        .into_iter()
+        .map(|detail| detail.coefficient)
+        .collect()
 }
 
 fn project_probability(raw: &[f64], support: usize) -> (Vec<f32>, f64) {
-    let negative_mass = raw[..support].iter().filter(|x| **x < 0.0)
-        .map(|x| -*x).sum::<f64>().max(0.0);
+    let negative_mass = raw[..support]
+        .iter()
+        .filter(|x| **x < 0.0)
+        .map(|x| -*x)
+        .sum::<f64>()
+        .max(0.0);
     let sum: f64 = raw[..support].iter().map(|x| x.max(0.0)).sum();
-    assert!(sum > 0.0, "attention reconstruction lost all nonnegative mass");
+    assert!(
+        sum > 0.0,
+        "attention reconstruction lost all nonnegative mass"
+    );
     let probabilities = raw[..support]
         .iter()
         .map(|x| (x.max(0.0) / sum) as f32)
@@ -223,7 +259,10 @@ pub fn reconstruct_interval_tree(
     budget: usize,
     fanout: usize,
 ) -> (Vec<f32>, f64) {
-    assert!(budget > 0, "attention reconstruction budget must be positive");
+    assert!(
+        budget > 0,
+        "attention reconstruction budget must be positive"
+    );
     let (mean, details) = interval_tree(probabilities, fanout);
     reconstruct_from_tree(probabilities.len(), budget, mean, &details)
 }
@@ -237,7 +276,11 @@ fn reconstruct_from_tree(
     let keep_details = budget.saturating_sub(1).min(details.len());
     let mut detail_order: Vec<usize> = (0..details.len()).collect();
     detail_order.sort_by(|&a, &b| {
-        details[b].coefficient.abs().partial_cmp(&details[a].coefficient.abs()).unwrap()
+        details[b]
+            .coefficient
+            .abs()
+            .partial_cmp(&details[a].coefficient.abs())
+            .unwrap()
             .then_with(|| a.cmp(&b))
     });
     let mut raw = vec![mean; support];
@@ -263,7 +306,10 @@ pub fn reconstruct_weighted_mixed_tree(
     budget: usize,
     importance: &[f64],
 ) -> (Vec<f32>, f64) {
-    assert!(budget > 0, "attention reconstruction budget must be positive");
+    assert!(
+        budget > 0,
+        "attention reconstruction budget must be positive"
+    );
     let (mean, details) = weighted_mixed_interval_tree(probabilities, importance);
     reconstruct_from_tree(probabilities.len(), budget, mean, &details)
 }
@@ -285,15 +331,17 @@ pub fn reconstruct_local_interval_tree(
     if local == probabilities.len() {
         return (probabilities.to_vec(), 0.0);
     }
-    assert!(budget > local,
-        "local-tree budget needs exact local values plus at least one far-field DC");
+    assert!(
+        budget > local,
+        "local-tree budget needs exact local values plus at least one far-field DC"
+    );
     let far_end = probabilities.len() - local;
     let far_mass: f64 = probabilities[..far_end].iter().map(|&x| x as f64).sum();
-    let far_normalized: Vec<f32> = probabilities[..far_end].iter()
-        .map(|&x| (x as f64 / far_mass) as f32).collect();
-    let (far, negative_mass) = reconstruct_interval_tree(
-        &far_normalized, budget - local, fanout,
-    );
+    let far_normalized: Vec<f32> = probabilities[..far_end]
+        .iter()
+        .map(|&x| (x as f64 / far_mass) as f32)
+        .collect();
+    let (far, negative_mass) = reconstruct_interval_tree(&far_normalized, budget - local, fanout);
     let mut result = Vec::with_capacity(probabilities.len());
     result.extend(far.into_iter().map(|x| (x as f64 * far_mass) as f32));
     result.extend_from_slice(&probabilities[far_end..]);
@@ -302,7 +350,10 @@ pub fn reconstruct_local_interval_tree(
 
 fn retained_support(probabilities: &[f32], indices: &[usize]) -> Vec<f32> {
     let mut result = vec![0.0f32; probabilities.len()];
-    let mass: f64 = indices.iter().map(|&index| probabilities[index] as f64).sum();
+    let mass: f64 = indices
+        .iter()
+        .map(|&index| probabilities[index] as f64)
+        .sum();
     assert!(mass > 0.0, "retained attention support has zero mass");
     for &index in indices {
         result[index] = (probabilities[index] as f64 / mass) as f32;
@@ -314,7 +365,10 @@ pub fn reconstruct_top_k(probabilities: &[f32], budget: usize) -> Vec<f32> {
     let keep = budget.min(probabilities.len()).max(1);
     let mut order: Vec<usize> = (0..probabilities.len()).collect();
     order.sort_by(|&a, &b| {
-        probabilities[b].partial_cmp(&probabilities[a]).unwrap().then_with(|| a.cmp(&b))
+        probabilities[b]
+            .partial_cmp(&probabilities[a])
+            .unwrap()
+            .then_with(|| a.cmp(&b))
     });
     retained_support(probabilities, &order[..keep])
 }
@@ -322,14 +376,13 @@ pub fn reconstruct_top_k(probabilities: &[f32], budget: usize) -> Vec<f32> {
 pub fn reconstruct_local(probabilities: &[f32], budget: usize) -> Vec<f32> {
     let keep = budget.min(probabilities.len()).max(1);
     let first = probabilities.len() - keep;
-    retained_support(probabilities, &(first..probabilities.len()).collect::<Vec<_>>())
+    retained_support(
+        probabilities,
+        &(first..probabilities.len()).collect::<Vec<_>>(),
+    )
 }
 
-pub fn reconstruct_random<F>(
-    probabilities: &[f32],
-    budget: usize,
-    mut uniform_below: F,
-) -> Vec<f32>
+pub fn reconstruct_random<F>(probabilities: &[f32], budget: usize, mut uniform_below: F) -> Vec<f32>
 where
     F: FnMut(usize) -> usize,
 {
@@ -337,7 +390,10 @@ where
     let mut order: Vec<usize> = (0..probabilities.len()).collect();
     for i in 0..keep {
         let offset = uniform_below(probabilities.len() - i);
-        assert!(offset < probabilities.len() - i, "random control draw is out of range");
+        assert!(
+            offset < probabilities.len() - i,
+            "random control draw is out of range"
+        );
         order.swap(i, i + offset);
     }
     retained_support(probabilities, &order[..keep])
@@ -355,13 +411,22 @@ pub fn value_residual_importance(
             *out += probability as f64 * value as f64;
         }
     }
-    values.chunks_exact(value_width).zip(probabilities).map(|(row, &probability)| {
-        let residual_norm = row.iter().zip(&output).map(|(&value, mean)| {
-            let difference = value as f64 - mean;
-            difference * difference
-        }).sum::<f64>().sqrt();
-        probability as f64 * residual_norm
-    }).collect()
+    values
+        .chunks_exact(value_width)
+        .zip(probabilities)
+        .map(|(row, &probability)| {
+            let residual_norm = row
+                .iter()
+                .zip(&output)
+                .map(|(&value, mean)| {
+                    let difference = value as f64 - mean;
+                    difference * difference
+                })
+                .sum::<f64>()
+                .sqrt();
+            probability as f64 * residual_norm
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -373,10 +438,17 @@ pub struct ReconstructionMetrics {
 }
 
 fn relative_l2(reference: &[f64], approximation: &[f64]) -> f64 {
-    let numerator: f64 = reference.iter().zip(approximation)
-        .map(|(a, b)| (a - b) * (a - b)).sum();
+    let numerator: f64 = reference
+        .iter()
+        .zip(approximation)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
     let denominator: f64 = reference.iter().map(|x| x * x).sum();
-    if denominator <= f64::EPSILON { numerator.sqrt() } else { (numerator / denominator).sqrt() }
+    if denominator <= f64::EPSILON {
+        numerator.sqrt()
+    } else {
+        (numerator / denominator).sqrt()
+    }
 }
 
 pub fn compare_reconstruction(
@@ -392,8 +464,11 @@ pub fn compare_reconstruction(
 
     let probability_reference: Vec<f64> = probabilities.iter().map(|&x| x as f64).collect();
     let probability_approximation: Vec<f64> = approximation.iter().map(|&x| x as f64).collect();
-    let probability_l1 = probability_reference.iter().zip(&probability_approximation)
-        .map(|(a, b)| (a - b).abs()).sum();
+    let probability_l1 = probability_reference
+        .iter()
+        .zip(&probability_approximation)
+        .map(|(a, b)| (a - b).abs())
+        .sum();
 
     let weighted_output = |weights: &[f32]| -> Vec<f64> {
         let mut output = vec![0.0f64; value_width];
@@ -408,14 +483,21 @@ pub fn compare_reconstruction(
     let approximate_output = weighted_output(approximation);
     let upstream: Vec<f64> = upstream.iter().map(|&x| x as f64).collect();
     let exact_baseline: f64 = exact_output.iter().zip(&upstream).map(|(a, b)| a * b).sum();
-    let approximate_baseline: f64 = approximate_output.iter().zip(&upstream)
-        .map(|(a, b)| a * b).sum();
+    let approximate_baseline: f64 = approximate_output
+        .iter()
+        .zip(&upstream)
+        .map(|(a, b)| a * b)
+        .sum();
     let score_gradient = |weights: &[f32], baseline: f64| -> Vec<f64> {
-        values.chunks_exact(value_width).zip(weights).map(|(row, &weight)| {
-            let directional_value: f64 = row.iter().zip(&upstream)
-                .map(|(&a, b)| a as f64 * b).sum();
-            weight as f64 * (directional_value - baseline)
-        }).collect()
+        values
+            .chunks_exact(value_width)
+            .zip(weights)
+            .map(|(row, &weight)| {
+                let directional_value: f64 =
+                    row.iter().zip(&upstream).map(|(&a, b)| a as f64 * b).sum();
+                weight as f64 * (directional_value - baseline)
+            })
+            .collect()
     };
     let exact_gradient = score_gradient(probabilities, exact_baseline);
     let approximate_gradient = score_gradient(approximation, approximate_baseline);
@@ -638,9 +720,7 @@ mod tests {
     #[test]
     fn local_tree_preserves_microsegment_exactly() {
         let probabilities = [0.03, 0.07, 0.11, 0.13, 0.17, 0.19, 0.3];
-        let (reconstructed, _) = reconstruct_local_interval_tree(
-            &probabilities, 5, 3, 3,
-        );
+        let (reconstructed, _) = reconstruct_local_interval_tree(&probabilities, 5, 3, 3);
         assert_eq!(&reconstructed[4..], &probabilities[4..]);
         assert!((reconstructed.iter().sum::<f32>() - 1.0).abs() < 1.0e-6);
     }
@@ -653,9 +733,8 @@ mod tests {
             probabilities.iter().map(|&x| x as f64).collect(),
             vec![0.0, 0.0, 0.0, 1.0, 0.0, 9.0, 0.0],
         ] {
-            let (reconstructed, negative_mass) = reconstruct_weighted_mixed_tree(
-                &probabilities, probabilities.len(), &importance,
-            );
+            let (reconstructed, negative_mass) =
+                reconstruct_weighted_mixed_tree(&probabilities, probabilities.len(), &importance);
             assert!(negative_mass < 1.0e-12);
             for (a, b) in probabilities.iter().zip(reconstructed) {
                 assert!((*a - b).abs() < 1.0e-6, "{a} != {b}");
@@ -665,13 +744,12 @@ mod tests {
 
     #[test]
     fn value_residual_importance_is_nonnegative_and_shape_correct() {
-        let importance = value_residual_importance(
-            &[0.2, 0.3, 0.5],
-            &[1.0, 2.0, -1.0, 0.5, 3.0, -2.0],
-            2,
-        );
+        let importance =
+            value_residual_importance(&[0.2, 0.3, 0.5], &[1.0, 2.0, -1.0, 0.5, 3.0, -2.0], 2);
         assert_eq!(importance.len(), 3);
-        assert!(importance.iter().all(|weight| weight.is_finite() && *weight >= 0.0));
+        assert!(importance
+            .iter()
+            .all(|weight| weight.is_finite() && *weight >= 0.0));
     }
 
     #[test]
@@ -692,9 +770,8 @@ mod tests {
     fn exact_reconstruction_has_zero_value_and_gradient_error() {
         let probabilities = [0.2, 0.3, 0.5];
         let values = [1.0, 2.0, -1.0, 0.5, 3.0, -2.0];
-        let metrics = compare_reconstruction(
-            &probabilities, &probabilities, &values, 2, &[0.25, -0.75],
-        );
+        let metrics =
+            compare_reconstruction(&probabilities, &probabilities, &values, 2, &[0.25, -0.75]);
         assert_eq!(metrics.probability_l1, 0.0);
         assert_eq!(metrics.probability_relative_l2, 0.0);
         assert_eq!(metrics.output_relative_l2, 0.0);

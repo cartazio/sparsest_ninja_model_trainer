@@ -1,4 +1,6 @@
-use sparsest_ninja_model_trainer::sampling::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
+use sparsest_ninja_model_trainer::sampling::{
+    domain::TokenAttentionTopology, ExperimentSeed, Stream,
+};
 
 type Incoming = Vec<Vec<Vec<usize>>>;
 

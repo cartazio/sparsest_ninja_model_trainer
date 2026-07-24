@@ -33,7 +33,10 @@ pub struct CgConfig {
 
 impl Default for CgConfig {
     fn default() -> Self {
-        Self { relative_tolerance: 1.0e-9, max_iterations: 2_000 }
+        Self {
+            relative_tolerance: 1.0e-9,
+            max_iterations: 2_000,
+        }
     }
 }
 
@@ -77,12 +80,16 @@ pub struct PathMembership {
 
 impl PathMembership {
     pub fn is_covered(&self, node: usize) -> bool {
-        node < self.node_count && self.bits[node * self.words_per_node..(node + 1) * self.words_per_node]
-            .iter().any(|&word| word != 0)
+        node < self.node_count
+            && self.bits[node * self.words_per_node..(node + 1) * self.words_per_node]
+                .iter()
+                .any(|&word| word != 0)
     }
 
     pub fn share_path(&self, u: usize, v: usize) -> bool {
-        if u >= self.node_count || v >= self.node_count { return false; }
+        if u >= self.node_count || v >= self.node_count {
+            return false;
+        }
         let a = &self.bits[u * self.words_per_node..(u + 1) * self.words_per_node];
         let b = &self.bits[v * self.words_per_node..(v + 1) * self.words_per_node];
         a.iter().zip(b).any(|(&x, &y)| x & y != 0)
@@ -102,12 +109,19 @@ impl PathSupport {
         for (path_id, path) in self.paths.iter().enumerate() {
             for &node in &path.nodes {
                 if node >= node_count {
-                    return Err(Error::BadPathNode { path: path_id, node });
+                    return Err(Error::BadPathNode {
+                        path: path_id,
+                        node,
+                    });
                 }
                 bits[node * words_per_node + path_id / 64] |= 1u64 << (path_id % 64);
             }
         }
-        Ok(PathMembership { node_count, words_per_node, bits })
+        Ok(PathMembership {
+            node_count,
+            words_per_node,
+            bits,
+        })
     }
 }
 
@@ -124,20 +138,32 @@ pub struct ResistanceSketch {
 }
 
 impl ResistanceSketch {
-    pub fn dimensions(&self) -> usize { self.dimensions }
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
+    }
     pub fn estimate(&self, u: usize, v: usize) -> Result<f64, Error> {
         if u >= self.node_count || v >= self.node_count || u == v {
-            return Err(Error::InvalidCandidate { u, v, conductance: 1.0 });
+            return Err(Error::InvalidCandidate {
+                u,
+                v,
+                conductance: 1.0,
+            });
         }
-        Ok((0..self.dimensions).map(|k| {
-            let d = self.coordinates[k * self.node_count + u]
-                  - self.coordinates[k * self.node_count + v];
-            d * d
-        }).sum())
+        Ok((0..self.dimensions)
+            .map(|k| {
+                let d = self.coordinates[k * self.node_count + u]
+                    - self.coordinates[k * self.node_count + v];
+                d * d
+            })
+            .sum())
     }
     pub fn novelty(&self, u: usize, v: usize, candidate_conductance: f64) -> Result<f64, Error> {
         if !candidate_conductance.is_finite() || candidate_conductance <= 0.0 {
-            return Err(Error::InvalidCandidate { u, v, conductance: candidate_conductance });
+            return Err(Error::InvalidCandidate {
+                u,
+                v,
+                conductance: candidate_conductance,
+            });
         }
         Ok(candidate_conductance * self.estimate(u, v)?)
     }
@@ -146,26 +172,66 @@ impl ResistanceSketch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     EmptyGraph,
-    BadEndpoint { edge: usize, endpoint: usize },
-    SelfLoop { edge: usize, node: usize },
-    InvalidConductance { edge: usize, conductance: f64 },
+    BadEndpoint {
+        edge: usize,
+        endpoint: usize,
+    },
+    SelfLoop {
+        edge: usize,
+        node: usize,
+    },
+    InvalidConductance {
+        edge: usize,
+        conductance: f64,
+    },
     Disconnected,
-    DemandLength { expected: usize, actual: usize },
-    NonFiniteDemand { node: usize, value: f64 },
-    NonFinitePotential { node: usize, value: f64 },
-    NonFiniteEnergy { side: &'static str, index: usize, value: f32 },
-    UnbalancedDemand { sum: f64 },
+    DemandLength {
+        expected: usize,
+        actual: usize,
+    },
+    NonFiniteDemand {
+        node: usize,
+        value: f64,
+    },
+    NonFinitePotential {
+        node: usize,
+        value: f64,
+    },
+    NonFiniteEnergy {
+        side: &'static str,
+        index: usize,
+        value: f32,
+    },
+    UnbalancedDemand {
+        sum: f64,
+    },
     InvalidSolverConfig,
     ApproxChol(String),
-    SolverBreakdown { iteration: usize },
-    DidNotConverge { iterations: usize, relative_residual: f64 },
-    InvalidCandidate { u: usize, v: usize, conductance: f64 },
-    ZeroTerminalMass { side: &'static str },
+    SolverBreakdown {
+        iteration: usize,
+    },
+    DidNotConverge {
+        iterations: usize,
+        relative_residual: f64,
+    },
+    InvalidCandidate {
+        u: usize,
+        v: usize,
+        conductance: f64,
+    },
+    ZeroTerminalMass {
+        side: &'static str,
+    },
     NoSource,
-    PathStalled { node: usize },
+    PathStalled {
+        node: usize,
+    },
     PathTooLong,
     ZeroPathBudget,
-    BadPathNode { path: usize, node: usize },
+    BadPathNode {
+        path: usize,
+        node: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -200,19 +266,31 @@ pub struct ApproxCholPreconditioner {
 }
 
 impl ApproxCholPreconditioner {
-    pub fn node_count(&self) -> usize { self.factor.original_n() }
-    pub fn factor_steps(&self) -> usize { self.factor.n_steps() }
+    pub fn node_count(&self) -> usize {
+        self.factor.original_n()
+    }
+    pub fn factor_steps(&self) -> usize {
+        self.factor.n_steps()
+    }
 
     fn apply_grounded(&self, residual: &[f64], ground: usize) -> Result<Vec<f64>, Error> {
         // A grounded residual omits the ground equation. Restore its balancing entry before
         // applying a singular-Laplacian pseudoinverse, then choose the grounded gauge.
         let mut balanced = residual.to_vec();
-        balanced[ground] = -balanced.iter().enumerate()
-            .filter(|(u, _)| *u != ground).map(|(_, &x)| x).sum::<f64>();
-        let mut z = self.factor.solve(&balanced)
+        balanced[ground] = -balanced
+            .iter()
+            .enumerate()
+            .filter(|(u, _)| *u != ground)
+            .map(|(_, &x)| x)
+            .sum::<f64>();
+        let mut z = self
+            .factor
+            .solve(&balanced)
             .map_err(|e| Error::ApproxChol(e.to_string()))?;
         let shift = z[ground];
-        for x in &mut z { *x -= shift; }
+        for x in &mut z {
+            *x -= shift;
+        }
         z[ground] = 0.0;
         Ok(z)
     }
@@ -238,7 +316,9 @@ pub struct TreePreconditioner {
 }
 
 impl TreePreconditioner {
-    pub fn node_count(&self) -> usize { self.parent.len() }
+    pub fn node_count(&self) -> usize {
+        self.parent.len()
+    }
 
     fn apply(&self, rhs: &[f64]) -> Vec<f64> {
         let mut flow = rhs.to_vec();
@@ -258,19 +338,36 @@ impl TreePreconditioner {
     }
 }
 
-struct Dsu { p: Vec<usize>, rank: Vec<u8> }
+struct Dsu {
+    p: Vec<usize>,
+    rank: Vec<u8>,
+}
 impl Dsu {
-    fn new(n: usize) -> Self { Self { p: (0..n).collect(), rank: vec![0; n] } }
+    fn new(n: usize) -> Self {
+        Self {
+            p: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
     fn find(&mut self, x: usize) -> usize {
-        if self.p[x] != x { let r = self.find(self.p[x]); self.p[x] = r; }
+        if self.p[x] != x {
+            let r = self.find(self.p[x]);
+            self.p[x] = r;
+        }
         self.p[x]
     }
     fn union(&mut self, a: usize, b: usize) -> bool {
         let (mut a, mut b) = (self.find(a), self.find(b));
-        if a == b { return false; }
-        if self.rank[a] < self.rank[b] { std::mem::swap(&mut a, &mut b); }
+        if a == b {
+            return false;
+        }
+        if self.rank[a] < self.rank[b] {
+            std::mem::swap(&mut a, &mut b);
+        }
         self.p[b] = a;
-        if self.rank[a] == self.rank[b] { self.rank[a] += 1; }
+        if self.rank[a] == self.rank[b] {
+            self.rank[a] += 1;
+        }
         true
     }
 }
@@ -284,13 +381,22 @@ impl Network {
         let mut degree = vec![0.0; node_count];
         for (index, edge) in edges.iter().enumerate() {
             if edge.u >= node_count {
-                return Err(Error::BadEndpoint { edge: index, endpoint: edge.u });
+                return Err(Error::BadEndpoint {
+                    edge: index,
+                    endpoint: edge.u,
+                });
             }
             if edge.v >= node_count {
-                return Err(Error::BadEndpoint { edge: index, endpoint: edge.v });
+                return Err(Error::BadEndpoint {
+                    edge: index,
+                    endpoint: edge.v,
+                });
             }
             if edge.u == edge.v {
-                return Err(Error::SelfLoop { edge: index, node: edge.u });
+                return Err(Error::SelfLoop {
+                    edge: index,
+                    node: edge.u,
+                });
             }
             if !edge.conductance.is_finite() || edge.conductance <= 0.0 {
                 return Err(Error::InvalidConductance {
@@ -357,9 +463,14 @@ impl Network {
         seed: u64,
         split_merge: Option<u32>,
     ) -> Result<ApproxCholPreconditioner, Error> {
-        if split_merge == Some(0) { return Err(Error::InvalidSolverConfig); }
-        if self.node_count > u32::MAX as usize { return Err(Error::ApproxChol(
-            "node count exceeds approximate-Cholesky u32 index space".to_string())); }
+        if split_merge == Some(0) {
+            return Err(Error::InvalidSolverConfig);
+        }
+        if self.node_count > u32::MAX as usize {
+            return Err(Error::ApproxChol(
+                "node count exceeds approximate-Cholesky u32 index space".to_string(),
+            ));
+        }
         let mut row_ptrs = Vec::<u32>::with_capacity(self.node_count + 1);
         let mut col_indices = Vec::<u32>::with_capacity(self.adjacent_node.len() + self.node_count);
         let mut values = Vec::<f64>::with_capacity(self.adjacent_node.len() + self.node_count);
@@ -371,16 +482,23 @@ impl Network {
                 col_indices.push(self.adjacent_node[k] as u32);
                 values.push(-self.edges[self.adjacent_edge[k]].conductance);
             }
-            let end = u32::try_from(col_indices.len()).map_err(|_| Error::ApproxChol(
-                "Laplacian nonzero count exceeds approximate-Cholesky u32 index space".to_string()))?;
+            let end = u32::try_from(col_indices.len()).map_err(|_| {
+                Error::ApproxChol(
+                    "Laplacian nonzero count exceeds approximate-Cholesky u32 index space"
+                        .to_string(),
+                )
+            })?;
             row_ptrs.push(end);
         }
-        let csr = approx_chol::CsrRef::new(&row_ptrs, &col_indices, &values,
-            self.node_count as u32).map_err(|e| Error::ApproxChol(e.to_string()))?;
-        let factor = approx_chol::factorize_with(csr, approx_chol::Config {
-            seed, split_merge,
-        }).map_err(|e| Error::ApproxChol(e.to_string()))?;
-        Ok(ApproxCholPreconditioner { factor, split_merge })
+        let csr =
+            approx_chol::CsrRef::new(&row_ptrs, &col_indices, &values, self.node_count as u32)
+                .map_err(|e| Error::ApproxChol(e.to_string()))?;
+        let factor = approx_chol::factorize_with(csr, approx_chol::Config { seed, split_merge })
+            .map_err(|e| Error::ApproxChol(e.to_string()))?;
+        Ok(ApproxCholPreconditioner {
+            factor,
+            split_merge,
+        })
     }
 
     /// Sample conductance-biased spanning trees and retain the one with least measured
@@ -391,26 +509,49 @@ impl Network {
         trials: usize,
         rng: &mut Rng,
     ) -> Result<TreePreconditioner, Error> {
-        if trials == 0 { return Err(Error::ZeroPathBudget); }
+        if trials == 0 {
+            return Err(Error::ZeroPathBudget);
+        }
         let mut best: Option<TreePreconditioner> = None;
         for trial in 0..trials {
-            let mut ranked: Vec<(f64, usize)> = self.edges.iter().enumerate().map(|(i, e)| {
-                let key = if trial == 0 { -e.conductance }
-                    else { -(rng.next_f32() as f64).max(1e-12).ln() / e.conductance };
-                (key, i)
-            }).collect();
-            ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.cmp(&b.1)));
+            let mut ranked: Vec<(f64, usize)> = self
+                .edges
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let key = if trial == 0 {
+                        -e.conductance
+                    } else {
+                        -(rng.next_f32() as f64).max(1e-12).ln() / e.conductance
+                    };
+                    (key, i)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             let mut dsu = Dsu::new(self.node_count);
             let mut tree_edges = Vec::with_capacity(self.node_count - 1);
             for (_, ei) in ranked {
                 let e = self.edges[ei];
-                if dsu.union(e.u, e.v) { tree_edges.push(ei); }
-                if tree_edges.len() + 1 == self.node_count { break; }
+                if dsu.union(e.u, e.v) {
+                    tree_edges.push(ei);
+                }
+                if tree_edges.len() + 1 == self.node_count {
+                    break;
+                }
             }
-            if tree_edges.len() + 1 != self.node_count { return Err(Error::Disconnected); }
+            if tree_edges.len() + 1 != self.node_count {
+                return Err(Error::Disconnected);
+            }
             let candidate = self.build_tree(tree_edges);
-            if best.as_ref().map(|b| candidate.total_stretch < b.total_stretch).unwrap_or(true) {
+            if best
+                .as_ref()
+                .map(|b| candidate.total_stretch < b.total_stretch)
+                .unwrap_or(true)
+            {
                 best = Some(candidate);
             }
         }
@@ -422,7 +563,8 @@ impl Network {
         let mut adj = vec![Vec::<(usize, f64)>::new(); self.node_count];
         for &ei in &tree_edges {
             let e = self.edges[ei];
-            adj[e.u].push((e.v, e.conductance)); adj[e.v].push((e.u, e.conductance));
+            adj[e.u].push((e.v, e.conductance));
+            adj[e.v].push((e.u, e.conductance));
         }
         let mut parent = vec![root; self.node_count];
         let mut parent_conductance = vec![f64::INFINITY; self.node_count];
@@ -431,10 +573,15 @@ impl Network {
         let mut order = vec![root];
         let mut cursor = 0;
         while cursor < order.len() {
-            let u = order[cursor]; cursor += 1;
+            let u = order[cursor];
+            cursor += 1;
             for &(v, c) in &adj[u] {
-                if v == parent[u] || v == root { continue; }
-                parent[v] = u; parent_conductance[v] = c; depth[v] = depth[u] + 1;
+                if v == parent[u] || v == root {
+                    continue;
+                }
+                parent[v] = u;
+                parent_conductance[v] = c;
+                depth[v] = depth[u] + 1;
                 resistance_depth[v] = resistance_depth[u] + 1.0 / c;
                 order.push(v);
             }
@@ -446,20 +593,43 @@ impl Network {
             up.push((0..self.node_count).map(|u| prev[prev[u]]).collect());
         }
         let lca = |mut a: usize, mut b: usize| -> usize {
-            if depth[a] < depth[b] { std::mem::swap(&mut a, &mut b); }
+            if depth[a] < depth[b] {
+                std::mem::swap(&mut a, &mut b);
+            }
             let diff = depth[a] - depth[b];
-            for k in 0..levels { if (diff >> k) & 1 == 1 { a = up[k][a]; } }
-            if a == b { return a; }
+            for k in 0..levels {
+                if (diff >> k) & 1 == 1 {
+                    a = up[k][a];
+                }
+            }
+            if a == b {
+                return a;
+            }
             for k in (0..levels).rev() {
-                if up[k][a] != up[k][b] { a = up[k][a]; b = up[k][b]; }
+                if up[k][a] != up[k][b] {
+                    a = up[k][a];
+                    b = up[k][b];
+                }
             }
             parent[a]
         };
-        let total_stretch = self.edges.iter().map(|e| {
-            let w = lca(e.u, e.v);
-            e.conductance * (resistance_depth[e.u] + resistance_depth[e.v] - 2.0 * resistance_depth[w])
-        }).sum();
-        TreePreconditioner { parent, parent_conductance, order, root, tree_edges, total_stretch }
+        let total_stretch = self
+            .edges
+            .iter()
+            .map(|e| {
+                let w = lca(e.u, e.v);
+                e.conductance
+                    * (resistance_depth[e.u] + resistance_depth[e.v] - 2.0 * resistance_depth[w])
+            })
+            .sum();
+        TreePreconditioner {
+            parent,
+            parent_conductance,
+            order,
+            root,
+            tree_edges,
+            total_stretch,
+        }
     }
 
     fn is_connected(&self) -> bool {
@@ -480,7 +650,10 @@ impl Network {
 
     fn validate_demand(&self, demand: &[f64]) -> Result<(), Error> {
         if demand.len() != self.node_count {
-            return Err(Error::DemandLength { expected: self.node_count, actual: demand.len() });
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: demand.len(),
+            });
         }
         let mut sum = 0.0;
         let mut l1 = 0.0;
@@ -512,14 +685,25 @@ impl Network {
     /// `D^-1/2 L D^-1/2`.  Solving in these coordinates is algebraically the
     /// Jacobi-preconditioned electrical problem, but avoids forming enormous potentials
     /// beside high-conductance tiles and then losing their small residual by subtraction.
-    fn normalized_laplacian_mul(&self, y: &[f64], out: &mut [f64], ground: usize,
-                                scratch: &mut [f64]) {
+    fn normalized_laplacian_mul(
+        &self,
+        y: &[f64],
+        out: &mut [f64],
+        ground: usize,
+        scratch: &mut [f64],
+    ) {
         for u in 0..self.node_count {
-            scratch[u] = if u == ground { 0.0 } else { y[u] / self.degree[u].sqrt() };
+            scratch[u] = if u == ground {
+                0.0
+            } else {
+                y[u] / self.degree[u].sqrt()
+            };
         }
         self.laplacian_mul(scratch, out, ground);
         for u in 0..self.node_count {
-            if u != ground { out[u] /= self.degree[u].sqrt(); }
+            if u != ground {
+                out[u] /= self.degree[u].sqrt();
+            }
         }
     }
 
@@ -546,39 +730,83 @@ impl Network {
     ) -> Result<ElectricalSolution, Error> {
         self.validate_demand(demand)?;
         if initial_potential.len() != self.node_count {
-            return Err(Error::DemandLength { expected: self.node_count,
-                actual: initial_potential.len() });
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: initial_potential.len(),
+            });
         }
-        if !config.relative_tolerance.is_finite() || config.relative_tolerance <= 0.0
-            || config.max_iterations == 0 { return Err(Error::InvalidSolverConfig); }
+        if !config.relative_tolerance.is_finite()
+            || config.relative_tolerance <= 0.0
+            || config.max_iterations == 0
+        {
+            return Err(Error::InvalidSolverConfig);
+        }
         for (node, &value) in initial_potential.iter().enumerate() {
-            if !value.is_finite() { return Err(Error::NonFinitePotential { node, value }); }
+            if !value.is_finite() {
+                return Err(Error::NonFinitePotential { node, value });
+            }
         }
         let ground = self.node_count - 1;
         let shift = initial_potential[ground];
         let mut potential: Vec<f64> = initial_potential.iter().map(|x| x - shift).collect();
         potential[ground] = 0.0;
-        let mut y: Vec<f64> = (0..self.node_count).map(|u| if u == ground { 0.0 }
-            else { potential[u] * self.degree[u].sqrt() }).collect();
-        let rhs: Vec<f64> = (0..self.node_count).map(|u| if u == ground { 0.0 }
-            else { demand[u] / self.degree[u].sqrt() }).collect();
-        let norm_b = demand.iter().enumerate().filter(|(u, _)| *u != ground)
-            .map(|(_, x)| x*x).sum::<f64>().sqrt();
+        let mut y: Vec<f64> = (0..self.node_count)
+            .map(|u| {
+                if u == ground {
+                    0.0
+                } else {
+                    potential[u] * self.degree[u].sqrt()
+                }
+            })
+            .collect();
+        let rhs: Vec<f64> = (0..self.node_count)
+            .map(|u| {
+                if u == ground {
+                    0.0
+                } else {
+                    demand[u] / self.degree[u].sqrt()
+                }
+            })
+            .collect();
+        let norm_b = demand
+            .iter()
+            .enumerate()
+            .filter(|(u, _)| *u != ground)
+            .map(|(_, x)| x * x)
+            .sum::<f64>()
+            .sqrt();
         if norm_b == 0.0 {
-            return Ok(ElectricalSolution { potential: vec![0.0; self.node_count],
+            return Ok(ElectricalSolution {
+                potential: vec![0.0; self.node_count],
                 edge_current: vec![0.0; self.edges.len()],
-                stats: SolveStats { iterations: 0, relative_residual: 0.0 } });
+                stats: SolveStats {
+                    iterations: 0,
+                    relative_residual: 0.0,
+                },
+            });
         }
         let mut product = vec![0.0; self.node_count];
         let mut scratch = vec![0.0; self.node_count];
         self.normalized_laplacian_mul(&y, &mut product, ground, &mut scratch);
-        let mut residual: Vec<f64> = rhs.iter().zip(&product).map(|(b, ay)| b-ay).collect();
+        let mut residual: Vec<f64> = rhs.iter().zip(&product).map(|(b, ay)| b - ay).collect();
         residual[ground] = 0.0;
-        let initial_relative = residual.iter().enumerate().filter(|(u, _)| *u != ground)
-            .map(|(u, r)| (r*self.degree[u].sqrt()).powi(2)).sum::<f64>().sqrt() / norm_b;
+        let initial_relative = residual
+            .iter()
+            .enumerate()
+            .filter(|(u, _)| *u != ground)
+            .map(|(u, r)| (r * self.degree[u].sqrt()).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / norm_b;
         if initial_relative <= config.relative_tolerance {
-            return Ok(ElectricalSolution { edge_current: self.currents(&potential), potential,
-                stats: SolveStats { iterations: 0, relative_residual: initial_relative } });
+            return Ok(ElectricalSolution {
+                edge_current: self.currents(&potential),
+                potential,
+                stats: SolveStats {
+                    iterations: 0,
+                    relative_residual: initial_relative,
+                },
+            });
         }
         let mut direction = residual.clone();
         let mut rr = dot(&residual, &residual);
@@ -593,43 +821,83 @@ impl Network {
                 y[u] += alpha * direction[u];
                 residual[u] -= alpha * product[u];
             }
-            y[ground] = 0.0; residual[ground] = 0.0;
+            y[ground] = 0.0;
+            residual[ground] = 0.0;
 
             // Verify against the physical equation, not merely the CG recurrence.
-            if iteration % 512 == 0 || dot(&residual, &residual).sqrt()
-                <= config.relative_tolerance * dot(&rhs, &rhs).sqrt() {
-                for u in 0..self.node_count { potential[u] = if u == ground { 0.0 }
-                    else { y[u] / self.degree[u].sqrt() }; }
+            if iteration % 512 == 0
+                || dot(&residual, &residual).sqrt()
+                    <= config.relative_tolerance * dot(&rhs, &rhs).sqrt()
+            {
+                for u in 0..self.node_count {
+                    potential[u] = if u == ground {
+                        0.0
+                    } else {
+                        y[u] / self.degree[u].sqrt()
+                    };
+                }
                 self.laplacian_mul(&potential, &mut product, ground);
-                let physical: Vec<f64> = demand.iter().zip(&product)
-                    .enumerate().map(|(u, (b, ax))| if u == ground { 0.0 } else { b-ax }).collect();
+                let physical: Vec<f64> = demand
+                    .iter()
+                    .zip(&product)
+                    .enumerate()
+                    .map(|(u, (b, ax))| if u == ground { 0.0 } else { b - ax })
+                    .collect();
                 let relative = dot(&physical, &physical).sqrt() / norm_b;
                 if relative <= config.relative_tolerance {
-                    return Ok(ElectricalSolution { edge_current: self.currents(&potential),
-                        potential, stats: SolveStats { iterations: iteration,
-                            relative_residual: relative } });
+                    return Ok(ElectricalSolution {
+                        edge_current: self.currents(&potential),
+                        potential,
+                        stats: SolveStats {
+                            iterations: iteration,
+                            relative_residual: relative,
+                        },
+                    });
                 }
                 // Reliable restart in normalized coordinates.
-                for u in 0..self.node_count { residual[u] = if u == ground { 0.0 }
-                    else { physical[u] / self.degree[u].sqrt() }; }
+                for u in 0..self.node_count {
+                    residual[u] = if u == ground {
+                        0.0
+                    } else {
+                        physical[u] / self.degree[u].sqrt()
+                    };
+                }
                 direction.clone_from(&residual);
                 rr = dot(&residual, &residual);
                 continue;
             }
             let next_rr = dot(&residual, &residual);
-            if !next_rr.is_finite() || rr == 0.0 { return Err(Error::SolverBreakdown { iteration }); }
+            if !next_rr.is_finite() || rr == 0.0 {
+                return Err(Error::SolverBreakdown { iteration });
+            }
             let beta = next_rr / rr;
-            for u in 0..self.node_count { direction[u] = residual[u] + beta*direction[u]; }
-            direction[ground] = 0.0; rr = next_rr;
+            for u in 0..self.node_count {
+                direction[u] = residual[u] + beta * direction[u];
+            }
+            direction[ground] = 0.0;
+            rr = next_rr;
         }
-        for u in 0..self.node_count { potential[u] = if u == ground { 0.0 }
-            else { y[u] / self.degree[u].sqrt() }; }
+        for u in 0..self.node_count {
+            potential[u] = if u == ground {
+                0.0
+            } else {
+                y[u] / self.degree[u].sqrt()
+            };
+        }
         self.laplacian_mul(&potential, &mut product, ground);
-        let relative = demand.iter().zip(&product).enumerate()
-            .filter(|(u, _)| *u != ground).map(|(_, (b, ax))| (b-ax)*(b-ax))
-            .sum::<f64>().sqrt() / norm_b;
-        Err(Error::DidNotConverge { iterations: config.max_iterations,
-            relative_residual: relative })
+        let relative = demand
+            .iter()
+            .zip(&product)
+            .enumerate()
+            .filter(|(u, _)| *u != ground)
+            .map(|(_, (b, ax))| (b - ax) * (b - ax))
+            .sum::<f64>()
+            .sqrt()
+            / norm_b;
+        Err(Error::DidNotConverge {
+            iterations: config.max_iterations,
+            relative_residual: relative,
+        })
     }
 
     /// PCG with an exact sampled-tree Laplacian inverse. The tree must come from this
@@ -641,9 +909,18 @@ impl Network {
         config: CgConfig,
         tree: &TreePreconditioner,
     ) -> Result<ElectricalSolution, Error> {
-        if tree.node_count() != self.node_count { return Err(Error::DemandLength {
-            expected: self.node_count, actual: tree.node_count() }); }
-        self.solve_preconditioned(demand, initial_potential, config, Preconditioner::Tree(tree))
+        if tree.node_count() != self.node_count {
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: tree.node_count(),
+            });
+        }
+        self.solve_preconditioned(
+            demand,
+            initial_potential,
+            config,
+            Preconditioner::Tree(tree),
+        )
     }
 
     /// PCG with a reusable approximate-Cholesky factor.
@@ -654,10 +931,18 @@ impl Network {
         config: CgConfig,
         factor: &ApproxCholPreconditioner,
     ) -> Result<ElectricalSolution, Error> {
-        if factor.node_count() != self.node_count { return Err(Error::DemandLength {
-            expected: self.node_count, actual: factor.node_count() }); }
-        self.solve_preconditioned(demand, initial_potential, config,
-            Preconditioner::ApproxChol(factor))
+        if factor.node_count() != self.node_count {
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: factor.node_count(),
+            });
+        }
+        self.solve_preconditioned(
+            demand,
+            initial_potential,
+            config,
+            Preconditioner::ApproxChol(factor),
+        )
     }
 
     fn solve_preconditioned(
@@ -704,7 +989,10 @@ impl Network {
             return Ok(ElectricalSolution {
                 edge_current: vec![0.0; self.edges.len()],
                 potential,
-                stats: SolveStats { iterations: 0, relative_residual: 0.0 },
+                stats: SolveStats {
+                    iterations: 0,
+                    relative_residual: 0.0,
+                },
             });
         }
         let initial_relative_residual = dot(&residual, &residual).sqrt() / norm_b;
@@ -719,10 +1007,12 @@ impl Network {
             });
         }
 
-        let apply = |residual: &[f64]| -> Result<Vec<f64>, Error> { match preconditioner {
-            Preconditioner::Tree(t) => Ok(t.apply(residual)),
-            Preconditioner::ApproxChol(f) => f.apply_grounded(residual, ground),
-        }};
+        let apply = |residual: &[f64]| -> Result<Vec<f64>, Error> {
+            match preconditioner {
+                Preconditioner::Tree(t) => Ok(t.apply(residual)),
+                Preconditioner::ApproxChol(f) => f.apply_grounded(residual, ground),
+            }
+        };
         let mut z = apply(&residual)?;
         let mut direction = z.clone();
         let mut rz = dot(&residual, &z);
@@ -761,7 +1051,10 @@ impl Network {
                     return Ok(ElectricalSolution {
                         potential,
                         edge_current,
-                        stats: SolveStats { iterations: iteration, relative_residual },
+                        stats: SolveStats {
+                            iterations: iteration,
+                            relative_residual,
+                        },
                     });
                 }
                 z = apply(&residual)?;
@@ -788,7 +1081,9 @@ impl Network {
 
         // Report a true residual, rather than the recursively accumulated estimate.
         self.laplacian_mul(&potential, &mut product, ground);
-        for u in 0..self.node_count { residual[u] = demand[u] - product[u]; }
+        for u in 0..self.node_count {
+            residual[u] = demand[u] - product[u];
+        }
         residual[ground] = 0.0;
         relative_residual = dot(&residual, &residual).sqrt() / norm_b;
         Err(Error::DidNotConverge {
@@ -828,13 +1123,20 @@ impl Network {
         config: CgConfig,
     ) -> Result<(f64, SolveStats), Error> {
         if u >= self.node_count || v >= self.node_count || u == v {
-            return Err(Error::InvalidCandidate { u, v, conductance: 1.0 });
+            return Err(Error::InvalidCandidate {
+                u,
+                v,
+                conductance: 1.0,
+            });
         }
         let mut demand = vec![0.0; self.node_count];
         demand[u] = 1.0;
         demand[v] = -1.0;
         let solution = self.solve(&demand, config)?;
-        Ok(((solution.potential[u] - solution.potential[v]).max(0.0), solution.stats))
+        Ok((
+            (solution.potential[u] - solution.potential[v]).max(0.0),
+            solution.stats,
+        ))
     }
 
     pub fn candidate_novelty(
@@ -845,7 +1147,11 @@ impl Network {
         config: CgConfig,
     ) -> Result<(f64, SolveStats), Error> {
         if !candidate_conductance.is_finite() || candidate_conductance <= 0.0 {
-            return Err(Error::InvalidCandidate { u, v, conductance: candidate_conductance });
+            return Err(Error::InvalidCandidate {
+                u,
+                v,
+                conductance: candidate_conductance,
+            });
         }
         let (resistance, stats) = self.effective_resistance(u, v, config)?;
         Ok((candidate_conductance * resistance, stats))
@@ -871,8 +1177,12 @@ impl Network {
         rng: &mut Rng,
         factor: &ApproxCholPreconditioner,
     ) -> Result<ResistanceSketch, Error> {
-        if factor.node_count() != self.node_count { return Err(Error::DemandLength {
-            expected: self.node_count, actual: factor.node_count() }); }
+        if factor.node_count() != self.node_count {
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: factor.node_count(),
+            });
+        }
         self.resistance_sketch_impl(dimensions, config, rng, Some(factor))
     }
 
@@ -883,7 +1193,9 @@ impl Network {
         rng: &mut Rng,
         factor: Option<&ApproxCholPreconditioner>,
     ) -> Result<ResistanceSketch, Error> {
-        if dimensions == 0 { return Err(Error::ZeroPathBudget); }
+        if dimensions == 0 {
+            return Err(Error::ZeroPathBudget);
+        }
         let scale = 1.0 / (dimensions as f64).sqrt();
         let mut coordinates = Vec::with_capacity(dimensions * self.node_count);
         let mut total_solve_iterations = 0usize;
@@ -893,22 +1205,34 @@ impl Network {
             for e in &self.edges {
                 let sign = if rng.next_u64() & 1 == 0 { -1.0 } else { 1.0 };
                 let flow = sign * e.conductance.sqrt() * scale;
-                demand[e.u] += flow; demand[e.v] -= flow;
+                demand[e.u] += flow;
+                demand[e.v] -= flow;
             }
             let solution = if let Some(f) = factor {
                 self.solve_with_approx_chol(&demand, &vec![0.0; self.node_count], config, f)?
-            } else { self.solve(&demand, config)? };
+            } else {
+                self.solve(&demand, config)?
+            };
             total_solve_iterations += solution.stats.iterations;
             worst_relative_residual = worst_relative_residual.max(solution.stats.relative_residual);
             coordinates.extend(solution.potential);
         }
-        Ok(ResistanceSketch { node_count: self.node_count, dimensions, coordinates,
-            total_solve_iterations, worst_relative_residual })
+        Ok(ResistanceSketch {
+            node_count: self.node_count,
+            dimensions,
+            coordinates,
+            total_solve_iterations,
+            worst_relative_residual,
+        })
     }
 
     pub fn post_insertion_leverage(novelty: f64) -> Result<f64, Error> {
         if !novelty.is_finite() || novelty < 0.0 {
-            return Err(Error::InvalidCandidate { u: 0, v: 0, conductance: novelty });
+            return Err(Error::InvalidCandidate {
+                u: 0,
+                v: 0,
+                conductance: novelty,
+            });
         }
         Ok(novelty / (1.0 + novelty))
     }
@@ -924,7 +1248,10 @@ impl Network {
     ) -> Result<Vec<usize>, Error> {
         self.validate_demand(demand)?;
         if potential.len() != self.node_count {
-            return Err(Error::DemandLength { expected: self.node_count, actual: potential.len() });
+            return Err(Error::DemandLength {
+                expected: self.node_count,
+                actual: potential.len(),
+            });
         }
 
         let source_mass: f64 = demand.iter().map(|&x| x.max(0.0)).sum();
@@ -1021,7 +1348,10 @@ impl Network {
             draw -= mass;
         }
 
-        let mut path = CurrentPath { nodes: vec![node], edges: Vec::new() };
+        let mut path = CurrentPath {
+            nodes: vec![node],
+            edges: Vec::new(),
+        };
         for _ in 0..=self.node_count {
             let stop_mass = (-demand[node]).max(0.0);
             let mut choices: Vec<(usize, usize, f64)> = Vec::new();
@@ -1100,12 +1430,20 @@ pub fn bipartite_terminal_demand(
 ) -> Result<Vec<f64>, Error> {
     for (index, &value) in input_energy.iter().enumerate() {
         if !value.is_finite() {
-            return Err(Error::NonFiniteEnergy { side: "input", index, value });
+            return Err(Error::NonFiniteEnergy {
+                side: "input",
+                index,
+                value,
+            });
         }
     }
     for (index, &value) in output_energy.iter().enumerate() {
         if !value.is_finite() {
-            return Err(Error::NonFiniteEnergy { side: "output", index, value });
+            return Err(Error::NonFiniteEnergy {
+                side: "output",
+                index,
+                value,
+            });
         }
     }
     let input_total: f64 = input_energy.iter().map(|&x| f64::from(x.max(0.0))).sum();
@@ -1117,8 +1455,16 @@ pub fn bipartite_terminal_demand(
         return Err(Error::ZeroTerminalMass { side: "output" });
     }
     let mut demand = Vec::with_capacity(input_energy.len() + output_energy.len());
-    demand.extend(input_energy.iter().map(|&x| f64::from(x.max(0.0)) / input_total));
-    demand.extend(output_energy.iter().map(|&x| -f64::from(x.max(0.0)) / output_total));
+    demand.extend(
+        input_energy
+            .iter()
+            .map(|&x| f64::from(x.max(0.0)) / input_total),
+    );
+    demand.extend(
+        output_energy
+            .iter()
+            .map(|&x| -f64::from(x.max(0.0)) / output_total),
+    );
     Ok(demand)
 }
 
@@ -1130,8 +1476,16 @@ mod tests {
         Network::new(
             3,
             vec![
-                Edge { u: 0, v: 1, conductance: 1.0 },
-                Edge { u: 1, v: 2, conductance: 1.0 },
+                Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 1.0,
+                },
+                Edge {
+                    u: 1,
+                    v: 2,
+                    conductance: 1.0,
+                },
             ],
         )
         .unwrap()
@@ -1173,33 +1527,81 @@ mod tests {
         assert_eq!(tree.tree_edges.len(), 2);
         assert!((tree.total_stretch - 2.0).abs() < 1.0e-12);
         let demand = [1.0, 0.0, -1.0];
-        let solution = network.solve_with_tree(
-            &demand, &[0.0; 3], CgConfig::default(), &tree).unwrap();
+        let solution = network
+            .solve_with_tree(&demand, &[0.0; 3], CgConfig::default(), &tree)
+            .unwrap();
         assert_eq!(solution.stats.iterations, 1);
         assert!((solution.potential[0] - 2.0).abs() < 1.0e-10);
     }
 
     #[test]
     fn approximate_cholesky_pcg_reports_physical_residual() {
-        let network = Network::new(5, vec![
-            Edge { u: 0, v: 1, conductance: 3.0 },
-            Edge { u: 1, v: 2, conductance: 0.2 },
-            Edge { u: 2, v: 3, conductance: 7.0 },
-            Edge { u: 3, v: 4, conductance: 0.4 },
-            Edge { u: 0, v: 3, conductance: 1.5 },
-            Edge { u: 1, v: 4, conductance: 2.0 },
-        ]).unwrap();
+        let network = Network::new(
+            5,
+            vec![
+                Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 3.0,
+                },
+                Edge {
+                    u: 1,
+                    v: 2,
+                    conductance: 0.2,
+                },
+                Edge {
+                    u: 2,
+                    v: 3,
+                    conductance: 7.0,
+                },
+                Edge {
+                    u: 3,
+                    v: 4,
+                    conductance: 0.4,
+                },
+                Edge {
+                    u: 0,
+                    v: 3,
+                    conductance: 1.5,
+                },
+                Edge {
+                    u: 1,
+                    v: 4,
+                    conductance: 2.0,
+                },
+            ],
+        )
+        .unwrap();
         let factor = network.approx_chol_preconditioner(29, Some(2)).unwrap();
         assert_eq!(factor.node_count(), 5);
         let demand = [0.75, 0.25, 0.0, -0.4, -0.6];
-        let solution = network.solve_with_approx_chol(&demand, &[0.0; 5],
-            CgConfig { relative_tolerance: 1.0e-10, max_iterations: 100 }, &factor).unwrap();
-        assert!(solution.stats.relative_residual <= 1.0e-10,
-            "physical residual = {}", solution.stats.relative_residual);
-        let direct = network.solve(&demand,
-            CgConfig { relative_tolerance: 1.0e-10, max_iterations: 100 }).unwrap();
+        let solution = network
+            .solve_with_approx_chol(
+                &demand,
+                &[0.0; 5],
+                CgConfig {
+                    relative_tolerance: 1.0e-10,
+                    max_iterations: 100,
+                },
+                &factor,
+            )
+            .unwrap();
+        assert!(
+            solution.stats.relative_residual <= 1.0e-10,
+            "physical residual = {}",
+            solution.stats.relative_residual
+        );
+        let direct = network
+            .solve(
+                &demand,
+                CgConfig {
+                    relative_tolerance: 1.0e-10,
+                    max_iterations: 100,
+                },
+            )
+            .unwrap();
         for (a, b) in solution.potential.iter().zip(&direct.potential) {
-            assert!((a-b).abs() < 1.0e-8, "AC-PCG={a}, normalized-CG={b}");
+            assert!((a - b).abs() < 1.0e-8, "AC-PCG={a}, normalized-CG={b}");
         }
     }
 
@@ -1208,8 +1610,16 @@ mod tests {
         let network = Network::new(
             2,
             vec![
-                Edge { u: 0, v: 1, conductance: 1.0 },
-                Edge { u: 0, v: 1, conductance: 1.0 },
+                Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 1.0,
+                },
+                Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 1.0,
+                },
             ],
         )
         .unwrap();
@@ -1226,8 +1636,16 @@ mod tests {
         let network = Network::new(
             3,
             vec![
-                Edge { u: 0, v: 1, conductance: 1.0 },
-                Edge { u: 0, v: 2, conductance: 1.0 },
+                Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 1.0,
+                },
+                Edge {
+                    u: 0,
+                    v: 2,
+                    conductance: 1.0,
+                },
             ],
         )
         .unwrap();
@@ -1258,8 +1676,16 @@ mod tests {
         let network = Network::new(
             3,
             vec![
-                Edge { u: 1, v: 0, conductance: 1.0 },
-                Edge { u: 1, v: 2, conductance: 1.0 },
+                Edge {
+                    u: 1,
+                    v: 0,
+                    conductance: 1.0,
+                },
+                Edge {
+                    u: 1,
+                    v: 2,
+                    conductance: 1.0,
+                },
             ],
         )
         .unwrap();
@@ -1277,8 +1703,14 @@ mod tests {
         let support = PathSupport {
             edge_mask: vec![true, true, true, true, false],
             paths: vec![
-                CurrentPath { nodes: vec![0, 2, 4], edges: vec![0, 1] },
-                CurrentPath { nodes: vec![1, 3, 5], edges: vec![2, 3] },
+                CurrentPath {
+                    nodes: vec![0, 2, 4],
+                    edges: vec![0, 1],
+                },
+                CurrentPath {
+                    nodes: vec![1, 3, 5],
+                    edges: vec![2, 3],
+                },
             ],
         };
         let membership = support.node_membership(6).unwrap();
@@ -1292,7 +1724,14 @@ mod tests {
     #[test]
     fn rejects_disconnected_or_unbalanced_problems() {
         assert!(matches!(
-            Network::new(3, vec![Edge { u: 0, v: 1, conductance: 1.0 }]),
+            Network::new(
+                3,
+                vec![Edge {
+                    u: 0,
+                    v: 1,
+                    conductance: 1.0
+                }]
+            ),
             Err(Error::Disconnected)
         ));
         assert!(matches!(
@@ -1316,8 +1755,18 @@ mod tests {
 
     #[test]
     fn resistance_sketch_is_exact_for_a_single_tree_edge() {
-        let network = Network::new(2, vec![Edge { u: 0, v: 1, conductance: 4.0 }]).unwrap();
-        let sketch = network.resistance_sketch(7, CgConfig::default(), &mut Rng::new(44)).unwrap();
+        let network = Network::new(
+            2,
+            vec![Edge {
+                u: 0,
+                v: 1,
+                conductance: 4.0,
+            }],
+        )
+        .unwrap();
+        let sketch = network
+            .resistance_sketch(7, CgConfig::default(), &mut Rng::new(44))
+            .unwrap();
         assert_eq!(sketch.dimensions(), 7);
         assert!((sketch.estimate(0, 1).unwrap() - 0.25).abs() < 1.0e-12);
         assert!((sketch.novelty(0, 1, 2.0).unwrap() - 0.5).abs() < 1.0e-12);
@@ -1330,7 +1779,11 @@ mod tests {
         let node_count = 100_000usize;
         let mut edges = Vec::with_capacity(4 * node_count);
         for u in 0..node_count {
-            edges.push(Edge { u, v: (u + 1) % node_count, conductance: 1.0 });
+            edges.push(Edge {
+                u,
+                v: (u + 1) % node_count,
+                conductance: 1.0,
+            });
             let mut x = (u as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
             for _ in 0..3 {
                 x ^= x >> 30;
@@ -1342,7 +1795,11 @@ mod tests {
                 if v == u {
                     v = (v + 1) % node_count;
                 }
-                edges.push(Edge { u, v, conductance: 0.25 });
+                edges.push(Edge {
+                    u,
+                    v,
+                    conductance: 0.25,
+                });
             }
         }
         let build_start = std::time::Instant::now();
@@ -1353,7 +1810,9 @@ mod tests {
         demand[node_count / 2] = -1.0;
         perf.start("electrical_tree");
         let tree_start = std::time::Instant::now();
-        let tree = network.sample_low_stretch_tree(4, &mut Rng::new(0x5157)).unwrap();
+        let tree = network
+            .sample_low_stretch_tree(4, &mut Rng::new(0x5157))
+            .unwrap();
         let tree_s = tree_start.elapsed().as_secs_f64();
         perf.stop("electrical_tree");
         let solve_start = std::time::Instant::now();
@@ -1361,7 +1820,10 @@ mod tests {
         let solution = network
             .solve(
                 &demand,
-                CgConfig { relative_tolerance: 1.0e-6, max_iterations: 500 },
+                CgConfig {
+                    relative_tolerance: 1.0e-6,
+                    max_iterations: 500,
+                },
             )
             .unwrap();
         perf.stop("electrical_solve");
@@ -1369,14 +1831,22 @@ mod tests {
         perf.start("electrical_solve");
         let tree_solve_start = std::time::Instant::now();
         let tree_solution = network.solve_with_tree(
-            &demand, &vec![0.0; node_count],
-            CgConfig { relative_tolerance: 1.0e-6, max_iterations: 500 }, &tree);
+            &demand,
+            &vec![0.0; node_count],
+            CgConfig {
+                relative_tolerance: 1.0e-6,
+                max_iterations: 500,
+            },
+            &tree,
+        );
         let tree_solve_s = tree_solve_start.elapsed().as_secs_f64();
         perf.stop("electrical_solve");
         let (tree_iterations, tree_relres, tree_status) = match &tree_solution {
             Ok(s) => (s.stats.iterations, s.stats.relative_residual, "ok"),
-            Err(Error::DidNotConverge { iterations, relative_residual }) =>
-                (*iterations, *relative_residual, "did_not_converge"),
+            Err(Error::DidNotConverge {
+                iterations,
+                relative_residual,
+            }) => (*iterations, *relative_residual, "did_not_converge"),
             Err(e) => panic!("tree PCG failed structurally: {e}"),
         };
         let warm_start = std::time::Instant::now();
@@ -1384,7 +1854,10 @@ mod tests {
             .solve_with_initial(
                 &demand,
                 &solution.potential,
-                CgConfig { relative_tolerance: 1.0e-6, max_iterations: 500 },
+                CgConfig {
+                    relative_tolerance: 1.0e-6,
+                    max_iterations: 500,
+                },
             )
             .unwrap();
         let warm_s = warm_start.elapsed().as_secs_f64();
@@ -1396,7 +1869,10 @@ mod tests {
             .solve_with_initial(
                 &shifted_demand,
                 &solution.potential,
-                CgConfig { relative_tolerance: 1.0e-6, max_iterations: 500 },
+                CgConfig {
+                    relative_tolerance: 1.0e-6,
+                    max_iterations: 500,
+                },
             )
             .unwrap();
         let shifted_s = shifted_start.elapsed().as_secs_f64();

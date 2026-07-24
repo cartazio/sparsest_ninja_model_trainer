@@ -390,10 +390,6 @@ impl Layout<2> for Csr {
             off: offset as u32,
         })
     }
-
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
-        self.valid_address(address).then_some(address.off as usize)
-    }
 }
 
 impl RectilinearLayout<2> for Csr {

@@ -27,8 +27,10 @@ pub fn strict_regular_path_covers(
     logical_layer: u64,
 ) -> RegularSupport {
     assert!(tokens > 0, "attention support needs at least one token");
-    assert!(degree > 0 && degree <= tokens,
-        "attention degree {degree} must be in 1..={tokens}");
+    assert!(
+        degree > 0 && degree <= tokens,
+        "attention degree {degree} must be in 1..={tokens}"
+    );
     let mut rng = root.stream::<TokenAttentionTopology>(logical_layer);
     let mut targets: Vec<usize> = (0..tokens).collect();
     let mut sources: Vec<usize> = (0..tokens).collect();
@@ -55,16 +57,21 @@ pub fn strict_regular_path_covers(
         let cover = rng.uniform_below(degree as u64) as usize;
         let left = rng.uniform_below(tokens as u64) as usize;
         let mut right = rng.uniform_below((tokens - 1).max(1) as u64) as usize;
-        if tokens == 1 { break; }
-        if right >= left { right += 1; }
+        if tokens == 1 {
+            break;
+        }
+        if right >= left {
+            right += 1;
+        }
         let left_source = covers[cover][left];
         let right_source = covers[cover][right];
         let collides = (0..degree).any(|other| {
             other != cover
-                && (covers[other][left] == right_source
-                    || covers[other][right] == left_source)
+                && (covers[other][left] == right_source || covers[other][right] == left_source)
         });
-        if collides { continue; }
+        if collides {
+            continue;
+        }
         covers[cover][left] = right_source;
         covers[cover][right] = left_source;
         accepted_switches += 1;
@@ -81,11 +88,17 @@ pub fn strict_regular_path_covers(
         debug_assert_eq!(row.len(), degree);
         debug_assert!(row.windows(2).all(|pair| pair[0] != pair[1]));
     }
-    RegularSupport { incoming, proposed_switches, accepted_switches }
+    RegularSupport {
+        incoming,
+        proposed_switches,
+        accepted_switches,
+    }
 }
 
 pub fn add_local_radius(incoming: &mut [Vec<usize>], radius: usize) {
-    if radius == 0 { return; }
+    if radius == 0 {
+        return;
+    }
     let tokens = incoming.len();
     for (target, row) in incoming.iter_mut().enumerate() {
         let first = target.saturating_sub(radius);
@@ -102,16 +115,16 @@ mod tests {
 
     #[test]
     fn colored_switch_chain_preserves_exact_regular_simple_support() {
-        let support = strict_regular_path_covers(
-            257, 10, 8, ExperimentSeed([0x51; 32]), 3,
-        );
+        let support = strict_regular_path_covers(257, 10, 8, ExperimentSeed([0x51; 32]), 3);
         assert_eq!(support.incoming.len(), 257);
         assert!(support.accepted_switches > 0);
         let mut outgoing_degree = vec![0usize; 257];
         for row in &support.incoming {
             assert_eq!(row.len(), 10);
             assert!(row.windows(2).all(|pair| pair[0] < pair[1]));
-            for &source in row { outgoing_degree[source] += 1; }
+            for &source in row {
+                outgoing_degree[source] += 1;
+            }
         }
         assert!(outgoing_degree.into_iter().all(|degree| degree == 10));
     }

@@ -1,11 +1,14 @@
 //! Reusable kernels extracted from the sparse CML experimental binary.
 
-pub mod budget;
 pub mod attention_support;
 pub mod bidi_tree;
+pub mod budget;
 pub mod dense_kernels;
 pub mod electrical;
 pub mod keccak;
 pub mod perf;
 pub mod sampling;
 pub mod scalar_ordering;
+pub mod static_paged_attention;
+pub mod static_paged_qkv;
+pub mod streaming_sink_attention;

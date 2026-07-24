@@ -1,37 +1,47 @@
-use crate::{AddressRange, Index, Layout, MajorOrientation, RectilinearLayout};
+use crate::{AddressRange, Index, Layout, MajorOrientation, RectilinearLayout, Tiled};
 use std::cmp::Ordering;
 
+/// Associative, noncommutative layout composition with an extent-fixed RHS.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NestError<const R: usize> {
-    pub tile: Index<R>,
-    pub inner_block_extent: Index<R>,
-}
-
-/// Associative, noncommutative layout composition.
-///
-/// The stored tile is block-level metadata and must equal the inner layout's
-/// block extent. Element-coordinate decomposition always uses the inner
-/// *logical shape*, never `tile`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Nest<Outer, Inner, const R: usize> {
+pub struct Nest<Outer, Tile, const R: usize> {
     pub outer: Outer,
-    pub tile: Index<R>,
-    pub inner: Inner,
+    pub inner: Tile,
 }
 
-impl<Outer, Inner, const R: usize> Nest<Outer, Inner, R>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NestBuildError {
+    pub axis: usize,
+    pub outer_extent: usize,
+    pub tile_extent: usize,
+}
+
+impl<Outer, Inner, const R: usize> Nest<Outer, Tiled<Inner, R>, R>
 where
+    Outer: Layout<R>,
     Inner: Layout<R>,
 {
-    pub fn new(outer: Outer, tile: Index<R>, inner: Inner) -> Result<Self, NestError<R>> {
-        let inner_block_extent = inner.block_extent();
-        if tile != inner_block_extent {
-            return Err(NestError {
-                tile,
-                inner_block_extent,
-            });
+    pub fn new(outer: Outer, inner: Tiled<Inner, R>) -> Self {
+        Self::try_new(outer, inner).unwrap_or_else(|error| {
+            panic!(
+                "nested extent overflows at axis {}: {} * {}",
+                error.axis, error.outer_extent, error.tile_extent
+            )
+        })
+    }
+
+    pub fn try_new(outer: Outer, inner: Tiled<Inner, R>) -> Result<Self, NestBuildError> {
+        let outer_shape = outer.logical_shape();
+        let tile_shape = inner.logical_shape();
+        for axis in 0..R {
+            outer_shape[axis]
+                .checked_mul(tile_shape[axis])
+                .ok_or(NestBuildError {
+                    axis,
+                    outer_extent: outer_shape[axis],
+                    tile_extent: tile_shape[axis],
+                })?;
         }
-        Ok(Self { outer, tile, inner })
+        Ok(Self { outer, inner })
     }
 
     fn decompose(&self, index: Index<R>) -> (Index<R>, Index<R>) {
@@ -43,18 +53,22 @@ where
     }
 }
 
-impl<Outer, Inner, const R: usize> Layout<R> for Nest<Outer, Inner, R>
+impl<Outer, Inner, const R: usize> Layout<R> for Nest<Outer, Tiled<Inner, R>, R>
 where
     Outer: Layout<R>,
     Inner: Layout<R>,
 {
     type Address = (Outer::Address, Inner::Address);
-    type LogicalForm = Nest<Outer::LogicalForm, Inner::LogicalForm, R>;
+    type LogicalForm = Nest<Outer::LogicalForm, Tiled<Inner::LogicalForm, R>, R>;
 
     fn logical_shape(&self) -> Index<R> {
         let outer = self.outer.logical_shape();
         let inner = self.inner.logical_shape();
-        std::array::from_fn(|axis| outer[axis].saturating_mul(inner[axis]))
+        std::array::from_fn(|axis| {
+            outer[axis]
+                .checked_mul(inner[axis])
+                .expect("Nest construction validated its logical extent")
+        })
     }
 
     fn block_extent(&self) -> Index<R> {
@@ -64,8 +78,7 @@ where
     fn logical_form(&self) -> Self::LogicalForm {
         let outer = self.outer.logical_form();
         let inner = self.inner.logical_form();
-        let tile = inner.block_extent();
-        Nest { outer, tile, inner }
+        Nest::new(outer, inner)
     }
 
     fn compare_index(&self, left: &Index<R>, right: &Index<R>) -> Ordering {
@@ -198,7 +211,7 @@ where
     }
 }
 
-impl<Outer, Inner, const R: usize> RectilinearLayout<R> for Nest<Outer, Inner, R>
+impl<Outer, Inner, const R: usize> RectilinearLayout<R> for Nest<Outer, Tiled<Inner, R>, R>
 where
     Outer: RectilinearLayout<R>,
     Inner: Layout<R>,
@@ -216,12 +229,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Csr, Dense};
+    use crate::{allocation::DeriveAllocationRequirements, Csr, Dense, PaddedDense};
 
-    fn fixture() -> Nest<Csr, Dense<2>, 2> {
+    fn fixture() -> Nest<Csr, Tiled<Dense<2>, 2>, 2> {
         let (outer, _) = Csr::try_from_coords(2, 2, &[(0, 0), (1, 1)]).unwrap();
         let inner = Dense::row([2, 3]);
-        Nest::new(outer, [2, 3], inner).unwrap()
+        Nest::new(outer, Tiled::new(inner))
     }
 
     #[test]
@@ -234,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn decomposition_uses_inner_logical_shape_not_tile_metadata() {
+    fn decomposition_uses_the_tiled_rhs_extent() {
         let layout = fixture();
         let address = layout.to_address([3, 5]).unwrap();
         assert_eq!(layout.to_index(&address), [3, 5]);
@@ -263,15 +276,35 @@ mod tests {
     }
 
     #[test]
-    fn tile_must_equal_inner_block_extent() {
-        let (outer, _) = Csr::try_from_coords(1, 1, &[(0, 0)]).unwrap();
-        let inner = Dense::row([2, 3]);
+    fn rhs_is_tiled_by_construction() {
+        let layout = fixture();
+        assert_eq!(layout.inner.logical_shape(), [2, 3]);
+        assert_eq!(layout.inner.inner().logical_shape(), [2, 3]);
+    }
+
+    #[test]
+    fn nested_addresses_are_not_flattened_into_manifest_ordinals() {
+        let outer = Dense::row([2, 1]);
+        let padded = PaddedDense::row([2, 2], [4, 2]).unwrap();
+        let layout = Nest::new(outer, Tiled::new(padded));
+        let first = layout.to_address([0, 1]).unwrap();
+        let second = layout.to_address([2, 0]).unwrap();
+        assert_ne!(first, second);
+        let plan = layout.storage_plan().unwrap();
+        assert_ne!(plan.locate(&first), plan.locate(&second));
+    }
+
+    #[test]
+    fn construction_rejects_extent_overflow() {
+        let outer = Dense::row([usize::MAX]);
+        let inner = Tiled::new(Dense::row([2]));
         assert_eq!(
-            Nest::new(outer, [1, 1], inner).unwrap_err(),
-            NestError {
-                tile: [1, 1],
-                inner_block_extent: [2, 3]
-            }
+            Nest::try_new(outer, inner),
+            Err(NestBuildError {
+                axis: 0,
+                outer_extent: usize::MAX,
+                tile_extent: 2,
+            })
         );
     }
 }

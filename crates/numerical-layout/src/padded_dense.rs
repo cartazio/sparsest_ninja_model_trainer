@@ -1,6 +1,4 @@
-use crate::{
-    AddressRange, Dense, DenseOrder, Index, Layout, MajorOrientation, RectilinearLayout,
-};
+use crate::{AddressRange, Dense, DenseOrder, Index, Layout, MajorOrientation, RectilinearLayout};
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +67,9 @@ impl<const R: usize> PaddedDense<R> {
     }
 
     fn try_to_index(&self, address: usize) -> Option<Index<R>> {
-        self.allocation.address_as_usize(&address)?;
+        if address >= self.allocation.len() {
+            return None;
+        }
         let index = self.allocation.to_index(&address);
         self.logical.contains(&index).then_some(index)
     }
@@ -82,8 +82,7 @@ impl<const R: usize> PaddedDense<R> {
         if ordinal >= self.logical.len() {
             return None;
         }
-        self.allocation
-            .to_address(self.logical.to_index(&ordinal))
+        self.allocation.to_address(self.logical.to_index(&ordinal))
     }
 }
 
@@ -172,10 +171,6 @@ impl<const R: usize> Layout<R> for PaddedDense<R> {
             .checked_add_signed(displacement)?;
         self.address_at_ordinal(shifted)
     }
-
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
-        self.try_to_index(*address).map(|_| *address)
-    }
 }
 
 impl<const R: usize> RectilinearLayout<R> for PaddedDense<R> {
@@ -201,10 +196,16 @@ mod tests {
         assert_eq!(layout.next_addr(&16), Some(32));
         assert_eq!(layout.prev_addr(&32), Some(16));
         assert_eq!(layout.to_index(&32), [0, 1]);
-        assert_eq!(layout.address_as_usize(&17), None);
+        assert_eq!(layout.to_address([0, 1]), Some(32));
 
         let range = layout.address_range().unwrap();
-        assert_eq!(range, AddressRange { least: 0, greatest: 80 });
+        assert_eq!(
+            range,
+            AddressRange {
+                least: 0,
+                greatest: 80
+            }
+        );
         assert_eq!(layout.address_pop_count(&range), 51);
 
         let mut addresses = Vec::new();

@@ -1,5 +1,6 @@
 use crate::{AddressRange, Index, Layout, MajorOrientation, RectilinearLayout};
 use std::cmp::Ordering;
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseOrder {
@@ -8,6 +9,25 @@ pub enum DenseOrder {
     /// XYZ coordinates with the rightmost dimension innermost.
     Column,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseBuildError {
+    pub axis: usize,
+    pub accumulated_extent: usize,
+    pub axis_extent: usize,
+}
+
+impl fmt::Display for DenseBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "dense extent overflows at axis {}: {} * {}",
+            self.axis, self.accumulated_extent, self.axis_extent
+        )
+    }
+}
+
+impl std::error::Error for DenseBuildError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dense<const R: usize> {
@@ -26,27 +46,47 @@ impl<const R: usize> Dense<R> {
     }
 
     pub fn new(shape: Index<R>, order: DenseOrder) -> Self {
+        Self::try_new(shape, order).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    pub fn try_row(shape: Index<R>) -> Result<Self, DenseBuildError> {
+        Self::try_new(shape, DenseOrder::Row)
+    }
+
+    pub fn try_column(shape: Index<R>) -> Result<Self, DenseBuildError> {
+        Self::try_new(shape, DenseOrder::Column)
+    }
+
+    pub fn try_new(shape: Index<R>, order: DenseOrder) -> Result<Self, DenseBuildError> {
         let mut strides = [0; R];
         let mut stride = 1usize;
         match order {
             DenseOrder::Row => {
                 for axis in 0..R {
                     strides[axis] = stride;
-                    stride = stride.saturating_mul(shape[axis]);
+                    stride = stride.checked_mul(shape[axis]).ok_or(DenseBuildError {
+                        axis,
+                        accumulated_extent: stride,
+                        axis_extent: shape[axis],
+                    })?;
                 }
             }
             DenseOrder::Column => {
                 for axis in (0..R).rev() {
                     strides[axis] = stride;
-                    stride = stride.saturating_mul(shape[axis]);
+                    stride = stride.checked_mul(shape[axis]).ok_or(DenseBuildError {
+                        axis,
+                        accumulated_extent: stride,
+                        axis_extent: shape[axis],
+                    })?;
                 }
             }
         }
-        Self {
+        Ok(Self {
             shape,
             strides,
             order,
-        }
+        })
     }
 
     pub fn order(&self) -> DenseOrder {
@@ -181,10 +221,6 @@ impl<const R: usize> Layout<R> for Dense<R> {
         let shifted = address.checked_add_signed(displacement)?;
         (shifted < self.len()).then_some(shifted)
     }
-
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
-        (*address < self.len()).then_some(*address)
-    }
 }
 
 impl<const R: usize> RectilinearLayout<R> for Dense<R> {
@@ -231,5 +267,25 @@ mod tests {
     fn leaf_block_extent_is_shape() {
         let layout = Dense::row([5, 7]);
         assert_eq!(layout.block_extent(), [5, 7]);
+    }
+
+    #[test]
+    fn construction_rejects_extent_overflow() {
+        assert_eq!(
+            Dense::try_row([usize::MAX, 2]),
+            Err(DenseBuildError {
+                axis: 1,
+                accumulated_extent: usize::MAX,
+                axis_extent: 2,
+            })
+        );
+        assert_eq!(
+            Dense::try_column([2, usize::MAX]),
+            Err(DenseBuildError {
+                axis: 0,
+                accumulated_extent: usize::MAX,
+                axis_extent: 2,
+            })
+        );
     }
 }

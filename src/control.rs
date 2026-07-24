@@ -62,21 +62,33 @@ impl RatioController {
     /// Replace the ratio setpoint (bounded positive). Enables the outer density loop of
     /// a cascade controller to steer the inner λ regulator.
     #[inline]
-    pub fn set_target_ratio(&mut self, r: f32) { self.target_ratio = r.max(1e-9); }
+    pub fn set_target_ratio(&mut self, r: f32) {
+        self.target_ratio = r.max(1e-9);
+    }
 
     /// Reset the EMA state after a structural discontinuity (prune/regrow), so the
     /// observation window does not carry pre-prune penalty statistics.
     /// Do NOT reset λ itself.
     #[inline]
-    pub fn reset_observation_ema(&mut self) { self.penalty_ema = 0.0; self.task_ema = 0.0; }
+    pub fn reset_observation_ema(&mut self) {
+        self.penalty_ema = 0.0;
+        self.task_ema = 0.0;
+    }
 
     /// Loop-state (ckpt): (log_lambda, target_ratio, penalty_ema, task_ema).
     pub fn ckpt_state(&self) -> (f32, f32, f32, f32) {
-        (self.log_lambda, self.target_ratio, self.penalty_ema, self.task_ema)
+        (
+            self.log_lambda,
+            self.target_ratio,
+            self.penalty_ema,
+            self.task_ema,
+        )
     }
     pub fn ckpt_restore(&mut self, st: (f32, f32, f32, f32)) {
-        self.log_lambda = st.0; self.target_ratio = st.1;
-        self.penalty_ema = st.2; self.task_ema = st.3;
+        self.log_lambda = st.0;
+        self.target_ratio = st.1;
+        self.penalty_ema = st.2;
+        self.task_ema = st.3;
     }
 
     /// Observe the lambda-free raw penalty and task loss, then update lambda.
@@ -95,15 +107,14 @@ impl RatioController {
         }
 
         let measured_ratio = self.lambda() * penalty / task;
-        let desired_log_lambda =
-            (self.target_ratio * self.task_ema / self.penalty_ema)
-                .clamp(self.lambda_min, self.lambda_max)
-                .ln();
+        let desired_log_lambda = (self.target_ratio * self.task_ema / self.penalty_ema)
+            .clamp(self.lambda_min, self.lambda_max)
+            .ln();
 
         let delta = ((desired_log_lambda - self.log_lambda) * self.smoothing)
             .clamp(-self.max_log_step, self.max_log_step);
-        self.log_lambda = (self.log_lambda + delta)
-            .clamp(self.lambda_min.ln(), self.lambda_max.ln());
+        self.log_lambda =
+            (self.log_lambda + delta).clamp(self.lambda_min.ln(), self.lambda_max.ln());
 
         measured_ratio
     }

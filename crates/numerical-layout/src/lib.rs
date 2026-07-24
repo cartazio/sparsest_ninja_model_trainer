@@ -4,19 +4,36 @@
 //! and residency are deliberately separate. Coordinates use Carter's XYZ
 //! convention: dimension zero is `x`; row order makes `x` innermost.
 
+mod allocation;
+mod buffer;
+mod csc;
 mod csr;
 mod dense;
 mod nest;
+mod padded;
 mod padded_dense;
+mod paged;
 pub mod slice;
+mod tiled;
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
 
+pub use allocation::{
+    AffineView, AllocateLayout, AllocatedFormat, AllocationError, CompiledAffineRun, StridedIter,
+    StridedValues,
+};
+pub use buffer::{Array, FlatBuffer, StaticPagedStorage};
+pub use csc::{Csc, CscAddress, CscBuildError, CscIndex, EmptyColumnRun};
 pub use csr::{Csr, CsrAddress, CsrBuildError, CsrIndex, EmptyRowRun};
-pub use dense::{Dense, DenseOrder};
-pub use nest::{Nest, NestError};
+pub use dense::{Dense, DenseBuildError, DenseOrder};
+pub use nest::{Nest, NestBuildError};
+pub use padded::{Padded, PaddedLayoutError};
 pub use padded_dense::{PaddedDense, PaddedDenseError};
+pub use paged::{
+    ErasedPage, Paged, PagedAddress, PagedBuildError, StaticPaged, StaticPagedAddress,
+};
+pub use tiled::Tiled;
 
 pub type Index<const R: usize> = [usize; R];
 
@@ -49,7 +66,7 @@ pub trait Layout<const R: usize>: Clone {
     /// Block count at this product layer. Leaves return `logical_shape()`.
     fn block_extent(&self) -> Index<R>;
 
-    /// Canonical format obtained by freshly allocating this logical object.
+    /// Canonical layout for the same logical object, independent of allocation.
     fn logical_form(&self) -> Self::LogicalForm;
 
     /// Total order over logical indices induced by address enumeration.
@@ -104,12 +121,6 @@ pub trait Layout<const R: usize>: Clone {
         Some(current)
     }
 
-    /// Unsafe-in-spirit escape for directly buffer-backed layouts.
-    /// `None` means the address has no universal flat-buffer interpretation.
-    fn address_as_usize(&self, _address: &Self::Address) -> Option<usize> {
-        None
-    }
-
     fn contains(&self, index: &Index<R>) -> bool {
         index
             .iter()
@@ -159,8 +170,6 @@ mod tests {
         for (ordinal, address) in addrs.iter().enumerate() {
             let index = layout.to_index(address);
             assert_eq!(layout.to_address(index), Some(address.clone()));
-            assert_eq!(layout.address_as_usize(address), Some(ordinal));
-
             let expected_prev = ordinal.checked_sub(1).map(|i| addrs[i].clone());
             let expected_next = addrs.get(ordinal + 1).cloned();
             assert_eq!(layout.prev_addr(address), expected_prev);

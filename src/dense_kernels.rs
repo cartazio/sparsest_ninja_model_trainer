@@ -1,7 +1,11 @@
 //! Narrow dense-kernel boundary for attention panels.
 //!
-//! Apple builds use Accelerate directly, without adding a crate dependency.
+//! Apple builds use Accelerate directly. Linux builds may select OpenBLAS or
+//! BLIS through the corresponding Cargo feature.
 //! Other targets retain a scalar oracle for tests and portability.
+
+#[cfg(all(feature = "openblas", feature = "blis"))]
+compile_error!("select at most one system BLAS feature: `openblas` or `blis`");
 
 use numerical_layout::{Dense, Layout, PaddedDense};
 use std::cell::RefCell;
@@ -823,6 +827,22 @@ pub const fn accelerated() -> bool {
 
 #[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
+#[cfg(target_os = "macos")]
+unsafe extern "C" {}
+
+#[cfg(all(target_os = "linux", feature = "openblas"))]
+#[link(name = "openblas")]
+unsafe extern "C" {}
+
+#[cfg(all(target_os = "linux", feature = "blis"))]
+#[link(name = "blis")]
+unsafe extern "C" {}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "openblas"),
+    all(target_os = "linux", feature = "blis")
+))]
 unsafe extern "C" {
     fn cblas_sgemm(
         order: i32,
@@ -867,7 +887,11 @@ pub fn sgemm(
     assert_eq!(b.len(), b_elements);
     assert_eq!(c.len(), m * n);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "openblas"),
+        all(target_os = "linux", feature = "blis")
+    ))]
     unsafe {
         const ROW_MAJOR: i32 = 101;
         const NO_TRANSPOSE: i32 = 111;
@@ -907,7 +931,11 @@ pub fn sgemm(
         return;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "openblas"),
+        all(target_os = "linux", feature = "blis")
+    )))]
     for row in 0..m {
         for column in 0..n {
             let mut sum = 0.0f32;

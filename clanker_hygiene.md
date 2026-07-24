@@ -28,6 +28,35 @@ changeset operation, not ambient cleanup. Preserve logical changeset boundaries.
 10. Generated measurements are not source code. Preserve their provenance,
     hashes, command line, machine, and code state.
 
+## Reboot protocol for big models with small working context
+
+Long tasks need an external cognitive state sheet. A conversation summary is
+not enough: it tends to preserve nouns while dropping rejected branches,
+decision evidence, exact blockers, and which agent is already doing what.
+
+Maintain a short `REBOOT.md` or equivalently obvious task-local sheet containing:
+
+- the exact goal and current continuation point;
+- Carter's hard corrections in project vocabulary;
+- decisions and the evidence that selected them;
+- rejected approaches that must not silently return;
+- facts labeled `verified`, `agent-reported`, or `not done`;
+- live subagent jobs, write scopes, and blockers;
+- clarifying source/code/artifact paths;
+- the exact admission gate before tests, timings, or publication count;
+- the first commands to run after restart.
+
+Keep general operating rules here and task-specific state in the reboot sheet.
+Treat the sheet as an operational artifact, not authority: after restart,
+reload Carter's preferences and skills, read the sheet, inspect live agents,
+then verify the current code and diff before acting.
+
+Subagents are persistent working threads, not disposable prompt calls. Give
+them disjoint write scopes, preserve their ownership across compaction, and do
+not restart their work in the root context. Root coordinates and independently
+checks their code. A green test does not prove that the requested architecture
+or measured fast path was implemented.
+
 ## The rustfmt foot-gun
 
 On 2026-07-21 an agent ran `cargo fmt --all` while the repository contained

@@ -9,7 +9,8 @@
 use std::arch::global_asm;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-global_asm!(r#"
+global_asm!(
+    r#"
     .text
     .arch armv9.2-a+sme2
     .p2align 2
@@ -178,7 +179,9 @@ _nightroad_sme_outer32x32_k4_add:
     ldp d14, d15, [sp, #48]
     ldp d8, d9, [sp], #64
     ret
-"#, options(raw));
+"#,
+    options(raw)
+);
 
 /// `y[16x16] += w_colmajor[16x16] * x_rows[16x16]`.
 ///
@@ -219,12 +222,7 @@ pub unsafe fn outer32x32_add(a: &[f32], b: &[f32], c: &mut [f32], k: usize) {
         );
     }
     unsafe {
-        nightroad_sme_outer32x32_k4_add(
-            a.as_ptr(),
-            b.as_ptr(),
-            c.as_mut_ptr(),
-            k / 4,
-        );
+        nightroad_sme_outer32x32_k4_add(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), k / 4);
     }
 }
 
@@ -243,7 +241,9 @@ mod tests {
                 x[k * 16 + token] = ((k * 11 + token * 5 + 1) as f32).cos();
             }
         }
-        for (i, yi) in y.iter_mut().enumerate() { *yi = i as f32 * 1.0e-4; }
+        for (i, yi) in y.iter_mut().enumerate() {
+            *yi = i as f32 * 1.0e-4;
+        }
         (w, x, y)
     }
 
@@ -252,7 +252,9 @@ mod tests {
         for r in 0..16 {
             for token in 0..16 {
                 let mut acc = y[r * 16 + token];
-                for k in 0..16 { acc += w[k * 16 + r] * x[k * 16 + token]; }
+                for k in 0..16 {
+                    acc += w[k * 16 + r] * x[k * 16 + token];
+                }
                 y[r * 16 + token] = acc;
             }
         }
@@ -293,10 +295,16 @@ mod tests {
         let (w, x, mut actual) = fixture();
         let mut expected = actual;
         scalar_outer16_add(&w, &x, &mut expected);
-        unsafe { super::outer16_add(&w, &x, &mut actual); }
+        unsafe {
+            super::outer16_add(&w, &x, &mut actual);
+        }
         for i in 0..256 {
-            assert!((actual[i] - expected[i]).abs() < 2.0e-6,
-                    "SME2 mismatch at {i}: {} != {}", actual[i], expected[i]);
+            assert!(
+                (actual[i] - expected[i]).abs() < 2.0e-6,
+                "SME2 mismatch at {i}: {} != {}",
+                actual[i],
+                expected[i]
+            );
         }
     }
 
@@ -307,7 +315,9 @@ mod tests {
         let (a, b, mut actual) = fixture32(k);
         let mut expected = actual.clone();
         scalar_outer32x32_add(&a, &b, &mut expected, k);
-        unsafe { super::outer32x32_add(&a, &b, &mut actual, k); }
+        unsafe {
+            super::outer32x32_add(&a, &b, &mut actual, k);
+        }
         for i in 0..actual.len() {
             assert!(
                 (actual[i] - expected[i]).abs() < 8.0e-6,
@@ -326,19 +336,28 @@ mod tests {
         let iters = 500_000usize;
         let flop = (2 * 16 * 16 * 16 * iters) as f64;
         let start = std::time::Instant::now();
-        for _ in 0..iters { unsafe { super::outer16_add(&w, &x, &mut y); } }
+        for _ in 0..iters {
+            unsafe {
+                super::outer16_add(&w, &x, &mut y);
+            }
+        }
         let sme = start.elapsed().as_secs_f64();
         std::hint::black_box(y[0]);
 
         let (_, _, mut ys) = fixture();
         let start = std::time::Instant::now();
-        for _ in 0..iters { scalar_outer16_add(&w, &x, &mut ys); }
+        for _ in 0..iters {
+            scalar_outer16_add(&w, &x, &mut ys);
+        }
         let scalar = start.elapsed().as_secs_f64();
         std::hint::black_box(ys[0]);
-        println!("SME2 outer16+entry={:.2} GF/s scalar-tile={:.2} GF/s speedup={:.2}x",
-                 flop / sme / 1e9, flop / scalar / 1e9, scalar / sme);
+        println!(
+            "SME2 outer16+entry={:.2} GF/s scalar-tile={:.2} GF/s speedup={:.2}x",
+            flop / sme / 1e9,
+            flop / scalar / 1e9,
+            scalar / sme
+        );
     }
-
 
     #[test]
     #[ignore]
@@ -351,7 +370,9 @@ mod tests {
             let flop = (flop_per_call * iters) as f64;
             let start = std::time::Instant::now();
             for _ in 0..iters {
-                unsafe { super::outer32x32_add(&a, &b, &mut c, k); }
+                unsafe {
+                    super::outer32x32_add(&a, &b, &mut c, k);
+                }
             }
             let sme = start.elapsed().as_secs_f64();
             std::hint::black_box(c[0]);

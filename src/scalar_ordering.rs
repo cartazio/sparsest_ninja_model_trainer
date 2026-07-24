@@ -71,19 +71,25 @@ impl Graph {
     }
 
     pub fn from_namespaced_edges(
-        node_count: usize, edges: Vec<(u32, u32)>, namespaces: Vec<u32>,
+        node_count: usize,
+        edges: Vec<(u32, u32)>,
+        namespaces: Vec<u32>,
     ) -> Self {
         assert_eq!(namespaces.len(), node_count);
         Self::from_edges_and_stages(node_count, edges, Some(namespaces))
     }
 
     fn from_edges_and_stages(
-        node_count: usize, edges: Vec<(u32, u32)>, stages: Option<Vec<u32>>,
+        node_count: usize,
+        edges: Vec<(u32, u32)>,
+        stages: Option<Vec<u32>>,
     ) -> Self {
         let mut adjacency = vec![Vec::<u32>::new(); node_count];
         for &(u, v) in &edges {
             assert!((u as usize) < node_count && (v as usize) < node_count);
-            if u == v { continue; }
+            if u == v {
+                continue;
+            }
             adjacency[u as usize].push(v);
             adjacency[v as usize].push(u);
         }
@@ -94,14 +100,24 @@ impl Graph {
         let mut unique = Vec::with_capacity(edges.len());
         for (u, neighbors) in adjacency.iter().enumerate() {
             for &v in neighbors {
-                if u < v as usize { unique.push((u as u32, v)); }
+                if u < v as usize {
+                    unique.push((u as u32, v));
+                }
             }
         }
-        Self { adjacency, edges: unique, namespaces: stages }
+        Self {
+            adjacency,
+            edges: unique,
+            namespaces: stages,
+        }
     }
 
-    pub fn node_count(&self) -> usize { self.adjacency.len() }
-    pub fn edge_count(&self) -> usize { self.edges.len() }
+    pub fn node_count(&self) -> usize {
+        self.adjacency.len()
+    }
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
 
     pub fn identity_order(&self) -> Vec<u32> {
         (0..self.node_count() as u32).collect()
@@ -124,15 +140,23 @@ impl Graph {
         let mut unseen = vec![true; n];
         let mut order = Vec::with_capacity(n);
         while order.len() < n {
-            let start = (0..n).filter(|&v| unseen[v])
-                .min_by_key(|&v| (self.adjacency[v].len(), v)).unwrap();
+            let start = (0..n)
+                .filter(|&v| unseen[v])
+                .min_by_key(|&v| (self.adjacency[v].len(), v))
+                .unwrap();
             let component = self.component(start, &unseen);
             let root = if pseudo_peripheral {
                 self.pseudo_peripheral(component[0], &unseen)
-            } else { start };
+            } else {
+                start
+            };
             let mut part = self.bfs_component(root, &unseen, pseudo_peripheral);
-            if reverse { part.reverse(); }
-            for &v in &part { unseen[v as usize] = false; }
+            if reverse {
+                part.reverse();
+            }
+            for &v in &part {
+                unseen[v as usize] = false;
+            }
             order.extend(part);
         }
         order
@@ -147,7 +171,10 @@ impl Graph {
             out.push(u);
             for &v in &self.adjacency[u] {
                 let v = v as usize;
-                if allowed[v] && !seen[v] { seen[v] = true; queue.push_back(v); }
+                if allowed[v] && !seen[v] {
+                    seen[v] = true;
+                    queue.push_back(v);
+                }
             }
         }
         out
@@ -164,7 +191,9 @@ impl Graph {
                 let v = v as usize;
                 if allowed[v] && distance[v] == usize::MAX {
                     distance[v] = next;
-                    if levels.len() == next { levels.push(Vec::new()); }
+                    if levels.len() == next {
+                        levels.push(Vec::new());
+                    }
                     levels[next].push(v);
                     queue.push_back(v);
                 }
@@ -177,10 +206,16 @@ impl Graph {
         let mut root = start;
         loop {
             let levels = self.levels(root, allowed);
-            let candidate = *levels.last().unwrap().iter()
-                .min_by_key(|&&v| (self.adjacency[v].len(), v)).unwrap();
+            let candidate = *levels
+                .last()
+                .unwrap()
+                .iter()
+                .min_by_key(|&&v| (self.adjacency[v].len(), v))
+                .unwrap();
             let candidate_depth = self.levels(candidate, allowed).len();
-            if candidate_depth <= levels.len() { return candidate; }
+            if candidate_depth <= levels.len() {
+                return candidate;
+            }
             root = candidate;
         }
     }
@@ -192,13 +227,19 @@ impl Graph {
         seen[root] = true;
         while let Some(u) = queue.pop_front() {
             out.push(u as u32);
-            let mut fresh: Vec<usize> = self.adjacency[u].iter().map(|&v| v as usize)
-                .filter(|&v| allowed[v] && !seen[v]).collect();
+            let mut fresh: Vec<usize> = self.adjacency[u]
+                .iter()
+                .map(|&v| v as usize)
+                .filter(|&v| allowed[v] && !seen[v])
+                .collect();
             if degree_ties {
                 fresh.sort_unstable_by_key(|&v| (self.adjacency[v].len(), v));
             }
             for v in fresh {
-                if !seen[v] { seen[v] = true; queue.push_back(v); }
+                if !seen[v] {
+                    seen[v] = true;
+                    queue.push_back(v);
+                }
             }
         }
         out
@@ -216,14 +257,18 @@ impl Graph {
 
     pub fn order_metrics(&self, order: &[u32]) -> OrderMetrics {
         let position = self.positions(order);
-        let mut distances: Vec<usize> = self.edges.iter().map(|&(u, v)| {
-            position[u as usize].abs_diff(position[v as usize])
-        }).collect();
+        let mut distances: Vec<usize> = self
+            .edges
+            .iter()
+            .map(|&(u, v)| position[u as usize].abs_diff(position[v as usize]))
+            .collect();
         distances.sort_unstable();
         let bandwidth = distances.last().copied().unwrap_or(0);
         let mut row_min: Vec<usize> = (0..self.node_count()).map(|v| position[v]).collect();
         let mut last = vec![0usize; self.node_count()];
-        for v in 0..self.node_count() { last[v] = position[v]; }
+        for v in 0..self.node_count() {
+            last[v] = position[v];
+        }
         for &(u, v) in &self.edges {
             let (pu, pv) = (position[u as usize], position[v as usize]);
             row_min[u as usize] = row_min[u as usize].min(pv);
@@ -232,15 +277,22 @@ impl Graph {
             last[v as usize] = last[v as usize].max(pu);
         }
         let profile = (0..self.node_count())
-            .map(|v| (position[v] - row_min[v]) as u64).sum();
+            .map(|v| (position[v] - row_min[v]) as u64)
+            .sum();
         let mut delta = vec![0isize; self.node_count() + 1];
         for v in 0..self.node_count() {
             let begin = position[v];
-            if last[v] > begin { delta[begin] += 1; delta[last[v]] -= 1; }
+            if last[v] > begin {
+                delta[begin] += 1;
+                delta[last[v]] -= 1;
+            }
         }
         let mut active = 0isize;
         let mut vertex_separation = 0usize;
-        for change in delta { active += change; vertex_separation = vertex_separation.max(active as usize); }
+        for change in delta {
+            active += change;
+            vertex_separation = vertex_separation.max(active as usize);
+        }
         OrderMetrics {
             bandwidth,
             edge_p95: percentile_usize(&distances, 0.95),
@@ -265,17 +317,23 @@ impl Graph {
         }
         distances.sort_unstable();
         let tile_bandwidth = distances.last().copied().unwrap_or(0);
-        let mut occupancies: Vec<f64> = blocks.values()
-            .map(|&count| count as f64 / (width * width) as f64).collect();
+        let mut occupancies: Vec<f64> = blocks
+            .values()
+            .map(|&count| count as f64 / (width * width) as f64)
+            .collect();
         occupancies.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let directed_nnz = (2 * self.edge_count()).max(1) as f64;
         let tile_payload = blocks.len() as f64 * (width * width) as f64;
-        let band_slots = if block_count == 0 { 0 } else {
-            (0..block_count).map(|row| {
-                let lo = row.saturating_sub(tile_bandwidth);
-                let hi = (row + tile_bandwidth + 1).min(block_count);
-                hi - lo
-            }).sum::<usize>()
+        let band_slots = if block_count == 0 {
+            0
+        } else {
+            (0..block_count)
+                .map(|row| {
+                    let lo = row.saturating_sub(tile_bandwidth);
+                    let hi = (row + tile_bandwidth + 1).min(block_count);
+                    hi - lo
+                })
+                .sum::<usize>()
         };
         TileMetrics {
             width,
@@ -324,8 +382,10 @@ impl Graph {
             let pair = (namespaces[u as usize], namespaces[v as usize]);
             let distance = local[u as usize].abs_diff(local[v as usize]);
             distances.push(distance);
-            pair_bandwidth.entry(pair)
-                .and_modify(|band| *band = (*band).max(distance)).or_insert(distance);
+            pair_bandwidth
+                .entry(pair)
+                .and_modify(|band| *band = (*band).max(distance))
+                .or_insert(distance);
             *pair_nnz.entry(pair).or_default() += 1;
         }
         distances.sort_unstable();
@@ -353,7 +413,9 @@ impl Graph {
     }
 
     pub fn namespaced_tile_metrics(
-        &self, order: &[u32], width: usize,
+        &self,
+        order: &[u32],
+        width: usize,
     ) -> Option<NamespacedTileMetrics> {
         assert!(width > 0);
         let namespaces = self.namespaces.as_ref()?;
@@ -372,14 +434,24 @@ impl Graph {
                 (local[u as usize] / width, local[v as usize] / width);
             let distance = source_block.abs_diff(target_block);
             distances.push(distance);
-            *blocks.entry((source_namespace, target_namespace,
-                           source_block, target_block)).or_default() += 1;
-            pair_bandwidth.entry((source_namespace, target_namespace))
-                .and_modify(|band| *band = (*band).max(distance)).or_insert(distance);
+            *blocks
+                .entry((
+                    source_namespace,
+                    target_namespace,
+                    source_block,
+                    target_block,
+                ))
+                .or_default() += 1;
+            pair_bandwidth
+                .entry((source_namespace, target_namespace))
+                .and_modify(|band| *band = (*band).max(distance))
+                .or_insert(distance);
         }
         distances.sort_unstable();
-        let mut occupancies: Vec<f64> = blocks.values()
-            .map(|&count| count as f64 / (width * width) as f64).collect();
+        let mut occupancies: Vec<f64> = blocks
+            .values()
+            .map(|&count| count as f64 / (width * width) as f64)
+            .collect();
         occupancies.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mut band_slots = 0usize;
         for (&(source_namespace, target_namespace), &band) in &pair_bandwidth {
@@ -410,20 +482,32 @@ impl Graph {
 }
 
 fn percentile_usize(sorted: &[usize], fraction: f64) -> usize {
-    if sorted.is_empty() { return 0; }
+    if sorted.is_empty() {
+        return 0;
+    }
     sorted[((sorted.len() - 1) as f64 * fraction).ceil() as usize]
 }
 
 fn percentile_f64(sorted: &[f64], fraction: f64) -> f64 {
-    if sorted.is_empty() { return 0.0; }
+    if sorted.is_empty() {
+        return 0.0;
+    }
     sorted[((sorted.len() - 1) as f64 * fraction).ceil() as usize]
 }
 
 pub fn print_report(graph: &Graph, tile_widths: &[usize]) {
-    println!("ORDER_GRAPH nodes={} edges={}", graph.node_count(), graph.edge_count());
+    println!(
+        "ORDER_GRAPH nodes={} edges={}",
+        graph.node_count(),
+        graph.edge_count()
+    );
     let bfs = graph.bfs_order();
     let rcm = graph.rcm_order();
-    let orders = [("identity", graph.identity_order()), ("bfs", bfs), ("rcm", rcm)];
+    let orders = [
+        ("identity", graph.identity_order()),
+        ("bfs", bfs),
+        ("rcm", rcm),
+    ];
     for (name, order) in orders {
         let m = graph.order_metrics(&order);
         println!("ORDER name={} bandwidth={} edge_p95={} edge_p99={} edge_p999={} profile={} vertex_separation={}",
@@ -461,8 +545,10 @@ mod tests {
 
     #[test]
     fn scalar_order_precedes_tile_measurement() {
-        let graph = Graph::from_edges(8, vec![(0, 7), (7, 1), (1, 6), (6, 2),
-            (2, 5), (5, 3), (3, 4)]);
+        let graph = Graph::from_edges(
+            8,
+            vec![(0, 7), (7, 1), (1, 6), (6, 2), (2, 5), (5, 3), (3, 4)],
+        );
         let identity = graph.order_metrics(&graph.identity_order());
         let bfs_order = graph.bfs_order();
         let bfs = graph.order_metrics(&bfs_order);
@@ -475,7 +561,8 @@ mod tests {
     fn rcm_is_a_permutation_across_components() {
         let graph = Graph::from_edges(7, vec![(0, 2), (2, 4), (1, 3)]);
         let order = graph.rcm_order();
-        let mut sorted = order.clone(); sorted.sort_unstable();
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
         assert_eq!(sorted, (0..7).collect::<Vec<u32>>());
     }
 }

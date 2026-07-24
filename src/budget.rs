@@ -14,7 +14,9 @@ pub struct MatrixShape {
 
 impl MatrixShape {
     pub fn ambient(self) -> usize {
-        self.rows.checked_mul(self.cols).expect("matrix ambient overflow")
+        self.rows
+            .checked_mul(self.cols)
+            .expect("matrix ambient overflow")
     }
 }
 
@@ -54,7 +56,11 @@ pub fn apportion_exact(
     }
 
     let remaining = budget - minimum;
-    let available: Vec<usize> = capacities.iter().zip(minimums).map(|(c, m)| c - m).collect();
+    let available: Vec<usize> = capacities
+        .iter()
+        .zip(minimums)
+        .map(|(c, m)| c - m)
+        .collect();
     let available_total: usize = available.iter().sum();
     if available_total == 0 {
         return Ok(minimums.to_vec());
@@ -115,15 +121,50 @@ pub mod gemma4_31b {
             let q_width = N_Q_HEAD * head_dim;
             let kv_width = kv_heads * head_dim;
             shapes.extend([
-                MatrixShape { layer, role: "q", rows: q_width, cols: D_MODEL },
-                MatrixShape { layer, role: "k", rows: kv_width, cols: D_MODEL },
-                MatrixShape { layer, role: "o", rows: D_MODEL, cols: q_width },
-                MatrixShape { layer, role: "gate", rows: D_FF, cols: D_MODEL },
-                MatrixShape { layer, role: "up", rows: D_FF, cols: D_MODEL },
-                MatrixShape { layer, role: "down", rows: D_MODEL, cols: D_FF },
+                MatrixShape {
+                    layer,
+                    role: "q",
+                    rows: q_width,
+                    cols: D_MODEL,
+                },
+                MatrixShape {
+                    layer,
+                    role: "k",
+                    rows: kv_width,
+                    cols: D_MODEL,
+                },
+                MatrixShape {
+                    layer,
+                    role: "o",
+                    rows: D_MODEL,
+                    cols: q_width,
+                },
+                MatrixShape {
+                    layer,
+                    role: "gate",
+                    rows: D_FF,
+                    cols: D_MODEL,
+                },
+                MatrixShape {
+                    layer,
+                    role: "up",
+                    rows: D_FF,
+                    cols: D_MODEL,
+                },
+                MatrixShape {
+                    layer,
+                    role: "down",
+                    rows: D_MODEL,
+                    cols: D_FF,
+                },
             ]);
             if !is_full_attention(layer) {
-                shapes.push(MatrixShape { layer, role: "v", rows: kv_width, cols: D_MODEL });
+                shapes.push(MatrixShape {
+                    layer,
+                    role: "v",
+                    rows: kv_width,
+                    cols: D_MODEL,
+                });
             }
         }
         shapes
@@ -146,7 +187,12 @@ mod tests {
     fn gemma4_31b_ledgers_exact_10m_and_20m_supports() {
         let shapes = gemma4_31b::linear_shapes();
         assert_eq!(shapes.len(), 410);
-        assert_eq!((0..60).filter(|&l| gemma4_31b::is_full_attention(l)).count(), 10);
+        assert_eq!(
+            (0..60)
+                .filter(|&l| gemma4_31b::is_full_attention(l))
+                .count(),
+            10
+        );
         let capacities: Vec<usize> = shapes.iter().map(|s| s.ambient()).collect();
         assert_eq!(capacities.iter().sum::<usize>(), 29_286_727_680);
         let minimums = vec![1usize; shapes.len()];

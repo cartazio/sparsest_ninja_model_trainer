@@ -16,4 +16,8 @@
 /.corpus-cache/
 /tmp/
 /node_modules/
+/benches/results/
+/benches/reference/bin/
+/benches/reference/build/
+/benches/**/*.log
 notes/*.log

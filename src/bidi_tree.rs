@@ -712,11 +712,7 @@ mod tests {
         let parameters = CellParams {
             values: [0.1; PARAM_COUNT],
         };
-        let evaluation = evaluate(
-            &parameters,
-            &observations,
-            Mechanism::BIDIRECTIONAL,
-        );
+        let evaluation = evaluate(&parameters, &observations, Mechanism::BIDIRECTIONAL);
         assert_eq!(evaluation.leaf_states.len(), 17);
         assert_eq!(evaluation.states.len(), 33);
         assert_eq!(

@@ -1147,8 +1147,8 @@ impl Model {
                                 .wrapping_add(head as u64);
                             let mut random = control_seed
                                 .stream::<crate::sampling::domain::AttentionProbeControl>(
-                                    logical_object,
-                                );
+                                logical_object,
+                            );
                             for &budget in &probe.reconstruction_budgets {
                                 let (haar, negative_mass) =
                                     crate::attention_probe::reconstruct_haar(probabilities, budget);

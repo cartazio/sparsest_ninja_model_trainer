@@ -20,9 +20,15 @@ fn record(size: usize) {
     CALLS.fetch_add(1, Relaxed);
     BYTES.fetch_add(size as u64, Relaxed);
     match size {
-        64 => { CALLS_64.fetch_add(1, Relaxed); }
-        8192 => { CALLS_8K.fetch_add(1, Relaxed); }
-        16384 => { CALLS_16K.fetch_add(1, Relaxed); }
+        64 => {
+            CALLS_64.fetch_add(1, Relaxed);
+        }
+        8192 => {
+            CALLS_8K.fetch_add(1, Relaxed);
+        }
+        16384 => {
+            CALLS_16K.fetch_add(1, Relaxed);
+        }
         _ => {}
     }
 }
