@@ -5,6 +5,7 @@
 #[path = "src/keccak.rs"]
 mod keccak;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -28,7 +29,7 @@ fn git_text(args: &[&str]) -> Option<String> {
 }
 
 fn source_paths() -> Option<Vec<PathBuf>> {
-    let mut args = vec![
+    let mut candidate_args = vec![
         "ls-files",
         "-z",
         "--cached",
@@ -36,16 +37,61 @@ fn source_paths() -> Option<Vec<PathBuf>> {
         "--exclude-standard",
         "--",
     ];
-    args.extend(BUILD_INPUTS);
-    let output = git(&args)?;
-    let mut paths: Vec<PathBuf> = output
+    candidate_args.extend(BUILD_INPUTS);
+    let candidates = git(&candidate_args)?;
+    let mut deleted_args = vec!["ls-files", "-z", "--deleted", "--"];
+    deleted_args.extend(BUILD_INPUTS);
+    let deleted: HashSet<PathBuf> = git(&deleted_args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
         .collect();
+    let mut paths: Vec<PathBuf> = candidates
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+        // The index supplies tracked candidates; `--others` overlays untracked
+        // destinations; `--deleted` subtracts worktree deletions. This is the
+        // effective working-tree path set, including an unstaged rename.
+        .filter(|path| !deleted.contains(path))
+        .collect();
     paths.sort();
     paths.dedup();
     Some(paths)
+}
+
+fn collect_files(path: PathBuf, paths: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        paths.push(path);
+        return;
+    }
+    if !path.is_dir() {
+        return;
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&path)
+        .unwrap_or_else(|error| panic!("read build input directory {}: {error}", path.display()))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|error| {
+                    panic!("read build input entry in {}: {error}", path.display())
+                })
+                .path()
+        })
+        .collect();
+    entries.sort();
+    for entry in entries {
+        collect_files(entry, paths);
+    }
+}
+
+fn filesystem_source_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for input in BUILD_INPUTS {
+        collect_files(PathBuf::from(input), &mut paths);
+    }
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 fn source_sha3_256(paths: &[PathBuf]) -> String {
@@ -70,13 +116,14 @@ fn main() {
     let commit = git_text(&["rev-parse", "HEAD"]).unwrap_or_else(|| "nogit".into());
     let short = commit.get(..12).unwrap_or(&commit);
     let paths = source_paths().unwrap_or_else(|| {
-        println!("cargo:warning=Git source inventory unavailable; source digest is incomplete");
-        BUILD_INPUTS
-            .iter()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .collect()
+        println!("cargo:warning=Git source inventory unavailable; using filesystem inventory");
+        filesystem_source_paths()
     });
+    // Directory watches are required for untracked file creation and unstaged
+    // deletion/rename. Per-file watches alone cannot observe a new path.
+    for input in BUILD_INPUTS {
+        println!("cargo:rerun-if-changed={input}");
+    }
     for path in &paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }
