@@ -1,0 +1,172 @@
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/DELIVERY_stage2.md /home/claude/nightroad_fixed/DELIVERY_stage2.md
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/DELIVERY_stage2.md	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/DELIVERY_stage2.md	2026-07-24 01:34:08.901159994 +0000
+@@ -73,14 +73,14 @@
+ - `to_full()` — reference conversion to `d × d` for tests
+ - `DensityMatrix::from_pure` — reference implementation for grad-checking
+ 
+-Tests verify the load-bearing physical properties:
++Tests verify the physical properties the reframe depends on:
+ 
+ - Pure states and uniform mixtures both have `tr(ρ) = 1`
+ - Rank-1 factored form agrees with full pure-state ρ pointwise
+ - `overlap(|ψ_1⟩⟨ψ_1|, |ψ_2⟩⟨ψ_2|) = |⟨ψ_1|ψ_2⟩|²`
+ - Unitary conjugation preserves trace
+ - **Shared unitary conjugation preserves overlap**: `tr(WρWᵀ WρWᵀ) = tr(ρρ)`.
+-  Physically load-bearing — this is exactly why the density-matrix reframe
++  This is the invariant the whole reframe rests on — exactly why the density-matrix approach
+   dissolves the gauge transport problem.
+ 
+ Staged for next iteration: `SemanticState::Mixed(LowRankRho)` variant on the
+@@ -177,7 +177,7 @@
+ 
+ ## Verified property
+ 
+-The load-bearing physical claim of the density-matrix reframe — that shared
++The central physical claim of the density-matrix reframe — that shared
+ unitary conjugation preserves overlap — is now a passing test:
+ 
+ ```rust
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/SCIENCE_results_v2.md /home/claude/nightroad_fixed/SCIENCE_results_v2.md
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/SCIENCE_results_v2.md	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/SCIENCE_results_v2.md	2026-07-24 01:33:42.044903444 +0000
+@@ -149,7 +149,7 @@
+    equation, differentiated once, becomes a competitive phase-family
+    nonlinearity for deep networks.
+ 
+-4. **η is the load-bearing hyperparameter.** Not the coupling matrix `W`,
++4. **η is the hyperparameter that matters.** Not the coupling matrix `W`,
+    not the natural frequency `ω`, but the step size. This is again a
+    direct parallel to the physics: the ratio `η · ‖W‖ / ‖ω‖` controls
+    the synchronization/chaos transition.
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/bake_off.rs /home/claude/nightroad_fixed/crates/semantic-cells/src/bake_off.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/bake_off.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/crates/semantic-cells/src/bake_off.rs	2026-07-24 01:33:22.133631752 +0000
+@@ -259,7 +259,7 @@
+ 
+     #[test]
+     fn complex_rotation_bake_off_row_is_flat_at_one() {
+-        // The load-bearing check: at all depths, complex_rotation should give exactly 1.0.
++        // The check that matters: at all depths, complex_rotation should give exactly 1.0.
+         let d = 8;
+         let depths = [1, 4, 16, 64];
+         let n_seeds = 8;
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/cell_contract.rs /home/claude/nightroad_fixed/crates/semantic-cells/src/cell_contract.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/cell_contract.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/crates/semantic-cells/src/cell_contract.rs	2026-07-24 01:33:17.295826319 +0000
+@@ -2,7 +2,7 @@
+ //! must pass.
+ //!
+ //! Modeled on [`numerical_layout::tests::assert_core_laws`] in the kit's own
+-//! numerical-layout crate: one call verifies the load-bearing properties of
++//! numerical-layout crate: one call verifies the critical properties of
+ //! the trait so a new cell impl needs one test line to gain coverage.
+ //!
+ //! The battery runs at multiple seeds and (where applicable) at multiple
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/cells_complex.rs /home/claude/nightroad_fixed/crates/semantic-cells/src/cells_complex.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/cells_complex.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/crates/semantic-cells/src/cells_complex.rs	2026-07-24 01:33:36.649522711 +0000
+@@ -195,7 +195,7 @@
+ 
+     #[test]
+     fn norm_preserved_through_depth_256() {
+-        // The load-bearing property: at T=256, norm is still preserved to float precision.
++        // The property under test: at T=256, norm is still preserved to float precision.
+         let d = 8;
+         let cell = ComplexRotation {
+             d,
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/kuramoto_gate.rs /home/claude/nightroad_fixed/crates/semantic-cells/src/kuramoto_gate.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/kuramoto_gate.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/crates/semantic-cells/src/kuramoto_gate.rs	2026-07-24 01:33:31.956542573 +0000
+@@ -438,7 +438,7 @@
+ 
+     #[test]
+     fn norm_preservation_through_depth_128() {
+-        // The load-bearing property: composition through depth 128 keeps
++        // The property under test: composition through depth 128 keeps
+         // ‖s‖ within tight relative tolerance. This is what RadialGate
+         // Softplus fails; KuramotoGate should pass.
+         let d = 6;
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/mixed_state.rs /home/claude/nightroad_fixed/crates/semantic-cells/src/mixed_state.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/crates/semantic-cells/src/mixed_state.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/crates/semantic-cells/src/mixed_state.rs	2026-07-24 01:33:26.863610053 +0000
+@@ -365,7 +365,7 @@
+     fn overlap_preserved_under_shared_unitary() {
+         // If both ρ_1 and ρ_2 are conjugated by the SAME unitary W, their
+         // overlap is preserved: tr(W ρ_1 W† W ρ_2 W†) = tr(W ρ_1 ρ_2 W†) = tr(ρ_1 ρ_2).
+-        // This is a physically load-bearing property.
++        // This invariant is what makes the density-matrix reframe work.
+         let d = 4;
+         let p1 = {
+             let x = crate::test_util::seeded_uniform(40, 2 * d);
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/notes/augment_then_squeeze_connectivity_super_science_v1_20260722T072509NYC_b4982c606a34.md /home/claude/nightroad_fixed/notes/augment_then_squeeze_connectivity_super_science_v1_20260722T072509NYC_b4982c606a34.md
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/notes/augment_then_squeeze_connectivity_super_science_v1_20260722T072509NYC_b4982c606a34.md	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/notes/augment_then_squeeze_connectivity_super_science_v1_20260722T072509NYC_b4982c606a34.md	2026-07-24 01:34:29.721683541 +0000
+@@ -88,7 +88,7 @@
+ - binary, ternary, quaternary, and mixed-radix geometry remain live hypotheses;
+ - the live `bidi_tree` module is a scalar mechanism probe, not the multi-centered trainer.
+ 
+-The July multi-centered architecture is richer: shared phase-shifted interval substrates, anchor-centered virtual traversals, explicit upward sibling interaction, and sparse specialized downward reinterpretation. Its load-bearing rule is: **share upward facts; specialize downward reinterpretations**.
++The July multi-centered architecture is richer: shared phase-shifted interval substrates, anchor-centered virtual traversals, explicit upward sibling interaction, and sparse specialized downward reinterpretation. Its governing rule is: **share upward facts; specialize downward reinterpretations**.
+ 
+ ## Critical gaps in the current implementation
+ 
+@@ -139,7 +139,7 @@
+ 
+ ### 6. The current keep score is local while useful connectivity is complementary
+ 
+-`|w| sqrt(v_hat)` is a good load-bearing-coordinate signal, but an edge may matter only as part of a route, alternating cycle, sibling interaction, or bridge. Conversely, several individually active edges may be redundant. The squeeze needs both coordinate evidence and group feasibility.
++`|w| sqrt(v_hat)` is a good per-coordinate importance signal, but an edge may matter only as part of a route, alternating cycle, sibling interaction, or bridge. Conversely, several individually active edges may be redundant. The squeeze needs both coordinate evidence and group feasibility.
+ 
+ ### 7. G6/G8 only returns to the target gradually
+ 
+diff -ru '--exclude=.git' '--exclude=vendor' '--exclude=*.lock' '--exclude=*.zip' wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/src/sparse.rs /home/claude/nightroad_fixed/src/sparse.rs
+--- wirtinger/sparsest_ninja_wirtinger_axes_20260723T1259NYC_5b864d6e81e5/src/sparse.rs	2026-07-23 16:59:51.000000000 +0000
++++ /home/claude/nightroad_fixed/src/sparse.rs	2026-07-24 01:33:12.036599271 +0000
+@@ -282,11 +282,18 @@
+ /// the key derives from the ambient coordinate (matrix_id,row,col), never the CSR offset.
+ pub fn stable_coord_key(matrix_id: u64, row: u32, col: u32) -> u64 {
+     const DOMAIN: &[u8] = b"cml/g2/rank-key/v1";
+-    let mut buf = Vec::with_capacity(DOMAIN.len() + 8 + 4 + 4);
+-    buf.extend_from_slice(DOMAIN);
+-    buf.extend_from_slice(&matrix_id.to_le_bytes());
+-    buf.extend_from_slice(&row.to_le_bytes());
+-    buf.extend_from_slice(&col.to_le_bytes());
++    const PREIMAGE_LEN: usize = 18 + 8 + 4 + 4; // DOMAIN.len() + fields
++    let mut buf = [0u8; PREIMAGE_LEN];
++    let mut off = 0;
++    for bytes in [
++        DOMAIN,
++        &matrix_id.to_le_bytes(),
++        &row.to_le_bytes(),
++        &col.to_le_bytes(),
++    ] {
++        buf[off..off + bytes.len()].copy_from_slice(bytes);
++        off += bytes.len();
++    }
+     let d = keccak256(&buf);
+     u64::from_le_bytes(d[..8].try_into().unwrap())
+ }
+@@ -491,10 +498,10 @@
+         let (csr, order) = Csr::from_coords(rows, cols, &coords);
+         let adjoint = BlockedAdjointView::from_csr(&csr);
+         let n = csr.nnz();
++        let _ = order; // iid normal init: permutation is a no-op on the distribution
+         let mut val = vec![0f32; n];
+-        for (new_off, &k) in order.iter().enumerate() {
+-            let _ = k;
+-            val[new_off] = rng.next_normal() * std;
++        for off in 0..n {
++            val[off] = rng.next_normal() * std;
+         }
+         SparseMat {
+             csr,
+@@ -2064,7 +2071,7 @@
+         pen
+     }
+ 
+-    /// CML keep-score |w|*(sqrt(v_hat)+eps): high for load-bearing (high-contribution) axes.
++    /// CML keep-score |w|*(sqrt(v_hat)+eps): high for high-contribution axes.
+     pub fn keep_score(&self, off: usize, eps: f32) -> f32 {
+         let sqrt_v = (0.5 * self.log_vhat(off)).exp();
+         self.val[off].abs() * (sqrt_v + eps)

@@ -8,15 +8,33 @@ mod csr;
 mod dense;
 mod nest;
 mod padded_dense;
+mod paged;
+pub mod access;
+pub mod array;
+pub mod elim;
+pub mod layout_array;
+pub mod leapfrog;
+pub mod fibered;
 pub mod slice;
+pub mod sparse1d;
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
 
 pub use csr::{Csr, CsrAddress, CsrBuildError, CsrIndex, EmptyRowRun};
+pub use access::{Access, TaggedAccess};
+pub use array::{Array, BlockError};
+pub use elim::{AxisOutcome, ElimSlice, SliceBoundsError};
+pub use fibered::{ChunkAxis, Fibered};
+pub use leapfrog::leapfrog_dot;
+pub use layout_array::{LayoutArray, LayoutArrayMut, ProjectArray, Sparse1dView, View};
+pub use sparse1d::{Sparse1d, Sparse1dAddress};
 pub use dense::{Dense, DenseOrder};
 pub use nest::{Nest, NestError};
 pub use padded_dense::{PaddedDense, PaddedDenseError};
+pub use paged::{
+    PagedAddress, PagedBuildError, PagedCol, PagedColTile, PagedRow, PagedRowTile,
+};
 
 pub type Index<const R: usize> = [usize; R];
 
@@ -104,10 +122,27 @@ pub trait Layout<const R: usize>: Clone {
         Some(current)
     }
 
-    /// Unsafe-in-spirit escape for directly buffer-backed layouts.
-    /// `None` means the address has no universal flat-buffer interpretation.
-    fn address_as_usize(&self, _address: &Self::Address) -> Option<usize> {
-        None
+    /// Position of `address` in this layout's own enumeration, counting from
+    /// zero at [`Layout::address_range`]'s least address.
+    ///
+    /// This is a *count*, not a buffer offset. A layout does not know where
+    /// or whether its values are stored — they may live in several
+    /// allocations, in another memory tier, in a packed representation with
+    /// no addressable element, or nowhere at all because they are computed.
+    /// Storage is the array's concern; see `layout_array::LayoutArray`.
+    ///
+    /// The default derives the rank from [`Layout::address_pop_count`], so
+    /// any layout that can count an address interval gets this for free.
+    /// Implementors override only when they can answer in closed form.
+    fn address_rank(&self, address: &Self::Address) -> Option<usize> {
+        let range = self.address_range()?;
+        Some(
+            self.address_pop_count(&AddressRange {
+                least: range.least,
+                greatest: address.clone(),
+            })
+            .checked_sub(1)?,
+        )
     }
 
     fn contains(&self, index: &Index<R>) -> bool {
@@ -159,7 +194,7 @@ mod tests {
         for (ordinal, address) in addrs.iter().enumerate() {
             let index = layout.to_index(address);
             assert_eq!(layout.to_address(index), Some(address.clone()));
-            assert_eq!(layout.address_as_usize(address), Some(ordinal));
+            assert_eq!(layout.address_rank(address), Some(ordinal));
 
             let expected_prev = ordinal.checked_sub(1).map(|i| addrs[i].clone());
             let expected_next = addrs.get(ordinal + 1).cloned();

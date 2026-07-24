@@ -61,6 +61,21 @@ where
         self.outer.logical_shape()
     }
 
+    fn address_rank(&self, address: &Self::Address) -> Option<usize> {
+        // Flat interpretation exists iff both levels have one: the nest
+        // enumerates inner-exhaust-then-outer-step, so the ordinal is
+        // outer_ordinal * inner_volume + inner_ordinal.
+        let outer_ord = self.outer.address_rank(&address.0)?;
+        let inner_ord = self.inner.address_rank(&address.1)?;
+        // Stride is the MANIFEST address count of the inner layout (equals
+        // logical volume for dense inners, nnz for sparse inners).
+        let inner_manifest = self
+            .inner
+            .address_range()
+            .map(|r| self.inner.address_pop_count(&r))?;
+        Some(outer_ord * inner_manifest + inner_ord)
+    }
+
     fn logical_form(&self) -> Self::LogicalForm {
         let outer = self.outer.logical_form();
         let inner = self.inner.logical_form();
@@ -185,16 +200,40 @@ where
     }
 
     fn address_pop_count(&self, range: &AddressRange<Self::Address>) -> usize {
-        let mut count = 1usize;
-        let mut cursor = range.least.clone();
-        while cursor != range.greatest {
-            let Some(next) = self.next_addr(&cursor) else {
-                return 0;
-            };
-            cursor = next;
-            count += 1;
+        // Closed form: split on the outer component instead of stepping.
+        // Same-outer: delegate to the inner. Different-outer: partial inner
+        // count at each end plus full inner strides for the outer addresses
+        // strictly between. O(depth) for dense compositions instead of the
+        // O(n) next_addr walk this replaces.
+        let lo = &range.least;
+        let hi = &range.greatest;
+        if lo.0 == hi.0 {
+            return self.inner.address_pop_count(&AddressRange {
+                least: lo.1.clone(),
+                greatest: hi.1.clone(),
+            });
         }
-        count
+        let Some(inner_range) = self.inner.address_range() else {
+            return 0;
+        };
+        let inner_full = self.inner.address_pop_count(&inner_range);
+        // count from lo.1 to inner greatest
+        let head = self.inner.address_pop_count(&AddressRange {
+            least: lo.1.clone(),
+            greatest: inner_range.greatest.clone(),
+        });
+        // count from inner least to hi.1
+        let tail = self.inner.address_pop_count(&AddressRange {
+            least: inner_range.least.clone(),
+            greatest: hi.1.clone(),
+        });
+        // outer addresses strictly between lo.0 and hi.0
+        let outer_span = self.outer.address_pop_count(&AddressRange {
+            least: lo.0.clone(),
+            greatest: hi.0.clone(),
+        });
+        let middle = outer_span.saturating_sub(2);
+        head + middle.saturating_mul(inner_full) + tail
     }
 }
 
@@ -215,6 +254,65 @@ where
 
 #[cfg(test)]
 mod tests {
+    // rectangular (non-square) tile: core laws must hold with per-axis
+    // asymmetric extents — the BLIS 6x16-style register tile as a layout.
+    #[test]
+    fn depth3_nested_layout_builds() {
+        use crate::{Dense, Layout, Nest};
+        let slab = Dense::column([8usize, 4usize]);
+        let page_grid = Dense::row([1usize, 3usize]);
+        let page = Nest::new(page_grid, slab.block_extent(), slab).unwrap();
+        assert_eq!(page.logical_shape(), [8, 12]);
+        let store_grid = Dense::row([1usize, 2usize]);
+        let store = Nest::new(store_grid, page.block_extent(), page).unwrap();
+        assert_eq!(store.logical_shape(), [8, 24]);
+        let addr = store.to_address([3, 17]).unwrap();
+        let ord = store.address_rank(&addr).unwrap();
+        // Verify ordinal is the enumeration rank (walk next_addr and count)
+        let range = store.address_range().unwrap();
+        let mut cursor = range.least.clone();
+        let mut expected_ord = 0usize;
+        loop {
+            if cursor == addr { break; }
+            expected_ord += 1;
+            cursor = store.next_addr(&cursor).expect("walk");
+        }
+        assert_eq!(ord, expected_ord, "ordinal must equal enumeration rank");
+        let idx = store.to_index(&addr);
+        assert_eq!(idx, [3, 17]);
+    }
+
+        #[test]
+    fn rectangular_tile_nest_passes_core_laws() {
+        use crate::{Dense, Layout};
+        use crate::tests::assert_core_laws;
+        // inner tile 16 wide (x) by 6 tall (y); outer grid 2x3.
+        let inner = Dense::row([16, 6]);
+        let outer = Dense::row([2, 3]);
+        let nest = crate::Nest::new(outer, inner.block_extent(), inner).unwrap();
+        assert_eq!(nest.logical_shape(), [32, 18]);
+        assert_core_laws(&nest);
+    }
+
+    // ordinal law at depth 2 with the new address_as_usize
+    #[test]
+    fn nested_ordinals_are_enumeration_rank() {
+        use crate::{Dense, Layout};
+        let inner = Dense::row([4, 4]);
+        let outer = Dense::row([3, 3]);
+        let nest = crate::Nest::new(outer, inner.block_extent(), inner).unwrap();
+        let range = nest.address_range().unwrap();
+        let mut cursor = range.least.clone();
+        let mut ordinal = 0usize;
+        loop {
+            assert_eq!(nest.address_rank(&cursor), Some(ordinal));
+            ordinal += 1;
+            let Some(next) = nest.next_addr(&cursor) else { break };
+            cursor = next;
+        }
+        assert_eq!(ordinal, 12 * 12);
+    }
+
     use super::*;
     use crate::{Csr, Dense};
 

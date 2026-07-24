@@ -182,7 +182,7 @@ impl<const R: usize> Layout<R> for Dense<R> {
         (shifted < self.len()).then_some(shifted)
     }
 
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
+    fn address_rank(&self, address: &Self::Address) -> Option<usize> {
         (*address < self.len()).then_some(*address)
     }
 }
