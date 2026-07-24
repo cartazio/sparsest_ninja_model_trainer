@@ -281,6 +281,17 @@ pub struct AffineView<'a, A, T> {
     values: AffineValues<'a, T>,
 }
 
+/// A mutable address-driven affine view over an allocated format.
+///
+/// The run has already been checked against the allocation that created it.
+/// Mutation therefore remains in address space: callers receive either the
+/// complete contiguous run or checked element access through a strided run,
+/// never a storage offset.
+pub struct AffineViewMut<'a, A, T> {
+    addresses: &'a [A],
+    values: AffineValuesMut<'a, T>,
+}
+
 /// An opaque affine run compiled once and reused without allocation.
 pub struct CompiledAffineRun<A> {
     addresses: Vec<A>,
@@ -289,14 +300,47 @@ pub struct CompiledAffineRun<A> {
     plan_id: u64,
 }
 
+impl<A> CompiledAffineRun<A> {
+    /// First flat-storage slot of this already-validated affine run.
+    pub fn storage_first(&self) -> usize {
+        self.first
+    }
+
+    /// Flat-storage stride of this already-validated affine run.
+    pub fn storage_stride(&self) -> usize {
+        self.stride
+    }
+
+    pub fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty()
+    }
+}
+
 enum AffineValues<'a, T> {
     Contiguous(&'a [T]),
     Strided(StridedValues<'a, T>),
 }
 
+enum AffineValuesMut<'a, T> {
+    Contiguous(&'a mut [T]),
+    Strided(StridedValuesMut<'a, T>),
+}
+
 /// A validated strided storage view. Construction remains private.
 pub struct StridedValues<'a, T> {
     values: &'a [T],
+    first: usize,
+    len: usize,
+    stride: usize,
+}
+
+/// A validated mutable strided storage view. Construction remains private.
+pub struct StridedValuesMut<'a, T> {
+    values: &'a mut [T],
     first: usize,
     len: usize,
     stride: usize,
@@ -348,6 +392,22 @@ impl<'a, T> StridedValues<'a, T> {
             remaining: self.len,
             stride: self.stride,
         }
+    }
+}
+
+impl<T> StridedValuesMut<'_, T> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn get(&self, step: usize) -> Option<&T> {
+        (step < self.len).then(|| &self.values[self.first + step * self.stride])
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, step: usize) -> Option<&mut T> {
+        (step < self.len).then(|| &mut self.values[self.first + step * self.stride])
     }
 }
 
@@ -418,6 +478,81 @@ impl<'a, A, T> AffineView<'a, A, T> {
     }
 }
 
+impl<'a, A, T> AffineViewMut<'a, A, T> {
+    pub fn addresses(&self) -> &[A] {
+        self.addresses
+    }
+
+    pub fn value(&self, step: usize) -> Option<&T> {
+        match &self.values {
+            AffineValuesMut::Contiguous(values) => values.get(step),
+            AffineValuesMut::Strided(values) => values.get(step),
+        }
+    }
+
+    pub fn value_mut(&mut self, step: usize) -> Option<&mut T> {
+        match &mut self.values {
+            AffineValuesMut::Contiguous(values) => values.get_mut(step),
+            AffineValuesMut::Strided(values) => values.get_mut(step),
+        }
+    }
+
+    pub fn contiguous_values(&self) -> Option<&[T]> {
+        match &self.values {
+            AffineValuesMut::Contiguous(values) => Some(values),
+            AffineValuesMut::Strided(_) => None,
+        }
+    }
+
+    pub fn contiguous_values_mut(&mut self) -> Option<&mut [T]> {
+        match &mut self.values {
+            AffineValuesMut::Contiguous(values) => Some(values),
+            AffineValuesMut::Strided(_) => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty()
+    }
+
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        match &mut self.values {
+            AffineValuesMut::Contiguous(values) => values.fill(value),
+            AffineValuesMut::Strided(values) => {
+                for step in 0..values.len() {
+                    *values
+                        .get_mut(step)
+                        .expect("validated strided run retains every step") = value.clone();
+                }
+            }
+        }
+    }
+
+    pub fn copy_from_slice(&mut self, values: &[T])
+    where
+        T: Copy,
+    {
+        assert_eq!(values.len(), self.len());
+        match &mut self.values {
+            AffineValuesMut::Contiguous(destination) => destination.copy_from_slice(values),
+            AffineValuesMut::Strided(destination) => {
+                for (step, &value) in values.iter().enumerate() {
+                    *destination
+                        .get_mut(step)
+                        .expect("validated strided run retains every step") = value;
+                }
+            }
+        }
+    }
+}
+
 impl<L, T, const R: usize> AllocatedFormat<L, T, R>
 where
     L: Layout<R>,
@@ -482,6 +617,41 @@ where
             })
         };
         Some(AffineView {
+            addresses: &run.addresses,
+            values,
+        })
+    }
+
+    #[inline]
+    pub fn view_mut<'a>(
+        &'a mut self,
+        run: &'a CompiledAffineRun<L::Address>,
+    ) -> Option<AffineViewMut<'a, L::Address, T>> {
+        if run.plan_id != self.plan_id {
+            return None;
+        }
+        let len = run.addresses.len();
+        let last = run
+            .first
+            .checked_add(len.checked_sub(1)?.checked_mul(run.stride)?)?;
+        if last >= self.storage.as_slice().len() {
+            return None;
+        }
+        let values = if run.stride == 1 {
+            AffineValuesMut::Contiguous(
+                self.storage
+                    .as_mut_slice()
+                    .get_mut(run.first..run.first.checked_add(len)?)?,
+            )
+        } else {
+            AffineValuesMut::Strided(StridedValuesMut {
+                values: self.storage.as_mut_slice(),
+                first: run.first,
+                len,
+                stride: run.stride,
+            })
+        };
+        Some(AffineViewMut {
             addresses: &run.addresses,
             values,
         })
@@ -800,6 +970,62 @@ mod tests {
     }
 
     #[test]
+    fn mutable_affine_view_updates_a_validated_strided_run() {
+        let layout = PaddedDense::row([2, 2], [4, 2]).unwrap();
+        let mut array = layout
+            .allocate_flat_with(0usize, |address| {
+                let [x, y] = layout.to_index(address);
+                1 + x + 2 * y
+            })
+            .unwrap();
+        let first = layout.to_address([1, 0]).unwrap();
+        let run = array.format().compile_affine(&first, 2).unwrap();
+
+        let mut view = array.format_mut().view_mut(&run).unwrap();
+        assert_eq!(view.contiguous_values(), None);
+        assert_eq!(view.value(0), Some(&2));
+        *view.value_mut(1).unwrap() = 31;
+        view.fill(7);
+        assert_eq!(view.value(0), Some(&7));
+        assert_eq!(view.value(1), Some(&7));
+
+        let view = array.format().view(&run).unwrap();
+        assert_eq!(
+            view.strided_values()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [7, 7]
+        );
+    }
+
+    #[test]
+    fn mutable_view_can_fill_complete_physical_padded_slack() {
+        let physical = Nest::new(Dense::row([2]), Tiled::new(Dense::row([8])));
+        let layout = Padded::new(physical, [9]).unwrap();
+        let mut array = layout.allocate_flat_with(0u32, |_| 1).unwrap();
+
+        let first_physical_slack = array.format().layout().physical().to_address([9]).unwrap();
+        let slack_run = array
+            .format()
+            .compile_affine(&first_physical_slack, 7)
+            .unwrap();
+        let mut slack = array.format_mut().view_mut(&slack_run).unwrap();
+        assert_eq!(slack.len(), 7);
+        slack.copy_from_slice(&[11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            slack.contiguous_values(),
+            Some(&[11, 12, 13, 14, 15, 16, 17][..])
+        );
+
+        assert_eq!(
+            array.format().storage().as_slice(),
+            &[1, 1, 1, 1, 1, 1, 1, 1, 1, 11, 12, 13, 14, 15, 16, 17]
+        );
+    }
+
+    #[test]
     fn release_probe_consumers_have_the_same_numeric_result() {
         let values: Vec<_> = (0..64).map(|value| value as f32).collect();
         let strided = StridedValues {
@@ -818,12 +1044,13 @@ mod tests {
         let left = layout
             .allocate_flat_with(0usize, |address| *address)
             .unwrap();
-        let right = layout
+        let mut right = layout
             .allocate_flat_with(0usize, |address| *address)
             .unwrap();
         let run = left.format().compile_affine(&0, 4).unwrap();
         assert!(left.format().view(&run).is_some());
         assert!(right.format().view(&run).is_none());
+        assert!(right.format_mut().view_mut(&run).is_none());
     }
 
     #[test]

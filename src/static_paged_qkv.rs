@@ -1,14 +1,14 @@
 use numerical_layout::{
-    AllocateLayout, AllocatedFormat, Array, CompiledAffineRun, Dense, DenseOrder, Layout, Nest,
-    Padded, StaticPaged, StaticPagedAddress, StridedValues, Tiled,
+    AllocateLayout, AllocatedFormat, Array, Dense, DenseOrder, Layout, Nest, Padded, StaticPaged,
+    StaticPagedAddress, Tiled,
 };
 
-pub type PanelTiles = Nest<Nest<Dense<2>, Tiled<Dense<2>, 2>, 2>, Tiled<Dense<2>, 2>, 2>;
+pub type InnerPanelTiles = Nest<Dense<2>, Tiled<Dense<2>, 2>, 2>;
+pub type PanelTiles = Nest<Dense<2>, Tiled<InnerPanelTiles, 2>, 2>;
 pub type PanelPage = Padded<PanelTiles, 2>;
 pub type StaticPanels = StaticPaged<PanelPage, 2>;
 pub type PanelFormat = AllocatedFormat<StaticPanels, f32, 2>;
 pub type StaticPanelArray = Array<PanelFormat>;
-type PanelAddress = StaticPagedAddress<((usize, usize), usize)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperandLayout {
@@ -114,32 +114,19 @@ impl QkvLayoutConfig {
         Self::new(
             page_tokens,
             DenseOrder::Row,
-            OperandLayout::new(
-                [2, 2],
-                DenseOrder::Column,
-                [lanes.max(2), 2],
-                DenseOrder::Row,
-            ),
-            OperandLayout::new(
-                [2, 2],
-                DenseOrder::Row,
-                [2, page_tokens.max(2)],
-                DenseOrder::Column,
-            ),
-            OperandLayout::new(
-                [2, 2],
-                DenseOrder::Column,
-                [lanes.max(2), 2],
-                DenseOrder::Row,
-            ),
+            OperandLayout::new([2, 2], DenseOrder::Row, [16, 6], DenseOrder::Column),
+            OperandLayout::new([2, 2], DenseOrder::Row, [16, 16], DenseOrder::Column),
+            OperandLayout::new([2, 2], DenseOrder::Row, [16, 16], DenseOrder::Row),
         )
     }
 }
 
-struct CompiledLineRun {
-    logical_start: usize,
-    logical_len: usize,
-    run: CompiledAffineRun<PanelAddress>,
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledLineRun {
+    pub(crate) logical_start: usize,
+    pub(crate) logical_len: usize,
+    pub(crate) storage_first: usize,
+    pub(crate) storage_stride: usize,
 }
 
 pub(crate) struct CompiledLine {
@@ -150,7 +137,11 @@ pub(crate) struct CompiledLine {
 #[derive(Clone, Copy)]
 pub(crate) enum LineRunValues<'a> {
     Contiguous(&'a [f32]),
-    Strided(StridedValues<'a, f32>),
+    Strided {
+        storage: &'a [f32],
+        first: usize,
+        stride: usize,
+    },
 }
 
 impl LineRunValues<'_> {
@@ -158,9 +149,15 @@ impl LineRunValues<'_> {
     pub(crate) fn get(self, step: usize) -> f32 {
         match self {
             Self::Contiguous(values) => values[step],
-            Self::Strided(values) => *values
-                .get(step)
-                .expect("step is inside the compiled line run"),
+            Self::Strided {
+                storage,
+                first,
+                stride,
+            } => {
+                // `compile_line` records storage coordinates from an affine
+                // run already validated against this allocation.
+                unsafe { *storage.get_unchecked(first + step * stride) }
+            }
         }
     }
 }
@@ -176,22 +173,28 @@ impl<'a> LineRunView<'a> {
     pub(crate) fn contiguous(self) -> Option<&'a [f32]> {
         match self.values {
             LineRunValues::Contiguous(values) => Some(values),
-            LineRunValues::Strided(_) => None,
+            LineRunValues::Strided { .. } => None,
         }
     }
 }
 
 impl CompiledLine {
-    pub(crate) fn contiguous_values<'a>(&'a self, format: &'a PanelFormat) -> Option<&'a [f32]> {
+    fn contiguous_values_in<'a>(&'a self, storage: &'a [f32]) -> Option<&'a [f32]> {
         let only = self.runs.as_slice().first()?;
-        (self.runs.len() == 1 && only.logical_start == 0 && only.logical_len == self.len)
-            .then(|| format.view(&only.run)?.contiguous_values())
-            .flatten()
+        (self.runs.len() == 1
+            && only.logical_start == 0
+            && only.logical_len == self.len
+            && only.storage_stride == 1)
+            .then(|| &storage[only.storage_first..only.storage_first + only.logical_len])
     }
 
-    pub(crate) fn visit_values(
+    pub(crate) fn contiguous_values<'a>(&'a self, format: &'a PanelFormat) -> Option<&'a [f32]> {
+        self.contiguous_values_in(format.storage().as_slice())
+    }
+
+    fn visit_values_in(
         &self,
-        format: &PanelFormat,
+        storage: &[f32],
         start: usize,
         end: usize,
         mut visit: impl FnMut(usize, f32),
@@ -204,51 +207,50 @@ impl CompiledLine {
             if overlap_start >= overlap_end {
                 continue;
             }
-            let view = format
-                .view(&run.run)
-                .expect("compiled panel run belongs to this allocated format");
             let first_step = overlap_start - run.logical_start;
             let count = overlap_end - overlap_start;
-            if let Some(values) = view.contiguous_values() {
+            if run.storage_stride == 1 {
+                let values = &storage[run.storage_first..run.storage_first + run.logical_len];
                 for (step, &value) in values[first_step..first_step + count].iter().enumerate() {
                     visit(overlap_start + step, value);
                 }
             } else {
-                let values = view
-                    .strided_values()
-                    .expect("affine view is contiguous or strided");
                 for step in 0..count {
                     visit(
                         overlap_start + step,
-                        *values
-                            .get(first_step + step)
-                            .expect("overlap was checked against the compiled run"),
+                        storage[run.storage_first + (first_step + step) * run.storage_stride],
                     );
                 }
             }
         }
     }
 
+    pub(crate) fn visit_values(
+        &self,
+        format: &PanelFormat,
+        start: usize,
+        end: usize,
+        visit: impl FnMut(usize, f32),
+    ) {
+        self.visit_values_in(format.storage().as_slice(), start, end, visit)
+    }
+
     pub(crate) fn run_count(&self) -> usize {
         self.runs.len()
     }
 
-    pub(crate) fn run_view<'a>(
-        &'a self,
-        format: &'a PanelFormat,
-        run_index: usize,
-    ) -> Option<LineRunView<'a>> {
+    fn run_view_in<'a>(&'a self, storage: &'a [f32], run_index: usize) -> Option<LineRunView<'a>> {
         let run = self.runs.get(run_index)?;
-        let view = format
-            .view(&run.run)
-            .expect("compiled panel run belongs to this allocated format");
-        let values = if let Some(values) = view.contiguous_values() {
-            LineRunValues::Contiguous(values)
-        } else {
-            LineRunValues::Strided(
-                view.strided_values()
-                    .expect("affine view is contiguous or strided"),
+        let values = if run.storage_stride == 1 {
+            LineRunValues::Contiguous(
+                &storage[run.storage_first..run.storage_first + run.logical_len],
             )
+        } else {
+            LineRunValues::Strided {
+                storage,
+                first: run.storage_first,
+                stride: run.storage_stride,
+            }
         };
         Some(LineRunView {
             logical_start: run.logical_start,
@@ -256,11 +258,61 @@ impl CompiledLine {
             values,
         })
     }
+
+    pub(crate) fn run_view<'a>(
+        &'a self,
+        format: &'a PanelFormat,
+        run_index: usize,
+    ) -> Option<LineRunView<'a>> {
+        self.run_view_in(format.storage().as_slice(), run_index)
+    }
 }
 
 struct HeadOperand {
     array: StaticPanelArray,
     pages: Vec<Vec<CompiledLine>>,
+    tile_pages: Vec<CompiledTilePage>,
+}
+
+#[derive(Clone, Copy)]
+struct CompiledTile {
+    storage_first: usize,
+    len: usize,
+}
+
+struct CompiledTilePage {
+    grid: [usize; 2],
+    shape: [usize; 2],
+    tiles: Vec<CompiledTile>,
+}
+
+impl CompiledTilePage {
+    fn tile(&self, coordinate: [usize; 2]) -> Option<CompiledTile> {
+        (coordinate[0] < self.grid[0] && coordinate[1] < self.grid[1])
+            .then(|| self.tiles[coordinate[0] * self.grid[1] + coordinate[1]])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperandTileView<'a> {
+    pub(crate) values: &'a [f32],
+    pub(crate) shape: [usize; 2],
+}
+
+impl HeadOperand {
+    fn tile(&self, page: usize, coordinate: [usize; 2]) -> Option<OperandTileView<'_>> {
+        let page = self.tile_pages.get(page)?;
+        let tile = page.tile(coordinate)?;
+        Some(OperandTileView {
+            values: self
+                .array
+                .format()
+                .storage()
+                .as_slice()
+                .get(tile.storage_first..tile.storage_first + tile.len)?,
+            shape: page.shape,
+        })
+    }
 }
 
 /// Rank-2 Q/K/V layouts, one independent static-paged allocation per head.
@@ -294,7 +346,7 @@ fn page_layout(
     let outer = Dense::new(outer_shape, outer_order);
     let middle = Dense::new(spec.middle_tile, spec.middle_order);
     let inner = Dense::new(spec.inner_tile, spec.inner_order);
-    let physical = Nest::new(Nest::new(outer, Tiled::new(middle)), Tiled::new(inner));
+    let physical = Nest::new(outer, Tiled::new(Nest::new(middle, Tiled::new(inner))));
     Padded::new(physical, [lanes, logical_tokens]).expect("physical page covers logical Q/K/V")
 }
 
@@ -358,7 +410,8 @@ fn compile_line(
         runs.push(CompiledLineRun {
             logical_start: start,
             logical_len: end - start,
-            run,
+            storage_first: run.storage_first(),
+            storage_stride: run.storage_stride(),
         });
         start = end;
     }
@@ -386,6 +439,39 @@ fn allocate_operand(
                     source[(token * heads + head) * lanes + lane]
                 })
                 .expect("Q/K/V allocation extents were validated");
+            let tile_pages = (0..tokens.div_ceil(config.page_tokens))
+                .map(|page| {
+                    let page_layout = &array.format().layout().pages()[page];
+                    let physical = page_layout.physical();
+                    let physical_shape = physical.logical_shape();
+                    let shape = spec.inner_tile;
+                    let grid = [physical_shape[0] / shape[0], physical_shape[1] / shape[1]];
+                    let mut tiles = Vec::with_capacity(grid[0] * grid[1]);
+                    for tile_lane in 0..grid[0] {
+                        for tile_token in 0..grid[1] {
+                            let origin = [tile_lane * shape[0], tile_token * shape[1]];
+                            let inner = physical
+                                .to_address(origin)
+                                .expect("physical Q/K/V tile origin is addressable");
+                            let first = StaticPagedAddress { page, inner };
+                            let run = array
+                                .format()
+                                .compile_affine(&first, shape[0] * shape[1])
+                                .expect("a physical Q/K/V inner tile is affine");
+                            assert_eq!(
+                                run.storage_stride(),
+                                1,
+                                "Q/K/V inner tiles must be contiguous"
+                            );
+                            tiles.push(CompiledTile {
+                                storage_first: run.storage_first(),
+                                len: run.len(),
+                            });
+                        }
+                    }
+                    CompiledTilePage { grid, shape, tiles }
+                })
+                .collect();
             let pages = (0..tokens.div_ceil(config.page_tokens))
                 .map(|page| {
                     let first_token = page * config.page_tokens;
@@ -410,7 +496,11 @@ fn allocate_operand(
                     }
                 })
                 .collect();
-            HeadOperand { array, pages }
+            HeadOperand {
+                array,
+                pages,
+                tile_pages,
+            }
         })
         .collect()
 }
@@ -525,6 +615,36 @@ impl<const COMPAT_PAGE_TOKENS: usize> StaticPagedQkv<COMPAT_PAGE_TOKENS> {
         &self.v[head].array
     }
 
+    pub(crate) fn q_tile(
+        &self,
+        head: usize,
+        page: usize,
+        lane_tile: usize,
+        query_tile: usize,
+    ) -> Option<OperandTileView<'_>> {
+        self.q[head].tile(page, [lane_tile, query_tile])
+    }
+
+    pub(crate) fn k_tile(
+        &self,
+        head: usize,
+        page: usize,
+        lane_tile: usize,
+        source_tile: usize,
+    ) -> Option<OperandTileView<'_>> {
+        self.k[head].tile(page, [lane_tile, source_tile])
+    }
+
+    pub(crate) fn v_tile(
+        &self,
+        head: usize,
+        page: usize,
+        lane_tile: usize,
+        source_tile: usize,
+    ) -> Option<OperandTileView<'_>> {
+        self.v[head].tile(page, [lane_tile, source_tile])
+    }
+
     pub(crate) fn q_line(&self, head: usize, token: usize) -> (&PanelFormat, &CompiledLine) {
         let page = token / self.page_tokens();
         let local = token % self.page_tokens();
@@ -583,37 +703,49 @@ mod tests {
         assert_eq!(qkv.logical_shape(), [lanes, tokens]);
         assert_eq!(qkv.q_layout(0).logical_shape(), [lanes, tokens]);
         assert_eq!(
-            qkv.q_layout(0).pages()[0].physical().outer.outer.order(),
+            qkv.q_layout(0).pages()[0].physical().outer.order(),
             DenseOrder::Row
         );
         assert_eq!(
             qkv.q_layout(0).pages()[0]
                 .physical()
-                .outer
                 .inner
                 .inner()
+                .outer
                 .order(),
             DenseOrder::Column
         );
         assert_eq!(
-            qkv.q_layout(0).pages()[0].physical().inner.inner().order(),
+            qkv.q_layout(0).pages()[0]
+                .physical()
+                .inner
+                .inner()
+                .inner
+                .inner()
+                .order(),
             DenseOrder::Row
         );
         assert_eq!(
-            qkv.k_layout(0).pages()[0].physical().outer.outer.order(),
+            qkv.k_layout(0).pages()[0].physical().outer.order(),
             DenseOrder::Row
         );
         assert_eq!(
             qkv.k_layout(0).pages()[0]
                 .physical()
-                .outer
                 .inner
                 .inner()
+                .outer
                 .order(),
             DenseOrder::Row
         );
         assert_eq!(
-            qkv.k_layout(0).pages()[0].physical().inner.inner().order(),
+            qkv.k_layout(0).pages()[0]
+                .physical()
+                .inner
+                .inner()
+                .inner
+                .inner()
+                .order(),
             DenseOrder::Column
         );
         assert!(
@@ -642,40 +774,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.level, TileLevel::Inner);
         assert_eq!(error.axis, 0);
-    }
-
-    #[test]
-    fn panelized_address_order_compiles_complete_qk_and_v_lines() {
-        let (tokens, lanes) = (13, 17);
-        let values: Vec<_> = (0..tokens * lanes).map(|index| index as f32).collect();
-        let qkv = StaticPagedQkv::<6>::from_token_major_with_config(
-            tokens,
-            1,
-            lanes,
-            &values,
-            &values,
-            &values,
-            QkvLayoutConfig::panelized(6, lanes),
-        );
-
-        let (q_format, q_line) = qkv.q_line(0, 6);
-        let (k_format, k_line) = qkv.k_line(0, 1, 5);
-        let (v_format, v_line) = qkv.v_line(0, 1, 0);
-        assert_eq!(q_line.runs.len(), 1);
-        assert_eq!(k_line.runs.len(), 1);
-        assert_eq!(v_line.runs.len(), 1);
-        assert_eq!(
-            q_line.contiguous_values(q_format).unwrap(),
-            &values[6 * lanes..7 * lanes]
-        );
-        assert_eq!(
-            k_line.contiguous_values(k_format).unwrap(),
-            &[107.0, 124.0, 141.0, 158.0, 175.0, 192.0]
-        );
-        assert_eq!(
-            v_line.contiguous_values(v_format).unwrap(),
-            &values[6 * lanes..7 * lanes]
-        );
     }
 
     #[test]

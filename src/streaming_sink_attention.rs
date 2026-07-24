@@ -19,6 +19,30 @@ pub enum OuterTraversal {
     Indexed,
 }
 
+pub struct FlatAttentionWorkspace {
+    query_tile: usize,
+    key_tile: usize,
+    block_capacity: usize,
+    maxima: Vec<f32>,
+    denominators: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+impl FlatAttentionWorkspace {
+    pub fn new(tokens: usize, query_tile: usize, key_tile: usize) -> Self {
+        assert!(tokens > 0 && query_tile > 0 && key_tile > 0);
+        let block_capacity = tokens.div_ceil(query_tile);
+        Self {
+            query_tile,
+            key_tile,
+            block_capacity,
+            maxima: vec![f32::NEG_INFINITY; block_capacity * query_tile],
+            denominators: vec![0.0; block_capacity * query_tile],
+            scores: vec![0.0; block_capacity * query_tile * key_tile],
+        }
+    }
+}
+
 pub fn streaming_sink_layout<
     const QUERY_TILE: usize,
     const KEY_TILE: usize,
@@ -373,7 +397,7 @@ fn accumulate_key_tile<const KEY_TILE: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
+fn tiled_block_rows_with_scratch<const QUERY_TILE: usize, const KEY_TILE: usize>(
     traversal: OuterTraversal,
     layout: &StreamingSinkLayout,
     q: &[f32],
@@ -388,7 +412,13 @@ fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
     first_block_row: usize,
     block_rows: usize,
     output: &mut [f32],
+    maxima_scratch: &mut [f32],
+    denominators_scratch: &mut [f32],
+    scores_scratch: &mut [f32],
 ) {
+    assert_eq!(maxima_scratch.len(), block_rows * QUERY_TILE);
+    assert_eq!(denominators_scratch.len(), block_rows * QUERY_TILE);
+    assert_eq!(scores_scratch.len(), block_rows * QUERY_TILE * KEY_TILE);
     let scale = 1.0 / (lanes as f32).sqrt();
     for relative_block_row in 0..block_rows {
         let block_row = first_block_row + relative_block_row;
@@ -405,9 +435,13 @@ fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
         let destination = &mut output[output_start..output_start + query_count * lanes];
         destination.fill(0.0);
         let query = &q[active_first_target * lanes..active_end_target * lanes];
-        let mut maxima = vec![f32::NEG_INFINITY; query_count];
-        let mut denominators = vec![0.0f32; query_count];
-        let mut scores = vec![0.0f32; query_count * KEY_TILE];
+        let scratch_start = relative_block_row * QUERY_TILE;
+        let maxima = &mut maxima_scratch[scratch_start..scratch_start + query_count];
+        let denominators = &mut denominators_scratch[scratch_start..scratch_start + query_count];
+        let score_start = relative_block_row * QUERY_TILE * KEY_TILE;
+        let scores = &mut scores_scratch[score_start..score_start + query_count * KEY_TILE];
+        maxima.fill(f32::NEG_INFINITY);
+        denominators.fill(0.0);
 
         let mut calculate = |column_block| {
             accumulate_key_tile::<KEY_TILE>(
@@ -422,9 +456,9 @@ fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
                 active_first_target,
                 query_count,
                 scale,
-                &mut scores,
-                &mut maxima,
-                &mut denominators,
+                scores,
+                maxima,
+                denominators,
                 destination,
             );
         };
@@ -464,6 +498,47 @@ fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tiled_block_rows<const QUERY_TILE: usize, const KEY_TILE: usize>(
+    traversal: OuterTraversal,
+    layout: &StreamingSinkLayout,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tokens: usize,
+    lanes: usize,
+    sinks: usize,
+    window: usize,
+    first_target: usize,
+    end_target: usize,
+    first_block_row: usize,
+    block_rows: usize,
+    output: &mut [f32],
+) {
+    let mut maxima = vec![f32::NEG_INFINITY; block_rows * QUERY_TILE];
+    let mut denominators = vec![0.0; block_rows * QUERY_TILE];
+    let mut scores = vec![0.0; block_rows * QUERY_TILE * KEY_TILE];
+    tiled_block_rows_with_scratch::<QUERY_TILE, KEY_TILE>(
+        traversal,
+        layout,
+        q,
+        k,
+        v,
+        tokens,
+        lanes,
+        sinks,
+        window,
+        first_target,
+        end_target,
+        first_block_row,
+        block_rows,
+        output,
+        &mut maxima,
+        &mut denominators,
+        &mut scores,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,6 +818,95 @@ pub fn tiled_streaming_sink_attention_range_in_pool_with_traversal<
         .sum()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn tiled_streaming_sink_attention_range_in_pool_with_workspace<
+    const QUERY_TILE: usize,
+    const KEY_TILE: usize,
+>(
+    traversal: OuterTraversal,
+    pool: &rayon::ThreadPool,
+    layout: &StreamingSinkLayout,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tokens: usize,
+    lanes: usize,
+    sinks: usize,
+    window: usize,
+    first_target: usize,
+    end_target: usize,
+    output: &mut [f32],
+    workspace: &mut FlatAttentionWorkspace,
+) -> f32 {
+    assert!(first_target < end_target && end_target <= tokens);
+    assert_eq!(q.len(), tokens * lanes);
+    assert_eq!(k.len(), tokens * lanes);
+    assert_eq!(v.len(), tokens * lanes);
+    assert_eq!(output.len(), tokens * lanes);
+    assert_eq!(workspace.query_tile, QUERY_TILE);
+    assert_eq!(workspace.key_tile, KEY_TILE);
+    assert!(workspace.block_capacity >= tokens.div_ceil(QUERY_TILE));
+
+    let first_block_row = first_target / QUERY_TILE;
+    let end_block_row = end_target.div_ceil(QUERY_TILE);
+    let range_block_rows = end_block_row - first_block_row;
+    let block_rows_per_worker = range_block_rows.div_ceil(pool.current_num_threads());
+    let output_tokens_per_worker = block_rows_per_worker * QUERY_TILE;
+    let output_region_start = first_block_row * QUERY_TILE * lanes;
+    let output_region_end = (end_block_row * QUERY_TILE).min(tokens) * lanes;
+    let scratch_queries = range_block_rows * QUERY_TILE;
+    let scratch_scores = scratch_queries * KEY_TILE;
+
+    pool.install(|| {
+        output[output_region_start..output_region_end]
+            .par_chunks_mut(output_tokens_per_worker * lanes)
+            .zip(
+                workspace.maxima[..scratch_queries]
+                    .par_chunks_mut(block_rows_per_worker * QUERY_TILE),
+            )
+            .zip(
+                workspace.denominators[..scratch_queries]
+                    .par_chunks_mut(block_rows_per_worker * QUERY_TILE),
+            )
+            .zip(
+                workspace.scores[..scratch_scores]
+                    .par_chunks_mut(block_rows_per_worker * QUERY_TILE * KEY_TILE),
+            )
+            .enumerate()
+            .for_each(
+                |(worker, (((output_chunk, maxima), denominators), scores))| {
+                    let worker_first_block_row = first_block_row + worker * block_rows_per_worker;
+                    let worker_block_rows =
+                        (end_block_row - worker_first_block_row).min(block_rows_per_worker);
+                    tiled_block_rows_with_scratch::<QUERY_TILE, KEY_TILE>(
+                        traversal,
+                        layout,
+                        q,
+                        k,
+                        v,
+                        tokens,
+                        lanes,
+                        sinks,
+                        window,
+                        first_target,
+                        end_target,
+                        worker_first_block_row,
+                        worker_block_rows,
+                        output_chunk,
+                        maxima,
+                        denominators,
+                        scores,
+                    );
+                },
+            );
+    });
+
+    output[first_target * lanes..end_target * lanes]
+        .iter()
+        .step_by(lanes)
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,6 +1058,7 @@ mod tests {
             OuterTraversal::MaskScanned,
             OuterTraversal::Indexed,
         ] {
+            let mut workspace = FlatAttentionWorkspace::new(tokens, 8, 7);
             // Both sides of the hybrid cutoff, including unaligned query-tile boundaries.
             for (first, end) in [(0, 1), (3, 7), (3, 17), (17, 64), (63, 83)] {
                 let mut ranged = vec![f32::NAN; tokens * lanes];
@@ -918,6 +1083,33 @@ mod tests {
                         "traversal={traversal:?} range={first}..{end} index={index} scalar={} pooled={}",
                         scalar[index],
                         ranged[index]
+                    );
+                }
+
+                let mut workspace_ranged = vec![f32::NAN; tokens * lanes];
+                tiled_streaming_sink_attention_range_in_pool_with_workspace::<8, 7>(
+                    traversal,
+                    &pool,
+                    &layout,
+                    &q,
+                    &k,
+                    &v,
+                    tokens,
+                    lanes,
+                    sinks,
+                    window,
+                    first,
+                    end,
+                    &mut workspace_ranged,
+                    &mut workspace,
+                );
+                for index in first * lanes..end * lanes {
+                    assert!(
+                        (scalar[index] - workspace_ranged[index]).abs() < 2.0e-5,
+                        "traversal={traversal:?} range={first}..{end} index={index} \
+                         scalar={} workspace={}",
+                        scalar[index],
+                        workspace_ranged[index]
                     );
                 }
             }

@@ -10,8 +10,9 @@ use sparsest_ninja_model_trainer::static_paged_qkv::{
 };
 use sparsest_ninja_model_trainer::streaming_sink_attention::{
     exact_edges, scalar_streaming_sink_attention, streaming_sink_layout,
-    tiled_streaming_sink_attention_range_in_pool_with_traversal, OuterTraversal, DEFAULT_KEY_TILE,
-    DEFAULT_PAGE_QUERY_TILES, DEFAULT_QUERY_TILE,
+    tiled_streaming_sink_attention_range_in_pool_with_traversal,
+    tiled_streaming_sink_attention_range_in_pool_with_workspace, FlatAttentionWorkspace,
+    OuterTraversal, DEFAULT_KEY_TILE, DEFAULT_PAGE_QUERY_TILES, DEFAULT_QUERY_TILE,
 };
 use std::hint::black_box;
 use std::path::Path;
@@ -26,6 +27,10 @@ use support::attention_contract::{
 const LANES: usize = 128;
 const SINKS: usize = 128;
 const WINDOW: usize = 2_048;
+const MICRO_MR: usize = 6;
+const MICRO_NR: usize = 16;
+const QK_KC: usize = 16;
+const PV_KC: usize = 16;
 
 struct AdmissionAllocator;
 static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
@@ -73,6 +78,7 @@ struct AttentionFixture {
     k: Vec<f32>,
     v: Vec<f32>,
     output: Vec<f32>,
+    workspace: FlatAttentionWorkspace,
     layout: sparsest_ninja_model_trainer::streaming_sink_attention::StreamingSinkLayout,
 }
 
@@ -87,6 +93,7 @@ impl AttentionFixture {
             k: values.k,
             v: values.v,
             output: vec![0.0; tokens * LANES],
+            workspace: FlatAttentionWorkspace::new(tokens, DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE),
             layout: streaming_sink_layout::<
                 DEFAULT_QUERY_TILE,
                 DEFAULT_KEY_TILE,
@@ -110,14 +117,19 @@ fn explicit_qkv_config() -> QkvLayoutConfig {
     QkvLayoutConfig::new(
         DEFAULT_KEY_TILE,
         DenseOrder::Row,
-        OperandLayout::new([2, 2], DenseOrder::Column, [LANES, 2], DenseOrder::Row),
         OperandLayout::new(
             [2, 2],
             DenseOrder::Row,
-            [2, DEFAULT_KEY_TILE],
+            [QK_KC, MICRO_MR],
             DenseOrder::Column,
         ),
-        OperandLayout::new([2, 2], DenseOrder::Column, [LANES, 2], DenseOrder::Row),
+        OperandLayout::new(
+            [2, 2],
+            DenseOrder::Row,
+            [QK_KC, MICRO_NR],
+            DenseOrder::Column,
+        ),
+        OperandLayout::new([2, 2], DenseOrder::Row, [PV_KC, MICRO_NR], DenseOrder::Row),
     )
 }
 
@@ -230,6 +242,41 @@ fn replay_schedule(
     checksum
 }
 
+fn replay_flat_workspace_schedule(
+    fixture: &mut AttentionFixture,
+    pool: &rayon::ThreadPool,
+    traversal: OuterTraversal,
+    chunks: &[usize],
+) -> f32 {
+    let mut first_target = 0;
+    let mut checksum = 0.0;
+    for &chunk in chunks {
+        let end_target = first_target + chunk;
+        checksum += tiled_streaming_sink_attention_range_in_pool_with_workspace::<
+            DEFAULT_QUERY_TILE,
+            DEFAULT_KEY_TILE,
+        >(
+            traversal,
+            pool,
+            &fixture.layout,
+            &fixture.q,
+            &fixture.k,
+            &fixture.v,
+            fixture.tokens,
+            LANES,
+            fixture.sinks,
+            fixture.window,
+            first_target,
+            end_target,
+            &mut fixture.output,
+            &mut fixture.workspace,
+        );
+        first_target = end_target;
+    }
+    assert_eq!(first_target, fixture.tokens);
+    checksum
+}
+
 fn replay_layout_schedule(
     fixture: &mut LayoutAttentionFixture,
     pool: &rayon::ThreadPool,
@@ -307,7 +354,7 @@ fn correctness_gate() {
     }
 }
 
-fn allocation_gate() -> u64 {
+fn layout_allocation_gate() -> u64 {
     const TOKENS: usize = 257;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
@@ -348,6 +395,97 @@ fn allocation_gate() -> u64 {
     assert_eq!(
         calls, 0,
         "compute-only address-run kernel allocated {calls} times"
+    );
+    calls
+}
+
+fn flat_correctness_gate() {
+    const TOKENS: usize = 257;
+    let schedules = append_schedules(TOKENS);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("flat correctness pool");
+    for support in support_specs(TOKENS) {
+        let values = token_attention_fixture(TOKENS, 1, LANES);
+        let mut expected = vec![0.0; TOKENS * LANES];
+        scalar_streaming_sink_attention(
+            &values.q,
+            &values.k,
+            &values.v,
+            TOKENS,
+            LANES,
+            support.sinks,
+            support.window,
+            &mut expected,
+        );
+        for traversal in [
+            OuterTraversal::Dense,
+            OuterTraversal::MaskScanned,
+            OuterTraversal::Indexed,
+        ] {
+            for schedule in schedules.values() {
+                let mut fixture = AttentionFixture::new(TOKENS, support.sinks, support.window);
+                replay_flat_workspace_schedule(&mut fixture, &pool, traversal, &schedule.chunks);
+                for (index, (&reference, &actual)) in
+                    expected.iter().zip(&fixture.output).enumerate()
+                {
+                    assert!(actual.is_finite(), "non-finite flat output at {index}");
+                    assert!(
+                        (reference - actual).abs() < 1.0e-4,
+                        "flat correctness gate failed support={} traversal={traversal:?} \
+                         schedule={} index={index} reference={reference} actual={actual}",
+                        support.name,
+                        schedule.name,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn flat_allocation_gate() -> u64 {
+    const TOKENS: usize = 257;
+    let schedules = append_schedules(TOKENS);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("flat allocation-gate pool");
+    let mut fixture = AttentionFixture::new(TOKENS, 17, 71);
+    replay_flat_workspace_schedule(
+        &mut fixture,
+        &pool,
+        OuterTraversal::Dense,
+        &schedules["all"].chunks,
+    );
+
+    ALLOCATION_CALLS.store(0, Relaxed);
+    COUNT_ALLOCATIONS.store(true, Relaxed);
+    let checksum = replay_flat_workspace_schedule(
+        &mut fixture,
+        &pool,
+        OuterTraversal::Dense,
+        &schedules["all"].chunks,
+    );
+    COUNT_ALLOCATIONS.store(false, Relaxed);
+    black_box(checksum);
+    let initialization_calls = ALLOCATION_CALLS.load(Relaxed);
+
+    ALLOCATION_CALLS.store(0, Relaxed);
+    COUNT_ALLOCATIONS.store(true, Relaxed);
+    let checksum = replay_flat_workspace_schedule(
+        &mut fixture,
+        &pool,
+        OuterTraversal::Dense,
+        &schedules["all"].chunks,
+    );
+    COUNT_ALLOCATIONS.store(false, Relaxed);
+    black_box(checksum);
+    let calls = ALLOCATION_CALLS.load(Relaxed);
+    assert_eq!(
+        calls, 0,
+        "flat steady-state compute-only workspace kernel allocated {calls} times \
+         after {initialization_calls} initialization allocations"
     );
     calls
 }
@@ -412,12 +550,26 @@ fn register_layout_compute_benchmarks(
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(6));
     group.sample_size(10);
+    let support_filter = std::env::var("SPARSE_LAYOUT_SUPPORT").ok();
+    let schedule_filter = std::env::var("SPARSE_LAYOUT_SCHEDULE").ok();
 
     for tokens in layout_benchmark_tokens(default_tokens) {
         let schedules = append_schedules(tokens);
         for support in support_specs(tokens) {
+            if support_filter
+                .as_deref()
+                .is_some_and(|wanted| wanted != support.name)
+            {
+                continue;
+            }
             for &traversal in traversals {
                 for schedule in schedules.values() {
+                    if schedule_filter
+                        .as_deref()
+                        .is_some_and(|wanted| wanted != schedule.name)
+                    {
+                        continue;
+                    }
                     let work = layout_schedule_work::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
                         traversal_contract(traversal),
                         schedule,
@@ -437,15 +589,16 @@ fn register_layout_compute_benchmarks(
                                 case_id: &case_id,
                                 phase: "compute_only",
                                 backend: "nightroad_layout_address_run",
-                                backend_status: "admitted",
+                                backend_status:
+                                    "right_associated_operands_direct_allocator_owned_6x16_score_tiles",
                                 operand_hierarchy:
-                                    "StaticPaged<Padded<Nest<Nest<Dense_outer,Tiled<Dense_middle>>,Tiled<Dense_inner>>,2>,2>",
+                                    "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
                                 q_orientation:
-                                    "outer_Row;middle_[2,2]_Column;inner_[128,2]_Row;compiled_feature_runs",
+                                    "outer_Row;middle_[2,2]_Column;inner_[16,6]_Row;compiled_feature_runs",
                                 k_orientation:
-                                    "outer_Row;middle_[2,2]_Row;inner_[2,64]_Column;compiled_token_runs",
+                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;compiled_token_runs",
                                 v_orientation:
-                                    "outer_Row;middle_[2,2]_Column;inner_[128,2]_Row;compiled_feature_runs",
+                                    "outer_Row;middle_[2,2]_Column;inner_[16,16]_Row;compiled_feature_runs",
                                 support_kind: support.name,
                                 schedule,
                                 tokens,
@@ -495,6 +648,91 @@ fn register_layout_compute_benchmarks(
                         });
                     });
                 }
+            }
+        }
+    }
+    group.finish();
+}
+
+fn register_flat_compute_benchmarks(
+    criterion: &mut Criterion,
+    manifest: &mut Manifest,
+    default_tokens: usize,
+    affinity: &str,
+) {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("flat benchmark pool");
+    let mut group = criterion.benchmark_group("flat_workspace_compute_only");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(6));
+    group.sample_size(10);
+
+    for tokens in layout_benchmark_tokens(default_tokens) {
+        let schedules = append_schedules(tokens);
+        for support in support_specs(tokens) {
+            for schedule in schedules.values() {
+                let traversal = OuterTraversal::Dense;
+                let work = flat_schedule_work::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
+                    TraversalContract::Dense,
+                    schedule,
+                    support.sinks,
+                    support.window,
+                );
+                let case_id = format!(
+                    "flat_workspace/{}/{}/dense/1t/n{}",
+                    support.name, schedule.name, tokens,
+                );
+                manifest
+                    .write(
+                        &CaseContract {
+                            case_id: &case_id,
+                            phase: "compute_only",
+                            backend: "nightroad_flat_dense_qkv",
+                            backend_status: "admitted",
+                            operand_hierarchy: "flat_token_major_qkv_plus_caller_owned_scratch",
+                            q_orientation: "token_rows_feature_contiguous",
+                            k_orientation: "token_rows_feature_contiguous",
+                            v_orientation: "token_rows_feature_contiguous",
+                            support_kind: support.name,
+                            schedule,
+                            tokens,
+                            heads: 1,
+                            dk: LANES,
+                            dv: LANES,
+                            query_tile: DEFAULT_QUERY_TILE,
+                            key_tile: DEFAULT_KEY_TILE,
+                            page_tokens: 0,
+                            valid_tokens_last_page: 0,
+                            tail_policy: "short_key_tile_exact_extent",
+                            kv_span_policy: "exact_logical_prefix",
+                            threads: 1,
+                            backend_threading: "rayon_pool_consumed_by_query_block_partition",
+                            affinity,
+                            work,
+                            append_q_bytes: Some(0),
+                            append_k_bytes: Some(0),
+                            append_v_bytes: Some(0),
+                            packed_bytes: Some(0),
+                            pages_concatenated: Some(0),
+                        }
+                        .to_json(),
+                    )
+                    .expect("write admitted flat case");
+
+                group.throughput(Throughput::Elements(work.logical_edges));
+                let mut fixture = AttentionFixture::new(tokens, support.sinks, support.window);
+                group.bench_function(&case_id, |bencher| {
+                    bencher.iter(|| {
+                        black_box(replay_flat_workspace_schedule(
+                            &mut fixture,
+                            &pool,
+                            traversal,
+                            &schedule.chunks,
+                        ))
+                    });
+                });
             }
         }
     }
@@ -554,15 +792,16 @@ fn write_contract_artifacts(
                     case_id: &case_id,
                     phase,
                     backend: "nightroad_layout_address_run",
-                    backend_status: "admitted_after_run_aware_avx2_dispatch_gate",
+                    backend_status:
+                        "compile_gated_right_associated_operands_direct_allocator_owned_6x16_score_tiles",
                     operand_hierarchy:
-                        "StaticPaged<Padded<Nest<Nest<Dense_outer,Tiled<Dense_middle>>,Tiled<Dense_inner>>,2>,2>",
+                        "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
                     q_orientation:
-                        "outer_Row;middle_[2,2]_Column;inner_[128,2]_Row;compiled_feature_runs",
+                        "outer_Row;middle_[2,2]_Column;inner_[16,6]_Row;compiled_feature_runs",
                     k_orientation:
-                        "outer_Row;middle_[2,2]_Row;inner_[2,64]_Column;compiled_token_runs",
+                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;compiled_token_runs",
                     v_orientation:
-                        "outer_Row;middle_[2,2]_Column;inner_[128,2]_Row;compiled_feature_runs",
+                        "outer_Row;middle_[2,2]_Column;inner_[16,16]_Row;compiled_feature_runs",
                     support_kind: "sink_plus_band",
                     schedule: random,
                     tokens,
@@ -626,17 +865,21 @@ fn attention(c: &mut Criterion) {
     }
     let layout_requested = std::env::var_os("SPARSE_ENABLE_LAYOUT_ADDRESS_RUN").is_some();
     let layout_enabled = layout_requested;
-    let flat_enabled = std::env::var_os("SPARSE_ENABLE_UNMATCHED_FLAT_BASELINE").is_some();
-    if !layout_enabled && !flat_enabled {
+    let skip_admission_gates = std::env::var_os("SPARSE_SKIP_ADMISSION_GATES").is_some();
+    let flat_compute_enabled = std::env::var_os("SPARSE_ENABLE_FLAT_COMPUTE_ONLY").is_some();
+    let flat_unmatched_enabled =
+        std::env::var_os("SPARSE_ENABLE_UNMATCHED_FLAT_BASELINE").is_some();
+    if !layout_enabled && !flat_compute_enabled && !flat_unmatched_enabled {
         eprintln!(
             "no timing arm enabled; use SPARSE_ENABLE_LAYOUT_ADDRESS_RUN after admission, \
-             or SPARSE_ENABLE_UNMATCHED_FLAT_BASELINE for diagnostic flat baselines"
+             SPARSE_ENABLE_FLAT_COMPUTE_ONLY for the admitted flat control, or \
+             SPARSE_ENABLE_UNMATCHED_FLAT_BASELINE for diagnostic flat baselines"
         );
         return;
     }
-    if layout_enabled {
+    if layout_enabled && !skip_admission_gates {
         correctness_gate();
-        let allocation_calls = allocation_gate();
+        let allocation_calls = layout_allocation_gate();
         manifest
             .write(&serde_json::json!({
                 "schema": support::attention_contract::CONTRACT_SCHEMA,
@@ -651,6 +894,33 @@ fn attention(c: &mut Criterion) {
                 "compute_allocation_calls": allocation_calls,
             }))
             .expect("write admission result");
+    } else if layout_enabled {
+        manifest
+            .write(&serde_json::json!({
+                "schema": support::attention_contract::CONTRACT_SCHEMA,
+                "kind": "admission_gate",
+                "backend": "nightroad_layout_address_run",
+                "status": "skipped_by_explicit_environment_for_iterative_measurement",
+            }))
+            .expect("write skipped admission result");
+    }
+    if flat_compute_enabled {
+        flat_correctness_gate();
+        let allocation_calls = flat_allocation_gate();
+        manifest
+            .write(&serde_json::json!({
+                "schema": support::attention_contract::CONTRACT_SCHEMA,
+                "kind": "admission_gate",
+                "backend": "nightroad_flat_dense_qkv",
+                "correctness": "pass",
+                "correctness_tokens": 257,
+                "supports": ["causal_dense", "causal_band", "sink_plus_band"],
+                "schedules": ["all", "one", "random_1_100"],
+                "traversals": ["dense", "mask_scanned", "indexed"],
+                "absolute_tolerance": 1.0e-4,
+                "compute_allocation_calls": allocation_calls,
+            }))
+            .expect("write flat admission result");
     }
 
     let long_dense = std::env::var_os("SPARSE_LONG_DENSE").is_some();
@@ -658,7 +928,10 @@ fn attention(c: &mut Criterion) {
     if layout_enabled {
         register_layout_compute_benchmarks(c, &mut manifest, context_tokens, &affinity);
     }
-    if !flat_enabled {
+    if flat_compute_enabled {
+        register_flat_compute_benchmarks(c, &mut manifest, context_tokens, &affinity);
+    }
+    if !flat_unmatched_enabled {
         return;
     }
     let mut group = c.benchmark_group("attention_kernel_including_scratch_alloc");

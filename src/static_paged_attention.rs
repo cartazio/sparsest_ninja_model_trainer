@@ -2,6 +2,14 @@ use crate::static_paged_qkv::{CompiledLine, PanelFormat, StaticPagedQkv};
 use crate::streaming_sink_attention::{
     attends, indexed_key_blocks, rectangle_fully_attended, OuterTraversal, StreamingSinkLayout,
 };
+use numerical_layout::{
+    AllocateLayout, AllocatedFormat, Array, CompiledAffineRun, Dense, Layout, Nest, Padded, Tiled,
+};
+
+type ScoreTiles = Nest<Dense<2>, Tiled<Dense<2>, 2>, 2>;
+type ScorePage = Padded<ScoreTiles, 2>;
+type ScoreFormat = AllocatedFormat<ScorePage, f32, 2>;
+type ScoreArray = Array<ScoreFormat>;
 
 #[inline]
 fn axpy(scale: f32, input: &[f32], output: &mut [f32]) {
@@ -54,9 +62,9 @@ fn axpy_line(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn qk_avx2_4x16_run<const PAGE: usize>(
+unsafe fn qk_avx2_6x16_run<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
-    query_tokens: [usize; 4],
+    query_tokens: [Option<usize>; 6],
     head: usize,
     page: usize,
     k_run_index: usize,
@@ -75,43 +83,83 @@ unsafe fn qk_avx2_4x16_run<const PAGE: usize>(
     let mut c21 = _mm256_setzero_ps();
     let mut c30 = _mm256_setzero_ps();
     let mut c31 = _mm256_setzero_ps();
-    let q0 = qkv.q_line(head, query_tokens[0]);
-    let q1 = qkv.q_line(head, query_tokens[1]);
-    let q2 = qkv.q_line(head, query_tokens[2]);
-    let q3 = qkv.q_line(head, query_tokens[3]);
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+    let fallback = query_tokens[0].expect("a 6x16 query panel has at least one logical row");
+    let q0 = qkv.q_line(head, query_tokens[0].unwrap_or(fallback));
+    let q1 = qkv.q_line(head, query_tokens[1].unwrap_or(fallback));
+    let q2 = qkv.q_line(head, query_tokens[2].unwrap_or(fallback));
+    let q3 = qkv.q_line(head, query_tokens[3].unwrap_or(fallback));
+    let q4 = qkv.q_line(head, query_tokens[4].unwrap_or(fallback));
+    let q5 = qkv.q_line(head, query_tokens[5].unwrap_or(fallback));
     for q_run_index in 0..q0.1.run_count() {
         let qr0 = q0.1.run_view(q0.0, q_run_index).unwrap();
         let qr1 = q1.1.run_view(q1.0, q_run_index).unwrap();
         let qr2 = q2.1.run_view(q2.0, q_run_index).unwrap();
         let qr3 = q3.1.run_view(q3.0, q_run_index).unwrap();
+        let qr4 = q4.1.run_view(q4.0, q_run_index).unwrap();
+        let qr5 = q5.1.run_view(q5.0, q_run_index).unwrap();
         for step in 0..qr0.len {
             let lane = qr0.logical_start + step;
             let (k_format, k_line) = qkv.k_line(head, page, lane);
             let kr = k_line.run_view(k_format, k_run_index).unwrap();
             let k = kr
                 .contiguous()
-                .expect("4x16 dispatch checked the K run")
+                .expect("6x16 dispatch checked the K run")
                 .as_ptr()
                 .add(source - kr.logical_start);
             let k0 = _mm256_loadu_ps(k);
             let k1 = _mm256_loadu_ps(k.add(8));
-            let q0 = _mm256_set1_ps(qr0.values.get(step));
-            let q1 = _mm256_set1_ps(qr1.values.get(step));
-            let q2 = _mm256_set1_ps(qr2.values.get(step));
-            let q3 = _mm256_set1_ps(qr3.values.get(step));
+            let q0 = _mm256_set1_ps(if query_tokens[0].is_some() {
+                qr0.values.get(step)
+            } else {
+                0.0
+            });
             c00 = _mm256_fmadd_ps(q0, k0, c00);
             c01 = _mm256_fmadd_ps(q0, k1, c01);
+            let q1 = _mm256_set1_ps(if query_tokens[1].is_some() {
+                qr1.values.get(step)
+            } else {
+                0.0
+            });
             c10 = _mm256_fmadd_ps(q1, k0, c10);
             c11 = _mm256_fmadd_ps(q1, k1, c11);
+            let q2 = _mm256_set1_ps(if query_tokens[2].is_some() {
+                qr2.values.get(step)
+            } else {
+                0.0
+            });
             c20 = _mm256_fmadd_ps(q2, k0, c20);
             c21 = _mm256_fmadd_ps(q2, k1, c21);
+            let q3 = _mm256_set1_ps(if query_tokens[3].is_some() {
+                qr3.values.get(step)
+            } else {
+                0.0
+            });
             c30 = _mm256_fmadd_ps(q3, k0, c30);
             c31 = _mm256_fmadd_ps(q3, k1, c31);
+            let q4 = _mm256_set1_ps(if query_tokens[4].is_some() {
+                qr4.values.get(step)
+            } else {
+                0.0
+            });
+            c40 = _mm256_fmadd_ps(q4, k0, c40);
+            c41 = _mm256_fmadd_ps(q4, k1, c41);
+            let q5 = _mm256_set1_ps(if query_tokens[5].is_some() {
+                qr5.values.get(step)
+            } else {
+                0.0
+            });
+            c50 = _mm256_fmadd_ps(q5, k0, c50);
+            c51 = _mm256_fmadd_ps(q5, k1, c51);
         }
     }
     let scale = _mm256_set1_ps(scale_scalar);
     for value in [
-        &mut c00, &mut c01, &mut c10, &mut c11, &mut c20, &mut c21, &mut c30, &mut c31,
+        &mut c00, &mut c01, &mut c10, &mut c11, &mut c20, &mut c21, &mut c30, &mut c31, &mut c40,
+        &mut c41, &mut c50, &mut c51,
     ] {
         *value = _mm256_mul_ps(*value, scale);
     }
@@ -123,30 +171,144 @@ unsafe fn qk_avx2_4x16_run<const PAGE: usize>(
     _mm256_storeu_ps(scores.add(2 * score_stride + 8), c21);
     _mm256_storeu_ps(scores.add(3 * score_stride), c30);
     _mm256_storeu_ps(scores.add(3 * score_stride + 8), c31);
+    _mm256_storeu_ps(scores.add(4 * score_stride), c40);
+    _mm256_storeu_ps(scores.add(4 * score_stride + 8), c41);
+    _mm256_storeu_ps(scores.add(5 * score_stride), c50);
+    _mm256_storeu_ps(scores.add(5 * score_stride + 8), c51);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn qk_avx2_6x16_tiles(
+    q_tiles: [*const f32; 4],
+    k_tiles: [*const f32; 4],
+    scale_scalar: f32,
+    scores: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+
+    for panel in 0..4 {
+        let q = q_tiles[panel];
+        let k = k_tiles[panel];
+        for contracted in 0..16 {
+            let q = q.add(contracted * 6);
+            let k = k.add(contracted * 16);
+            let k0 = _mm256_loadu_ps(k);
+            let k1 = _mm256_loadu_ps(k.add(8));
+
+            let q0 = _mm256_set1_ps(*q);
+            c00 = _mm256_fmadd_ps(q0, k0, c00);
+            c01 = _mm256_fmadd_ps(q0, k1, c01);
+            let q1 = _mm256_set1_ps(*q.add(1));
+            c10 = _mm256_fmadd_ps(q1, k0, c10);
+            c11 = _mm256_fmadd_ps(q1, k1, c11);
+            let q2 = _mm256_set1_ps(*q.add(2));
+            c20 = _mm256_fmadd_ps(q2, k0, c20);
+            c21 = _mm256_fmadd_ps(q2, k1, c21);
+            let q3 = _mm256_set1_ps(*q.add(3));
+            c30 = _mm256_fmadd_ps(q3, k0, c30);
+            c31 = _mm256_fmadd_ps(q3, k1, c31);
+            let q4 = _mm256_set1_ps(*q.add(4));
+            c40 = _mm256_fmadd_ps(q4, k0, c40);
+            c41 = _mm256_fmadd_ps(q4, k1, c41);
+            let q5 = _mm256_set1_ps(*q.add(5));
+            c50 = _mm256_fmadd_ps(q5, k0, c50);
+            c51 = _mm256_fmadd_ps(q5, k1, c51);
+        }
+    }
+
+    let scale = _mm256_set1_ps(scale_scalar);
+    _mm256_storeu_ps(scores, _mm256_mul_ps(c00, scale));
+    _mm256_storeu_ps(scores.add(8), _mm256_mul_ps(c01, scale));
+    _mm256_storeu_ps(scores.add(16), _mm256_mul_ps(c10, scale));
+    _mm256_storeu_ps(scores.add(24), _mm256_mul_ps(c11, scale));
+    _mm256_storeu_ps(scores.add(32), _mm256_mul_ps(c20, scale));
+    _mm256_storeu_ps(scores.add(40), _mm256_mul_ps(c21, scale));
+    _mm256_storeu_ps(scores.add(48), _mm256_mul_ps(c30, scale));
+    _mm256_storeu_ps(scores.add(56), _mm256_mul_ps(c31, scale));
+    _mm256_storeu_ps(scores.add(64), _mm256_mul_ps(c40, scale));
+    _mm256_storeu_ps(scores.add(72), _mm256_mul_ps(c41, scale));
+    _mm256_storeu_ps(scores.add(80), _mm256_mul_ps(c50, scale));
+    _mm256_storeu_ps(scores.add(88), _mm256_mul_ps(c51, scale));
+}
+
+fn qk_tile_panel<const PAGE: usize>(
+    qkv: &StaticPagedQkv<PAGE>,
+    query_token: usize,
+    head: usize,
+    key_page: usize,
+    source: usize,
+    scale: f32,
+    scores: &mut [f32],
+) -> bool {
+    if qkv.lanes() != 64
+        || query_token % qkv.page_tokens() % 6 != 0
+        || source % 16 != 0
+        || scores.len() != 96
+    {
+        return false;
+    }
+    let query_page = query_token / qkv.page_tokens();
+    let query_tile = query_token % qkv.page_tokens() / 6;
+    let source_tile = source / 16;
+    let mut q_tiles = [std::ptr::null(); 4];
+    let mut k_tiles = [std::ptr::null(); 4];
+    for lane_tile in 0..4 {
+        let Some(q) = qkv.q_tile(head, query_page, lane_tile, query_tile) else {
+            return false;
+        };
+        let Some(k) = qkv.k_tile(head, key_page, lane_tile, source_tile) else {
+            return false;
+        };
+        if q.shape != [16, 6]
+            || k.shape != [16, 16]
+            || q.values.len() != 96
+            || k.values.len() != 256
+        {
+            return false;
+        }
+        q_tiles[lane_tile] = q.values.as_ptr();
+        k_tiles[lane_tile] = k.values.as_ptr();
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe {
+            qk_avx2_6x16_tiles(q_tiles, k_tiles, scale, scores.as_mut_ptr());
+        }
+        return true;
+    }
+    false
 }
 
 fn q_group_runs_synchronize<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     head: usize,
-    query_tokens: [usize; 4],
+    query_tokens: &[usize],
 ) -> bool {
-    let q0 = qkv.q_line(head, query_tokens[0]);
-    let q1 = qkv.q_line(head, query_tokens[1]);
-    let q2 = qkv.q_line(head, query_tokens[2]);
-    let q3 = qkv.q_line(head, query_tokens[3]);
-    let run_count = q0.1.run_count();
-    q1.1.run_count() == run_count
-        && q2.1.run_count() == run_count
-        && q3.1.run_count() == run_count
-        && (0..run_count).all(|run| {
-            let r0 = q0.1.run_view(q0.0, run).unwrap();
-            let r1 = q1.1.run_view(q1.0, run).unwrap();
-            let r2 = q2.1.run_view(q2.0, run).unwrap();
-            let r3 = q3.1.run_view(q3.0, run).unwrap();
-            [r1, r2, r3]
-                .into_iter()
-                .all(|right| right.logical_start == r0.logical_start && right.len == r0.len)
-        })
+    let reference = qkv.q_line(head, query_tokens[0]);
+    let run_count = reference.1.run_count();
+    query_tokens[1..].iter().all(|&query_token| {
+        let right = qkv.q_line(head, query_token);
+        right.1.run_count() == run_count
+            && (0..run_count).all(|run| {
+                let left_run = reference.1.run_view(reference.0, run).unwrap();
+                let right_run = right.1.run_view(right.0, run).unwrap();
+                right_run.logical_start == left_run.logical_start && right_run.len == left_run.len
+            })
+    })
 }
 
 fn k_run_vector_bounds<const PAGE: usize>(
@@ -182,6 +344,7 @@ fn qk_scalar_range<const PAGE: usize>(
     page: usize,
     start: usize,
     end: usize,
+    output_start: usize,
     scale: f32,
     row: &mut [f32],
 ) {
@@ -191,60 +354,81 @@ fn qk_scalar_range<const PAGE: usize>(
     let (q_format, q_line) = qkv.q_line(head, query_token);
     q_line.visit_values(q_format, 0, qkv.lanes(), |lane, q_lane| {
         let (k_format, k_line) = qkv.k_line(head, page, lane);
-        axpy_line(q_lane, k_format, k_line, start, end, &mut row[start..end]);
+        axpy_line(
+            q_lane,
+            k_format,
+            k_line,
+            start,
+            end,
+            &mut row[start - output_start..end - output_start],
+        );
     });
-    for score in &mut row[start..end] {
+    for score in &mut row[start - output_start..end - output_start] {
         *score *= scale;
     }
 }
 
 #[cfg(test)]
 static QK_RUN_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static QK_6X16_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn qk_scores<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     query_start: usize,
+    logical_queries: usize,
     head: usize,
     page: usize,
-    sources: usize,
+    source_start: usize,
+    source_end: usize,
     scale: f32,
     scores: &mut [f32],
+    score_stride: usize,
 ) {
-    let queries = scores.len() / sources;
-    let full_queries = queries / 4 * 4;
+    assert!(source_start <= source_end);
+    assert!(score_stride >= source_end - source_start);
+    let padded_queries = scores.len() / score_stride;
+    assert_eq!(padded_queries % 6, 0);
+    assert!(logical_queries <= padded_queries);
     let mut query = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        while query < full_queries {
-            let query_tokens = [
-                query_start + query,
-                query_start + query + 1,
-                query_start + query + 2,
-                query_start + query + 3,
-            ];
-            if !q_group_runs_synchronize(qkv, head, query_tokens) {
+        while query < padded_queries {
+            let actual_queries = (logical_queries - query.min(logical_queries)).min(6);
+            let query_tokens: [Option<usize>; 6] = std::array::from_fn(|row| {
+                (row < actual_queries).then_some(query_start + query + row)
+            });
+            let mut logical_tokens = [query_start + query; 6];
+            for row in 0..actual_queries {
+                logical_tokens[row] = query_start + query + row;
+            }
+            if !q_group_runs_synchronize(qkv, head, &logical_tokens[..actual_queries]) {
                 break;
             }
             let k0 = qkv.k_line(head, page, 0);
             for run_index in 0..k0.1.run_count() {
                 let reference = k0.1.run_view(k0.0, run_index).unwrap();
-                let run_start = reference.logical_start;
-                let run_end = (run_start + reference.len).min(sources);
+                let run_start = reference.logical_start.max(source_start);
+                let run_end = (reference.logical_start + reference.len).min(source_end);
                 if run_start >= run_end {
                     continue;
                 }
                 let vector_end = if let Some((start, end)) =
-                    k_run_vector_bounds(qkv, head, page, run_index, sources)
+                    k_run_vector_bounds(qkv, head, page, run_index, source_end)
                 {
-                    start + (end - start) / 16 * 16
+                    let start = start.max(source_start);
+                    start + (end.saturating_sub(start)) / 16 * 16
                 } else {
                     run_start
                 };
                 for source in (run_start..vector_end).step_by(16) {
                     #[cfg(test)]
-                    QK_RUN_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    {
+                        QK_RUN_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        QK_6X16_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     unsafe {
-                        qk_avx2_4x16_run(
+                        qk_avx2_6x16_run(
                             qkv,
                             query_tokens,
                             head,
@@ -252,13 +436,16 @@ fn qk_scores<const PAGE: usize>(
                             run_index,
                             source,
                             scale,
-                            scores.as_mut_ptr().add(query * sources + source),
-                            sources,
+                            scores
+                                .as_mut_ptr()
+                                .add(query * score_stride + source - source_start),
+                            score_stride,
                         );
                     }
                 }
-                for local_query in query..query + 4 {
-                    let row = &mut scores[local_query * sources..(local_query + 1) * sources];
+                for local_query in query..query + actual_queries {
+                    let row =
+                        &mut scores[local_query * score_stride..(local_query + 1) * score_stride];
                     qk_scalar_range(
                         qkv,
                         query_start + local_query,
@@ -266,35 +453,81 @@ fn qk_scores<const PAGE: usize>(
                         page,
                         vector_end,
                         run_end,
+                        source_start,
                         scale,
                         row,
                     );
                 }
             }
-            query += 4;
+            query += 6;
         }
     }
 
-    for query in query..queries {
+    for query in query.min(logical_queries)..logical_queries {
         let (q_format, q_line) = qkv.q_line(head, query_start + query);
-        let row = &mut scores[query * sources..(query + 1) * sources];
+        let row = &mut scores[query * score_stride..(query + 1) * score_stride];
         q_line.visit_values(q_format, 0, qkv.lanes(), |lane, q_lane| {
             let (k_format, k_line) = qkv.k_line(head, page, lane);
-            axpy_line(q_lane, k_format, k_line, 0, sources, row);
+            axpy_line(
+                q_lane,
+                k_format,
+                k_line,
+                source_start,
+                source_end,
+                &mut row[..source_end - source_start],
+            );
         });
-        for score in row {
+        for score in &mut row[..source_end - source_start] {
             *score *= scale;
+        }
+    }
+}
+
+fn qk_score_tiles<const PAGE: usize>(
+    qkv: &StaticPagedQkv<PAGE>,
+    query_start: usize,
+    logical_queries: usize,
+    head: usize,
+    page: usize,
+    sources: usize,
+    scale: f32,
+    score_weights: &mut ScoreWeightWorkspace,
+) {
+    assert!(logical_queries <= score_weights.logical_queries);
+    assert!(sources <= score_weights.logical_sources);
+    for query in (0..logical_queries.next_multiple_of(6)).step_by(6) {
+        let actual_queries = (logical_queries - query.min(logical_queries)).min(6);
+        for source in (0..sources.next_multiple_of(16)).step_by(16) {
+            let source_count = (sources - source.min(sources)).min(16);
+            score_weights.with_tile_mut(query, source, |tile| {
+                tile.fill(0.0);
+                if !qk_tile_panel(qkv, query_start + query, head, page, source, scale, tile) {
+                    qk_scores(
+                        qkv,
+                        query_start + query,
+                        actual_queries,
+                        head,
+                        page,
+                        source,
+                        source + source_count,
+                        scale,
+                        tile,
+                        16,
+                    );
+                }
+            });
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pv_avx2_4x16_run<const PAGE: usize>(
+unsafe fn pv_avx2_6x16_run<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
-    weights: [&[f32]; 4],
+    weights: &[f32],
     head: usize,
     page: usize,
+    source_start: usize,
     sources: usize,
     v_run_index: usize,
     lane: usize,
@@ -303,36 +536,47 @@ unsafe fn pv_avx2_4x16_run<const PAGE: usize>(
 ) {
     use std::arch::x86_64::*;
 
-    let mut c00 = _mm256_setzero_ps();
-    let mut c01 = _mm256_setzero_ps();
-    let mut c10 = _mm256_setzero_ps();
-    let mut c11 = _mm256_setzero_ps();
-    let mut c20 = _mm256_setzero_ps();
-    let mut c21 = _mm256_setzero_ps();
-    let mut c30 = _mm256_setzero_ps();
-    let mut c31 = _mm256_setzero_ps();
-    for source in 0..sources {
+    let mut c00 = _mm256_loadu_ps(output);
+    let mut c01 = _mm256_loadu_ps(output.add(8));
+    let mut c10 = _mm256_loadu_ps(output.add(output_stride));
+    let mut c11 = _mm256_loadu_ps(output.add(output_stride + 8));
+    let mut c20 = _mm256_loadu_ps(output.add(2 * output_stride));
+    let mut c21 = _mm256_loadu_ps(output.add(2 * output_stride + 8));
+    let mut c30 = _mm256_loadu_ps(output.add(3 * output_stride));
+    let mut c31 = _mm256_loadu_ps(output.add(3 * output_stride + 8));
+    let mut c40 = _mm256_loadu_ps(output.add(4 * output_stride));
+    let mut c41 = _mm256_loadu_ps(output.add(4 * output_stride + 8));
+    let mut c50 = _mm256_loadu_ps(output.add(5 * output_stride));
+    let mut c51 = _mm256_loadu_ps(output.add(5 * output_stride + 8));
+    for local_source in 0..sources {
+        let source = source_start + local_source;
         let (format, line) = qkv.v_line(head, page, source);
         let run = line.run_view(format, v_run_index).unwrap();
         let v = run
             .contiguous()
-            .expect("4x16 dispatch checked the V run")
+            .expect("6x16 dispatch checked the V run")
             .as_ptr()
             .add(lane - run.logical_start);
         let v0 = _mm256_loadu_ps(v);
         let v1 = _mm256_loadu_ps(v.add(8));
-        let w0 = _mm256_set1_ps(weights[0][source]);
-        let w1 = _mm256_set1_ps(weights[1][source]);
-        let w2 = _mm256_set1_ps(weights[2][source]);
-        let w3 = _mm256_set1_ps(weights[3][source]);
+        let w0 = _mm256_set1_ps(weights[local_source]);
         c00 = _mm256_fmadd_ps(w0, v0, c00);
         c01 = _mm256_fmadd_ps(w0, v1, c01);
+        let w1 = _mm256_set1_ps(weights[16 + local_source]);
         c10 = _mm256_fmadd_ps(w1, v0, c10);
         c11 = _mm256_fmadd_ps(w1, v1, c11);
+        let w2 = _mm256_set1_ps(weights[32 + local_source]);
         c20 = _mm256_fmadd_ps(w2, v0, c20);
         c21 = _mm256_fmadd_ps(w2, v1, c21);
+        let w3 = _mm256_set1_ps(weights[48 + local_source]);
         c30 = _mm256_fmadd_ps(w3, v0, c30);
         c31 = _mm256_fmadd_ps(w3, v1, c31);
+        let w4 = _mm256_set1_ps(weights[64 + local_source]);
+        c40 = _mm256_fmadd_ps(w4, v0, c40);
+        c41 = _mm256_fmadd_ps(w4, v1, c41);
+        let w5 = _mm256_set1_ps(weights[80 + local_source]);
+        c50 = _mm256_fmadd_ps(w5, v0, c50);
+        c51 = _mm256_fmadd_ps(w5, v1, c51);
     }
     _mm256_storeu_ps(output, c00);
     _mm256_storeu_ps(output.add(8), c01);
@@ -342,21 +586,26 @@ unsafe fn pv_avx2_4x16_run<const PAGE: usize>(
     _mm256_storeu_ps(output.add(2 * output_stride + 8), c21);
     _mm256_storeu_ps(output.add(3 * output_stride), c30);
     _mm256_storeu_ps(output.add(3 * output_stride + 8), c31);
+    _mm256_storeu_ps(output.add(4 * output_stride), c40);
+    _mm256_storeu_ps(output.add(4 * output_stride + 8), c41);
+    _mm256_storeu_ps(output.add(5 * output_stride), c50);
+    _mm256_storeu_ps(output.add(5 * output_stride + 8), c51);
 }
 
 fn v_run_vector_bounds<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     head: usize,
     page: usize,
+    source_start: usize,
     sources: usize,
     run_index: usize,
 ) -> Option<(usize, usize)> {
-    let first = qkv.v_line(head, page, 0);
+    let first = qkv.v_line(head, page, source_start);
     let reference = first.1.run_view(first.0, run_index)?;
     if reference.contiguous().is_none() {
         return None;
     }
-    for source in 1..sources {
+    for source in source_start + 1..source_start + sources {
         let (format, line) = qkv.v_line(head, page, source);
         let run = line.run_view(format, run_index)?;
         if run.logical_start != reference.logical_start
@@ -378,7 +627,9 @@ fn pv_scalar_range<const PAGE: usize>(
     query: usize,
     head: usize,
     page: usize,
+    source_start: usize,
     sources: usize,
+    weight_stride: usize,
     lane_start: usize,
     lane_end: usize,
     values: &mut [f32],
@@ -388,10 +639,11 @@ fn pv_scalar_range<const PAGE: usize>(
     }
     let lanes = qkv.lanes();
     let output = &mut values[query * lanes + lane_start..query * lanes + lane_end];
-    for source in 0..sources {
+    for local_source in 0..sources {
+        let source = source_start + local_source;
         let (format, line) = qkv.v_line(head, page, source);
         axpy_line(
-            weights[query * sources + source],
+            weights[query * weight_stride + local_source],
             format,
             line,
             lane_start,
@@ -403,29 +655,28 @@ fn pv_scalar_range<const PAGE: usize>(
 
 #[cfg(test)]
 static PV_RUN_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static PV_6X16_CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn weighted_values<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     head: usize,
     page: usize,
+    source_start: usize,
     sources: usize,
     weights: &[f32],
+    weight_stride: usize,
     values: &mut [f32],
 ) {
     let lanes = qkv.lanes();
-    let queries = weights.len() / sources;
-    let full_queries = queries / 4 * 4;
+    assert!(weight_stride >= sources);
+    let queries = weights.len() / weight_stride;
+    assert_eq!(queries % 6, 0);
     let mut query = 0;
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        while query < full_queries {
-            let w = [
-                &weights[query * sources..(query + 1) * sources],
-                &weights[(query + 1) * sources..(query + 2) * sources],
-                &weights[(query + 2) * sources..(query + 3) * sources],
-                &weights[(query + 3) * sources..(query + 4) * sources],
-            ];
-            let first = qkv.v_line(head, page, 0);
+        while query < queries {
+            let first = qkv.v_line(head, page, source_start);
             for run_index in 0..first.1.run_count() {
                 let reference = first.1.run_view(first.0, run_index).unwrap();
                 let run_start = reference.logical_start;
@@ -434,7 +685,7 @@ fn weighted_values<const PAGE: usize>(
                     continue;
                 }
                 let vector_end = if let Some((start, end)) =
-                    v_run_vector_bounds(qkv, head, page, sources, run_index)
+                    v_run_vector_bounds(qkv, head, page, source_start, sources, run_index)
                 {
                     start + (end.min(lanes) - start) / 16 * 16
                 } else {
@@ -442,13 +693,17 @@ fn weighted_values<const PAGE: usize>(
                 };
                 for lane in (run_start..vector_end).step_by(16) {
                     #[cfg(test)]
-                    PV_RUN_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    {
+                        PV_RUN_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        PV_6X16_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     unsafe {
-                        pv_avx2_4x16_run(
+                        pv_avx2_6x16_run(
                             qkv,
-                            w,
+                            &weights[query * weight_stride..(query + 6) * weight_stride],
                             head,
                             page,
+                            source_start,
                             sources,
                             run_index,
                             lane,
@@ -457,26 +712,161 @@ fn weighted_values<const PAGE: usize>(
                         );
                     }
                 }
-                for local_query in query..query + 4 {
+                for local_query in query..query + 6 {
                     pv_scalar_range(
                         qkv,
                         weights,
                         local_query,
                         head,
                         page,
+                        source_start,
                         sources,
+                        weight_stride,
                         vector_end,
                         run_end,
                         values,
                     );
                 }
             }
-            query += 4;
+            query += 6;
         }
     }
 
     for query in query..queries {
-        pv_scalar_range(qkv, weights, query, head, page, sources, 0, lanes, values);
+        pv_scalar_range(
+            qkv,
+            weights,
+            query,
+            head,
+            page,
+            source_start,
+            sources,
+            weight_stride,
+            0,
+            lanes,
+            values,
+        );
+    }
+}
+
+fn weighted_tile_values<const PAGE: usize>(
+    qkv: &StaticPagedQkv<PAGE>,
+    logical_queries: usize,
+    head: usize,
+    page: usize,
+    sources: usize,
+    score_weights: &ScoreWeightWorkspace,
+    values: &mut [f32],
+) {
+    let lanes = qkv.lanes();
+    for query in (0..logical_queries.next_multiple_of(6)).step_by(6) {
+        for source in (0..sources.next_multiple_of(16)).step_by(16) {
+            let source_count = (sources - source.min(sources)).min(16);
+            score_weights.with_tile(query, source, |tile| {
+                weighted_values(
+                    qkv,
+                    head,
+                    page,
+                    source,
+                    source_count,
+                    tile,
+                    16,
+                    &mut values[query * lanes..(query + 6) * lanes],
+                );
+            });
+        }
+    }
+}
+
+struct ScoreWeightWorkspace {
+    logical_queries: usize,
+    logical_sources: usize,
+    physical_sources: usize,
+    tiles: ScoreArray,
+    tile_runs: Vec<CompiledAffineRun<(usize, usize)>>,
+}
+
+impl ScoreWeightWorkspace {
+    fn new(logical_queries: usize, logical_sources: usize) -> Self {
+        let physical_queries = logical_queries.next_multiple_of(6);
+        let physical_sources = logical_sources.next_multiple_of(16);
+        let outer = Dense::column([physical_queries / 6, physical_sources / 16]);
+        let inner = Dense::column([6, 16]);
+        let layout = Padded::new(
+            Nest::new(outer, Tiled::new(inner)),
+            [logical_queries, logical_sources],
+        )
+        .expect("score physical tiles cover their logical capacity");
+        let tiles = layout
+            .allocate_flat_with(0.0, |_| 0.0)
+            .expect("score tile allocation is finite");
+        let mut tile_runs = Vec::with_capacity((physical_queries / 6) * (physical_sources / 16));
+        for query in (0..physical_queries).step_by(6) {
+            for source in (0..physical_sources).step_by(16) {
+                let first = tiles
+                    .format()
+                    .layout()
+                    .physical()
+                    .to_address([query, source])
+                    .expect("physical score tile coordinate is addressable");
+                tile_runs.push(
+                    tiles
+                        .format()
+                        .compile_affine(&first, 6 * 16)
+                        .expect("a complete score microtile is affine"),
+                );
+            }
+        }
+        Self {
+            logical_queries,
+            logical_sources,
+            physical_sources,
+            tiles,
+            tile_runs,
+        }
+    }
+
+    #[inline]
+    fn source_tiles(&self) -> usize {
+        self.physical_sources / 16
+    }
+
+    #[inline]
+    fn tile_index(&self, query: usize, source: usize) -> usize {
+        assert_eq!(query % 6, 0);
+        assert_eq!(source % 16, 0);
+        query / 6 * self.source_tiles() + source / 16
+    }
+
+    fn with_tile_mut<R>(
+        &mut self,
+        query: usize,
+        source: usize,
+        f: impl FnOnce(&mut [f32]) -> R,
+    ) -> R {
+        let index = self.tile_index(query, source);
+        let run = &self.tile_runs[index];
+        let mut view = self
+            .tiles
+            .format_mut()
+            .view_mut(run)
+            .expect("score microtile belongs to its allocation");
+        f(view
+            .contiguous_values_mut()
+            .expect("score microtiles are contiguous"))
+    }
+
+    fn with_tile<R>(&self, query: usize, source: usize, f: impl FnOnce(&[f32]) -> R) -> R {
+        let index = self.tile_index(query, source);
+        let run = &self.tile_runs[index];
+        let view = self
+            .tiles
+            .format()
+            .view(run)
+            .expect("score microtile belongs to its allocation");
+        f(view
+            .contiguous_values()
+            .expect("score microtiles are contiguous"))
     }
 }
 
@@ -484,7 +874,7 @@ pub struct StaticPagedAttentionWorkspace {
     query_capacity: usize,
     page_capacity: usize,
     lanes: usize,
-    scores: Vec<f32>,
+    score_weights: ScoreWeightWorkspace,
     segment_maxima: Vec<f32>,
     segment_sums: Vec<f32>,
     segment_values: Vec<f32>,
@@ -496,11 +886,13 @@ pub struct StaticPagedAttentionWorkspace {
 impl StaticPagedAttentionWorkspace {
     pub fn new(query_capacity: usize, page_capacity: usize, lanes: usize) -> Self {
         assert!(query_capacity > 0 && page_capacity > 0 && lanes > 0);
+        let score_weights = ScoreWeightWorkspace::new(query_capacity, page_capacity);
+        let query_capacity = query_capacity.next_multiple_of(6);
         Self {
             query_capacity,
             page_capacity,
             lanes,
-            scores: vec![0.0; query_capacity * page_capacity],
+            score_weights,
             segment_maxima: vec![f32::NEG_INFINITY; query_capacity],
             segment_sums: vec![0.0; query_capacity],
             segment_values: vec![0.0; query_capacity * lanes],
@@ -531,10 +923,8 @@ fn accumulate_segment<const PAGE: usize>(
     if sources == 0 {
         return;
     }
-    let score_len = queries * sources;
-    let value_len = queries * qkv.lanes();
-    let scores = &mut workspace.scores[..score_len];
-    scores.fill(0.0);
+    let padded_queries = queries.next_multiple_of(6);
+    let value_len = padded_queries * qkv.lanes();
     let segment_maxima = &mut workspace.segment_maxima[..queries];
     segment_maxima.fill(f32::NEG_INFINITY);
     let segment_sums = &mut workspace.segment_sums[..queries];
@@ -542,14 +932,15 @@ fn accumulate_segment<const PAGE: usize>(
     let segment_values = &mut workspace.segment_values[..value_len];
     segment_values.fill(0.0);
 
-    qk_scores(
+    qk_score_tiles(
         qkv,
         query_start,
+        queries,
         head,
         page,
         sources,
         1.0 / (qkv.lanes() as f32).sqrt(),
-        scores,
+        &mut workspace.score_weights,
     );
     let full_rectangle = rectangle_fully_attended(
         query_start,
@@ -562,31 +953,57 @@ fn accumulate_segment<const PAGE: usize>(
     let mut any = false;
     for query in 0..queries {
         let target = query_start + query;
-        let row = &mut scores[query * sources..(query + 1) * sources];
-        for (local_source, score) in row.iter_mut().enumerate() {
-            if full_rectangle || attends(target, source_start + local_source, sinks, window) {
-                segment_maxima[query] = segment_maxima[query].max(*score);
-            } else {
-                *score = f32::NEG_INFINITY;
-            }
+        let tile_query = query / 6 * 6;
+        let local_query = query % 6;
+        for source in (0..sources.next_multiple_of(16)).step_by(16) {
+            let source_count = (sources - source.min(sources)).min(16);
+            workspace
+                .score_weights
+                .with_tile_mut(tile_query, source, |tile| {
+                    let row = &mut tile[local_query * 16..local_query * 16 + source_count];
+                    for (local_source, score) in row.iter_mut().enumerate() {
+                        if full_rectangle
+                            || attends(target, source_start + source + local_source, sinks, window)
+                        {
+                            segment_maxima[query] = segment_maxima[query].max(*score);
+                        } else {
+                            *score = f32::NEG_INFINITY;
+                        }
+                    }
+                });
         }
         if !segment_maxima[query].is_finite() {
             continue;
         }
         any = true;
-        for score in row {
-            if score.is_finite() {
-                *score = (*score - segment_maxima[query]).exp();
-                segment_sums[query] += *score;
-            } else {
-                *score = 0.0;
-            }
+        for source in (0..sources.next_multiple_of(16)).step_by(16) {
+            let source_count = (sources - source.min(sources)).min(16);
+            workspace
+                .score_weights
+                .with_tile_mut(tile_query, source, |tile| {
+                    for score in &mut tile[local_query * 16..local_query * 16 + source_count] {
+                        if score.is_finite() {
+                            *score = (*score - segment_maxima[query]).exp();
+                            segment_sums[query] += *score;
+                        } else {
+                            *score = 0.0;
+                        }
+                    }
+                });
         }
     }
     if !any {
         return;
     }
-    weighted_values(qkv, head, page, sources, scores, segment_values);
+    weighted_tile_values(
+        qkv,
+        queries,
+        head,
+        page,
+        sources,
+        &workspace.score_weights,
+        segment_values,
+    );
 
     for query in 0..queries {
         if segment_sums[query] == 0.0 {
@@ -879,6 +1296,24 @@ mod tests {
     }
 
     #[test]
+    fn score_weight_workspace_owns_column_major_padded_microtiles() {
+        let mut scores = ScoreWeightWorkspace::new(64, 128);
+        let physical = scores.tiles.format().layout().physical();
+        assert_eq!(physical.outer.logical_shape(), [11, 8]);
+        assert_eq!(physical.outer.order(), DenseOrder::Column);
+        assert_eq!(physical.inner.inner().logical_shape(), [6, 16]);
+        assert_eq!(physical.inner.inner().order(), DenseOrder::Column);
+        assert_eq!(scores.tiles.format().layout().logical_shape(), [64, 128]);
+        assert_eq!(physical.logical_shape(), [66, 128]);
+
+        scores.with_tile_mut(60, 112, |tile| tile[4 * 16] = 1.0);
+        scores.with_tile_mut(60, 112, |tile| tile.fill(0.0));
+        scores.with_tile(60, 112, |tile| {
+            assert!(tile[4 * 16..6 * 16].iter().all(|&value| value == 0.0));
+        });
+    }
+
+    #[test]
     fn multi_run_nested_panels_execute_vector_chunks_and_match_scalar() {
         let (tokens, lanes, sinks, window) = (73, 65, 7, 19);
         let q: Vec<_> = (0..tokens * lanes)
@@ -902,7 +1337,7 @@ mod tests {
         );
 
         for layout in [qkv.q_layout(0), qkv.k_layout(0), qkv.v_layout(0)] {
-            let outer = layout.pages()[0].physical().outer.outer.logical_shape();
+            let outer = layout.pages()[0].physical().outer.logical_shape();
             assert!(outer[0] > 1 && outer[1] > 1);
         }
         assert!(qkv.q_line(0, 0).1.run_count() > 1);
@@ -921,7 +1356,9 @@ mod tests {
         let mut actual = vec![f32::NAN; tokens * lanes];
         let mut workspace = StaticPagedAttentionWorkspace::new(8, 40, lanes);
         QK_RUN_CHUNKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        QK_6X16_CHUNKS.store(0, std::sync::atomic::Ordering::Relaxed);
         PV_RUN_CHUNKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        PV_6X16_CHUNKS.store(0, std::sync::atomic::Ordering::Relaxed);
         static_paged_fused_attention_range_with_workspace::<8, 40>(
             OuterTraversal::Dense,
             &pool,
@@ -939,7 +1376,9 @@ mod tests {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             assert!(QK_RUN_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            assert!(QK_6X16_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0);
             assert!(PV_RUN_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            assert!(PV_6X16_CHUNKS.load(std::sync::atomic::Ordering::Relaxed) > 0);
         }
         for index in 0..actual.len() {
             assert!(
