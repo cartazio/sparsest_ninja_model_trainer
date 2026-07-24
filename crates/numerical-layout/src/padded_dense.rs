@@ -69,7 +69,7 @@ impl<const R: usize> PaddedDense<R> {
     }
 
     fn try_to_index(&self, address: usize) -> Option<Index<R>> {
-        self.allocation.address_as_usize(&address)?;
+        self.allocation.address_rank(&address)?;
         let index = self.allocation.to_index(&address);
         self.logical.contains(&index).then_some(index)
     }
@@ -173,7 +173,7 @@ impl<const R: usize> Layout<R> for PaddedDense<R> {
         self.address_at_ordinal(shifted)
     }
 
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
+    fn address_rank(&self, address: &Self::Address) -> Option<usize> {
         self.try_to_index(*address).map(|_| *address)
     }
 }
@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(layout.next_addr(&16), Some(32));
         assert_eq!(layout.prev_addr(&32), Some(16));
         assert_eq!(layout.to_index(&32), [0, 1]);
-        assert_eq!(layout.address_as_usize(&17), None);
+        assert_eq!(layout.address_rank(&17), None);
 
         let range = layout.address_range().unwrap();
         assert_eq!(range, AddressRange { least: 0, greatest: 80 });

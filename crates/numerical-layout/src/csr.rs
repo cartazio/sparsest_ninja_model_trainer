@@ -179,6 +179,31 @@ impl Csr {
             && off < self.row_ptr[row + 1] as usize
     }
 
+    /// First address in row `r`, or `None` if the row is empty.
+    /// O(1) — the whole point of CSR's row pointer array.
+    pub fn row_start(&self, r: usize) -> Option<CsrAddress> {
+        if r >= self.rows as usize { return None; }
+        let lo = self.row_ptr[r];
+        let hi = self.row_ptr[r + 1];
+        if lo == hi { return None; } // empty row
+        Some(CsrAddress { row: r as u32, off: lo })
+    }
+
+    /// Last address in row `r`, or `None` if the row is empty. O(1).
+    pub fn row_end(&self, r: usize) -> Option<CsrAddress> {
+        if r >= self.rows as usize { return None; }
+        let lo = self.row_ptr[r];
+        let hi = self.row_ptr[r + 1];
+        if lo == hi { return None; }
+        Some(CsrAddress { row: r as u32, off: hi - 1 })
+    }
+
+    /// Number of entries in row `r`. O(1).
+    pub fn row_nnz(&self, r: usize) -> usize {
+        if r >= self.rows as usize { return 0; }
+        (self.row_ptr[r + 1] - self.row_ptr[r]) as usize
+    }
+
     // Compatibility vocabulary used by the current trainer.
     pub fn dec(&self, address: CsrAddress) -> CsrIndex {
         let [col, row] = self.to_index(&address);
@@ -269,22 +294,33 @@ impl Layout<2> for Csr {
         if !self.valid_address(address) {
             return None;
         }
-        let offset = address.off as usize + 1;
-        Some(CsrAddress {
-            row: self.row_for_offset(offset)?,
-            off: offset as u32,
-        })
+        let next_off = address.off + 1;
+        if next_off >= self.col_idx.len() as u32 {
+            return None;
+        }
+        // The row is in the address. Check if we're still in it.
+        let mut row = address.row;
+        while row < self.rows && next_off >= self.row_ptr[row as usize + 1] {
+            row += 1;
+        }
+        if row >= self.rows {
+            return None;
+        }
+        Some(CsrAddress { row, off: next_off })
     }
 
     fn prev_addr(&self, address: &Self::Address) -> Option<Self::Address> {
         if !self.valid_address(address) {
             return None;
         }
-        let offset = (address.off as usize).checked_sub(1)?;
-        Some(CsrAddress {
-            row: self.row_for_offset(offset)?,
-            off: offset as u32,
-        })
+        let prev_off = address.off.checked_sub(1)?;
+        // Walk row back: prev_off < row_ptr[row] means we crossed into the
+        // previous row.
+        let mut row = address.row;
+        while row > 0 && prev_off < self.row_ptr[row as usize] {
+            row -= 1;
+        }
+        Some(CsrAddress { row, off: prev_off })
     }
 
     fn seek_ge_from(
@@ -391,9 +427,7 @@ impl Layout<2> for Csr {
         })
     }
 
-    fn address_as_usize(&self, address: &Self::Address) -> Option<usize> {
-        self.valid_address(address).then_some(address.off as usize)
-    }
+
 }
 
 impl RectilinearLayout<2> for Csr {
