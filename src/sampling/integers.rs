@@ -2,6 +2,21 @@
 
 use super::{Action, SplitState};
 
+/// Draw uniformly from `[0, bound)` using words supplied by one sequential stream.
+///
+/// Rejection may consume more than one word. The selected sampling operation is
+/// therefore part of any bit-exact replay protocol, independently of the engine.
+pub(super) fn uniform_below_from(bound: u64, mut next_word: impl FnMut() -> u64) -> u64 {
+    assert!(bound > 0, "a random bound must be positive");
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let word = next_word();
+        if word >= threshold {
+            return word % bound;
+        }
+    }
+}
+
 /// Sample the closed interval `[min(lo, hi), max(lo, hi)]`.
 ///
 /// As in Orange, a singleton interval is pure and consumes no random action.
@@ -104,5 +119,12 @@ mod tests {
         assert_eq!(value, 2);
         assert_eq!(calls, 2);
         assert_eq!(residual, BinaryState(7));
+    }
+
+    #[test]
+    fn sequential_bounded_draw_rejects_low_words() {
+        let mut words = [0, 2].into_iter();
+        assert_eq!(uniform_below_from(3, || words.next().unwrap()), 2);
+        assert_eq!(words.next(), None);
     }
 }

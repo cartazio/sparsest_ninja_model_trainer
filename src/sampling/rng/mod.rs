@@ -1,5 +1,6 @@
 //! Random engines and experiment-root derivation beneath sampling semantics.
 
+use super::integers::uniform_below_from;
 use crate::keccak::sha3_256;
 use std::marker::PhantomData;
 
@@ -146,7 +147,7 @@ impl<D: DomainTag> Stream<D> {
     }
 
     pub fn uniform_below(&mut self, bound: u64) -> u64 {
-        self.engine.uniform_below(bound)
+        uniform_below_from(bound, || self.engine.next_u64())
     }
 }
 
@@ -204,17 +205,6 @@ impl L64X128Mix {
         let angle = 2.0 * std::f32::consts::PI * self.next_f32();
         self.spare_normal = Some(radius * angle.sin());
         radius * angle.cos()
-    }
-
-    pub fn uniform_below(&mut self, bound: u64) -> u64 {
-        assert!(bound > 0, "a random bound must be positive");
-        let threshold = bound.wrapping_neg() % bound;
-        loop {
-            let value = self.next_u64();
-            if value >= threshold {
-                return value % bound;
-            }
-        }
     }
 }
 
@@ -275,7 +265,7 @@ mod modern_tests {
         let mut rng = L64X128Mix::from_words([1, 2, 3, 4]);
         for bound in [1, 2, 3, 17, 257, u32::MAX as u64 + 17] {
             for _ in 0..1_000 {
-                assert!(rng.uniform_below(bound) < bound);
+                assert!(uniform_below_from(bound, || rng.next_u64()) < bound);
             }
         }
     }
@@ -319,6 +309,10 @@ impl Rng {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         z ^ (z >> 31)
+    }
+    #[inline]
+    pub fn uniform_below(&mut self, bound: u64) -> u64 {
+        uniform_below_from(bound, || self.next_u64())
     }
     #[inline]
     pub fn next_f32(&mut self) -> f32 {

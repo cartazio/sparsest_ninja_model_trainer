@@ -73,7 +73,7 @@ struct Cfg {
 /// In-place Fisher–Yates shuffle (for sans-replacement epoch sampling).
 fn shuffle(v: &mut [u32], rng: &mut Rng) {
     for i in (1..v.len()).rev() {
-        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+        let j = rng.uniform_below(i as u64 + 1) as usize;
         v.swap(i, j);
     }
 }
@@ -421,7 +421,8 @@ fn main() {
             let mut vl = 0.0f64;
             let nb = 32;
             for _ in 0..nb {
-                let vs = n_train + (dpos.next_u64() as usize) % (data.len() - n_train - cfg.t - 1);
+                let vs = n_train
+                    + dpos.uniform_below((data.len() - n_train - cfg.t - 1) as u64) as usize;
                 let vctx = &data[vs..vs + cfg.t];
                 let vt = data[vs + cfg.t] as usize;
                 let (_, _, _, mut lg) = forward(&mut l1, &mut l2, &emb, vctx, &cfg); // SAME forward

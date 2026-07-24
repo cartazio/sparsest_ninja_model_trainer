@@ -482,8 +482,8 @@ impl SparseMat {
         let mut set = std::collections::HashSet::with_capacity(live * 2);
         let mut coords = Vec::with_capacity(live);
         while coords.len() < live {
-            let r = (rng.next_u64() % rows as u64) as u32;
-            let c = (rng.next_u64() % cols as u64) as u32;
+            let r = rng.uniform_below(rows as u64) as u32;
+            let c = rng.uniform_below(cols as u64) as u32;
             if set.insert((r, c)) {
                 coords.push((r, c));
             }
@@ -558,7 +558,7 @@ impl SparseMat {
             for r in 0..rows {
                 add(
                     r,
-                    (rng.next_u64() % cols as u64) as u32,
+                    rng.uniform_below(cols as u64) as u32,
                     &mut set,
                     &mut coords,
                 );
@@ -568,7 +568,7 @@ impl SparseMat {
             // every INPUT incident (col coverage)
             for c in 0..cols {
                 add(
-                    (rng.next_u64() % rows as u64) as u32,
+                    rng.uniform_below(rows as u64) as u32,
                     c,
                     &mut set,
                     &mut coords,
@@ -577,8 +577,8 @@ impl SparseMat {
         }
         while coords.len() < live {
             // top up to matched budget
-            let r = (rng.next_u64() % rows as u64) as u32;
-            let c = (rng.next_u64() % cols as u64) as u32;
+            let r = rng.uniform_below(rows as u64) as u32;
+            let c = rng.uniform_below(cols as u64) as u32;
             add(r, c, &mut set, &mut coords);
         }
         let (csr, order) = Csr::from_coords(rows, cols, &coords);
@@ -672,19 +672,19 @@ impl SparseMat {
                 !tiles.is_empty(),
                 "zero G8 path capacity must clamp admissions to zero"
             );
-            let (rt, ct) = tiles[(rng.next_u64() % tiles.len() as u64) as usize];
+            let (rt, ct) = tiles[rng.uniform_below(tiles.len() as u64) as usize];
             let r0 = rt * *tile;
             let c0 = ct * *tile;
             let rn = (*tile).min(self.rows - r0);
             let cn = (*tile).min(self.cols - c0);
             return (
-                r0 + (rng.next_u64() % rn as u64) as u32,
-                c0 + (rng.next_u64() % cn as u64) as u32,
+                r0 + rng.uniform_below(rn as u64) as u32,
+                c0 + rng.uniform_below(cn as u64) as u32,
             );
         }
         (
-            (rng.next_u64() % self.rows as u64) as u32,
-            (rng.next_u64() % self.cols as u64) as u32,
+            rng.uniform_below(self.rows as u64) as u32,
+            rng.uniform_below(self.cols as u64) as u32,
         )
     }
 
@@ -2146,8 +2146,8 @@ impl SparseMat {
         let mut tries = 0;
         while coords.len() < target_live && tries < target_live * 20 {
             tries += 1;
-            let r = (rng.next_u64() % self.rows as u64) as u32;
-            let c = (rng.next_u64() % self.cols as u64) as u32;
+            let r = rng.uniform_below(self.rows as u64) as u32;
+            let c = rng.uniform_below(self.cols as u64) as u32;
             if present.insert((r, c)) {
                 coords.push((r, c));
                 sval.push(rng.next_normal() * std * 0.1);

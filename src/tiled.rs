@@ -456,8 +456,8 @@ mod tests {
         let mut rng = Rng::new(23);
         let coords: Vec<(u32, u32, f32)> = (0..ntile)
             .flat_map(|_| {
-                let br = (rng.next_u64() % (rows / B) as u64) as u32 * B as u32;
-                let bc = (rng.next_u64() % (cols / B) as u64) as u32 * B as u32;
+                let br = rng.uniform_below((rows / B) as u64) as u32 * B as u32;
+                let bc = rng.uniform_below((cols / B) as u64) as u32 * B as u32;
                 (0..BB).map(move |k| (br + (k / B) as u32, bc + (k % B) as u32, 0.01))
                     .collect::<Vec<_>>()
             }).collect();
@@ -513,8 +513,8 @@ mod tests {
         let mut rng = Rng::new(29);
         let coords: Vec<(u32, u32, f32)> = (0..ntile)
             .flat_map(|_| {
-                let br = (rng.next_u64() % (rows / B) as u64) as u32 * B as u32;
-                let bc = (rng.next_u64() % (cols / B) as u64) as u32 * B as u32;
+                let br = rng.uniform_below((rows / B) as u64) as u32 * B as u32;
+                let bc = rng.uniform_below((cols / B) as u64) as u32 * B as u32;
                 (0..BB).map(move |k| (br + (k / B) as u32,
                                        bc + (k % B) as u32, 0.01))
                     .collect::<Vec<_>>()
@@ -578,8 +578,11 @@ mod tests {
         let (rows, cols) = (64usize, 96usize);
         let mut rng = Rng::new(17);
         let coords: Vec<(u32, u32, f32)> = (0..200)
-            .map(|_| ((rng.next_u64() % rows as u64) as u32,
-                      (rng.next_u64() % cols as u64) as u32, 1.0))
+            .map(|_| (
+                rng.uniform_below(rows as u64) as u32,
+                rng.uniform_below(cols as u64) as u32,
+                1.0,
+            ))
             .collect();
         let m = TiledMat::from_coords(rows, cols, &coords);
         // Retraction law on the product layout, over every logical coordinate.
@@ -612,9 +615,11 @@ mod tests {
         let (rows, cols, t) = (64usize, 96usize, 32usize);
         let mut rng = Rng::new(11);
         let coords: Vec<(u32, u32, f32)> = (0..300)
-            .map(|_| ((rng.next_u64() % rows as u64) as u32,
-                      (rng.next_u64() % cols as u64) as u32,
-                      rng.next_normal() * 0.1))
+            .map(|_| (
+                rng.uniform_below(rows as u64) as u32,
+                rng.uniform_below(cols as u64) as u32,
+                rng.next_normal() * 0.1,
+            ))
             .collect();
         let m = TiledMat::from_coords(rows, cols, &coords);
         let d = dense_from(&m, rows, cols);
@@ -662,9 +667,11 @@ mod tests {
         let t = padded_token_extent(logical);
         let mut rng = Rng::new(13);
         let coords: Vec<(u32, u32, f32)> = (0..150)
-            .map(|_| ((rng.next_u64() % rows as u64) as u32,
-                      (rng.next_u64() % cols as u64) as u32,
-                      rng.next_normal() * 0.1))
+            .map(|_| (
+                rng.uniform_below(rows as u64) as u32,
+                rng.uniform_below(cols as u64) as u32,
+                rng.next_normal() * 0.1,
+            ))
             .collect();
         let m = TiledMat::from_coords(rows, cols, &coords);
         let d = dense_from(&m, rows, cols);

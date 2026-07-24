@@ -3004,7 +3004,7 @@ impl CorpusSpans {
     }
 
     fn sample_start(&self, rng: &mut Rng) -> usize {
-        self.start_at(rng.next_u64() % self.total_starts)
+        self.start_at(rng.uniform_below(self.total_starts))
     }
 
     fn fixed_starts(&self, count: usize) -> Vec<usize> {
@@ -3045,14 +3045,7 @@ impl TrainingSampler {
             return spans.sample_start(rng);
         }
         let (span_index, start) = self.cursor.take().unwrap_or_else(|| {
-            let bound = spans.spans.len() as u64;
-            let threshold = bound.wrapping_neg() % bound;
-            let span_index = loop {
-                let draw = rng.next_u64();
-                if draw >= threshold {
-                    break (draw % bound) as usize;
-                }
-            };
+            let span_index = rng.uniform_below(spans.spans.len() as u64) as usize;
             (span_index, spans.spans[span_index].0)
         });
         let (_, span_end) = spans.spans[span_index];
