@@ -18,6 +18,76 @@ pub const SCHEDULE_LOGICAL_OBJECT: u64 = 0x6170_7065_6e64_0001;
 pub const FIXTURE_ROOT_HEX: &str =
     "023796389073278688a16840f35181da6c29a227b59ec50ff420a19e5286c889";
 
+/// Identity of the code that produced a measurement.
+///
+/// `build.rs` already exports both of these; the trainer prints them in its run
+/// headers but the benchmark contract did not record them, so a timing could
+/// not be tied back to the tree that produced it.
+pub struct BuildIdentity {
+    /// `<short-commit>-<clean|dirty|nogit>`.
+    pub code_version: &'static str,
+    /// SHA3-256 over the effective build inputs.
+    pub source_sha3_256: &'static str,
+}
+
+impl BuildIdentity {
+    pub fn current() -> Self {
+        Self {
+            code_version: env!("CODE_VERSION"),
+            source_sha3_256: env!("SOURCE_SHA3_256"),
+        }
+    }
+}
+
+/// Which kernel path actually executed.
+///
+/// The attention kernels select AVX2 at runtime in several places. The
+/// vectorized `exp` is a polynomial approximation, not libm `expf`, so the
+/// vector and scalar paths do not agree bit-for-bit. A timing is therefore not
+/// reproducible unless the path that ran is recorded alongside it.
+pub struct IsaPath {
+    pub avx2: bool,
+    pub fma: bool,
+    pub taken: &'static str,
+}
+
+impl IsaPath {
+    #[cfg(target_arch = "x86_64")]
+    pub fn detect() -> Self {
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let fma = std::arch::is_x86_feature_detected!("fma");
+        Self {
+            avx2,
+            fma,
+            taken: if avx2 && fma { "avx2+fma" } else { "scalar" },
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn detect() -> Self {
+        Self {
+            avx2: false,
+            fma: false,
+            taken: "scalar",
+        }
+    }
+}
+
+/// Identity of an external baseline.
+///
+/// A `backend` name alone is not an arm definition. Fused attention dispatch in
+/// external libraries is conditional on head dimension, sequence length and
+/// build flags, so the kernel requested and the kernel executed can differ, and
+/// two honest measurements against "the same" backend can disagree.
+pub struct BaselineIdentity<'a> {
+    pub library: &'a str,
+    pub commit: &'a str,
+    pub build_flags: &'a str,
+    /// What actually ran, not what was requested.
+    pub dispatched_kernel: &'a str,
+    pub threads: usize,
+}
+
 pub struct TokenAttentionFixture {
     pub q: Vec<f32>,
     pub k: Vec<f32>,
@@ -499,7 +569,12 @@ pub struct CaseContract<'a> {
 
 impl CaseContract<'_> {
     pub fn to_json(&self) -> Value {
-        json!({
+        let build = BuildIdentity::current();
+        let isa = IsaPath::detect();
+        // Built in two steps on purpose: this object is already at the `json!`
+        // macro recursion ceiling, so provenance is inserted rather than
+        // appended to the literal.
+        let mut value = json!({
             "schema": CONTRACT_SCHEMA,
             "kind": "criterion_case",
             "case_id": self.case_id,
@@ -537,6 +612,58 @@ impl CaseContract<'_> {
             "append_v_bytes": self.append_v_bytes,
             "packed_bytes": self.packed_bytes,
             "pages_concatenated": self.pages_concatenated,
+        });
+        if let Some(map) = value.as_object_mut() {
+            map.insert("code_version".into(), json!(build.code_version));
+            map.insert("source_sha3_256".into(), json!(build.source_sha3_256));
+            map.insert("isa_path".into(), json!(isa.taken));
+            map.insert("isa_avx2".into(), json!(isa.avx2));
+            map.insert("isa_fma".into(), json!(isa.fma));
+        }
+        value
+    }
+}
+
+/// An explicit measured-versus-baseline pair.
+///
+/// Cases are emitted independently, so without this a reader has to guess which
+/// rows pair up. That is how one kernel becomes two different percentages
+/// against two different baselines with nothing recorded to tell them apart.
+pub struct ComparisonArm<'a> {
+    pub comparison_id: &'a str,
+    pub measured_case_id: &'a str,
+    pub baseline_case_id: &'a str,
+    pub baseline: BaselineIdentity<'a>,
+    pub measured_median_ns: f64,
+    pub baseline_median_ns: f64,
+}
+
+impl ComparisonArm<'_> {
+    /// Positive means the measured arm is faster than the baseline.
+    pub fn speedup_pct(&self) -> f64 {
+        (self.baseline_median_ns - self.measured_median_ns) / self.baseline_median_ns * 100.0
+    }
+
+    pub fn to_json(&self) -> Value {
+        let build = BuildIdentity::current();
+        let isa = IsaPath::detect();
+        json!({
+            "schema": CONTRACT_SCHEMA,
+            "kind": "comparison_arm",
+            "comparison_id": self.comparison_id,
+            "measured_case_id": self.measured_case_id,
+            "baseline_case_id": self.baseline_case_id,
+            "baseline_library": self.baseline.library,
+            "baseline_commit": self.baseline.commit,
+            "baseline_build_flags": self.baseline.build_flags,
+            "baseline_dispatched_kernel": self.baseline.dispatched_kernel,
+            "baseline_threads": self.baseline.threads,
+            "measured_median_ns": self.measured_median_ns,
+            "baseline_median_ns": self.baseline_median_ns,
+            "speedup_pct": self.speedup_pct(),
+            "code_version": build.code_version,
+            "source_sha3_256": build.source_sha3_256,
+            "isa_path": isa.taken,
         })
     }
 }
