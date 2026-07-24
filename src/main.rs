@@ -8,6 +8,7 @@ compile_error!("features `tracy` and `alloc-profile` both install a global alloc
 #[cfg(feature = "alloc-profile")]
 mod alloc_profile;
 
+
 #[cfg(feature = "alloc-profile")]
 #[global_allocator]
 static GLOBAL: alloc_profile::CountingAllocator = alloc_profile::CountingAllocator;
@@ -28,6 +29,7 @@ mod layer;
 mod layout;
 mod lowrank;
 mod sme2;
+mod semantic_probe;
 mod sparse;
 mod tiled;
 mod transformer;
@@ -35,7 +37,7 @@ mod transformer;
 pub use sparsest_ninja_model_trainer::{attention_support, budget, electrical, keccak, perf, rng};
 
 use ckpt::{read_header, read_string, rf32, rsc, wf32, write_header, write_string, wsc, KIND_MLP};
-use layer::{embed_gather, relu, relu_bwd, Layer};
+use layer::{embed_gather, relu, relu_bwd, Layer, TrainableBranch};
 use memmap2::{Mmap, MmapOptions};
 use rng::Rng;
 use std::fs::File;
