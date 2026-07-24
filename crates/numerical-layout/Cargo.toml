@@ -1,9 +1,13 @@
 [package]
-name = "numerical-layout"
+name = "layout-golf"
 version = "0.1.0"
 edition = "2021"
-authors = ["Carter Schonwald <carter@cstheory.net>"]
-description = "Address-centric, compositional layouts for NightRoad ML experiments"
+authors = ["Carter Schonwald"]
 license = "MIT OR Apache-2.0"
+description = "Tiny executable sketch of Carter-style layout algebra with materialized buffers."
+
+[lib]
+name = "layout_golf"
+path = "src/lib.rs"
 
 [dependencies]
