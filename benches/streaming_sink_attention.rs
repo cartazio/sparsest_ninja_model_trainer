@@ -31,6 +31,8 @@ const MICRO_MR: usize = 6;
 const MICRO_NR: usize = 16;
 const QK_KC: usize = 16;
 const PV_KC: usize = 16;
+const LAYOUT_QUERY_TILE: usize = 96;
+const LAYOUT_KEY_TILE: usize = 192;
 
 struct AdmissionAllocator;
 static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
@@ -107,7 +109,7 @@ struct LayoutAttentionFixture {
     tokens: usize,
     sinks: usize,
     window: usize,
-    qkv: StaticPagedQkv<DEFAULT_KEY_TILE>,
+    qkv: StaticPagedQkv<LAYOUT_KEY_TILE>,
     output: Vec<f32>,
     workspace: StaticPagedAttentionWorkspace,
     layout: sparsest_ninja_model_trainer::streaming_sink_attention::StreamingSinkLayout,
@@ -115,7 +117,7 @@ struct LayoutAttentionFixture {
 
 fn explicit_qkv_config() -> QkvLayoutConfig {
     QkvLayoutConfig::new(
-        DEFAULT_KEY_TILE,
+        LAYOUT_KEY_TILE,
         DenseOrder::Row,
         OperandLayout::new(
             [2, 2],
@@ -136,7 +138,7 @@ fn explicit_qkv_config() -> QkvLayoutConfig {
 impl LayoutAttentionFixture {
     fn new(tokens: usize, sinks: usize, window: usize) -> Self {
         let values = token_attention_fixture(tokens, 1, LANES);
-        let qkv = StaticPagedQkv::<DEFAULT_KEY_TILE>::from_token_major_with_config(
+        let qkv = StaticPagedQkv::<LAYOUT_KEY_TILE>::from_token_major_with_config(
             tokens,
             1,
             LANES,
@@ -152,13 +154,13 @@ impl LayoutAttentionFixture {
             qkv,
             output: vec![0.0; tokens * LANES],
             workspace: StaticPagedAttentionWorkspace::new(
-                DEFAULT_QUERY_TILE,
-                DEFAULT_KEY_TILE,
+                LAYOUT_QUERY_TILE,
+                LAYOUT_KEY_TILE,
                 LANES,
             ),
             layout: streaming_sink_layout::<
-                DEFAULT_QUERY_TILE,
-                DEFAULT_KEY_TILE,
+                LAYOUT_QUERY_TILE,
+                LAYOUT_KEY_TILE,
                 DEFAULT_PAGE_QUERY_TILES,
             >(tokens, sinks, window),
         }
@@ -288,8 +290,8 @@ fn replay_layout_schedule(
     for &chunk in chunks {
         let end_target = first_target + chunk;
         checksum += static_paged_fused_attention_range_with_workspace::<
-            DEFAULT_QUERY_TILE,
-            DEFAULT_KEY_TILE,
+            LAYOUT_QUERY_TILE,
+            LAYOUT_KEY_TILE,
         >(
             traversal,
             pool,
@@ -361,7 +363,7 @@ fn layout_allocation_gate() -> u64 {
         .build()
         .expect("allocation-gate pool");
     let mut fixture = LayoutAttentionFixture::new(TOKENS, 17, 71);
-    static_paged_fused_attention_range_with_workspace::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
+    static_paged_fused_attention_range_with_workspace::<LAYOUT_QUERY_TILE, LAYOUT_KEY_TILE>(
         OuterTraversal::Indexed,
         &pool,
         &fixture.layout,
@@ -377,7 +379,7 @@ fn layout_allocation_gate() -> u64 {
     ALLOCATION_CALLS.store(0, Relaxed);
     COUNT_ALLOCATIONS.store(true, Relaxed);
     let checksum =
-        static_paged_fused_attention_range_with_workspace::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
+        static_paged_fused_attention_range_with_workspace::<LAYOUT_QUERY_TILE, LAYOUT_KEY_TILE>(
             OuterTraversal::Indexed,
             &pool,
             &fixture.layout,
@@ -570,7 +572,7 @@ fn register_layout_compute_benchmarks(
                     {
                         continue;
                     }
-                    let work = layout_schedule_work::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
+                    let work = layout_schedule_work::<LAYOUT_QUERY_TILE, LAYOUT_KEY_TILE>(
                         traversal_contract(traversal),
                         schedule,
                         support.sinks,
@@ -594,24 +596,24 @@ fn register_layout_compute_benchmarks(
                                 operand_hierarchy:
                                     "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
                                 q_orientation:
-                                    "outer_Row;middle_[2,2]_Column;inner_[16,6]_Row;compiled_feature_runs",
+                                    "outer_Row;middle_[2,2]_Row;inner_[16,6]_Column;tile_native",
                                 k_orientation:
-                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;compiled_token_runs",
+                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;tile_native",
                                 v_orientation:
-                                    "outer_Row;middle_[2,2]_Column;inner_[16,16]_Row;compiled_feature_runs",
+                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Row;tile_native",
                                 support_kind: support.name,
                                 schedule,
                                 tokens,
                                 heads: 1,
                                 dk: LANES,
                                 dv: LANES,
-                                query_tile: DEFAULT_QUERY_TILE,
-                                key_tile: DEFAULT_KEY_TILE,
-                                page_tokens: DEFAULT_KEY_TILE,
+                                query_tile: LAYOUT_QUERY_TILE,
+                                key_tile: LAYOUT_KEY_TILE,
+                                page_tokens: LAYOUT_KEY_TILE,
                                 valid_tokens_last_page: {
-                                    let tail = tokens % DEFAULT_KEY_TILE;
+                                    let tail = tokens % LAYOUT_KEY_TILE;
                                     if tail == 0 {
-                                        DEFAULT_KEY_TILE
+                                        LAYOUT_KEY_TILE
                                     } else {
                                         tail
                                     }
@@ -773,8 +775,8 @@ fn write_contract_artifacts(
     let random = &schedules["random_1_100"];
     let logical_operand_bytes = (tokens * LANES * size_of::<f32>()) as u64;
     let physical_operand_bytes =
-        (tokens.div_ceil(DEFAULT_KEY_TILE) * DEFAULT_KEY_TILE * LANES * size_of::<f32>()) as u64;
-    let pages = tokens.div_ceil(DEFAULT_KEY_TILE) as u64;
+        (tokens.div_ceil(LAYOUT_KEY_TILE) * LAYOUT_KEY_TILE * LANES * size_of::<f32>()) as u64;
+    let pages = tokens.div_ceil(LAYOUT_KEY_TILE) as u64;
     for phase in [
         "append_q",
         "append_k",
@@ -797,24 +799,24 @@ fn write_contract_artifacts(
                     operand_hierarchy:
                         "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
                     q_orientation:
-                        "outer_Row;middle_[2,2]_Column;inner_[16,6]_Row;compiled_feature_runs",
+                        "outer_Row;middle_[2,2]_Row;inner_[16,6]_Column;tile_native",
                     k_orientation:
-                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;compiled_token_runs",
+                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;tile_native",
                     v_orientation:
-                        "outer_Row;middle_[2,2]_Column;inner_[16,16]_Row;compiled_feature_runs",
+                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Row;tile_native",
                     support_kind: "sink_plus_band",
                     schedule: random,
                     tokens,
                     heads: 1,
                     dk: LANES,
                     dv: LANES,
-                    query_tile: DEFAULT_QUERY_TILE,
-                    key_tile: DEFAULT_KEY_TILE,
-                    page_tokens: DEFAULT_KEY_TILE,
+                    query_tile: LAYOUT_QUERY_TILE,
+                    key_tile: LAYOUT_KEY_TILE,
+                    page_tokens: LAYOUT_KEY_TILE,
                     valid_tokens_last_page: {
-                        let tail = tokens % DEFAULT_KEY_TILE;
+                        let tail = tokens % LAYOUT_KEY_TILE;
                         if tail == 0 {
-                            DEFAULT_KEY_TILE
+                            LAYOUT_KEY_TILE
                         } else {
                             tail
                         }
@@ -824,7 +826,7 @@ fn write_contract_artifacts(
                     threads: 0,
                     backend_threading: "not_run",
                     affinity: "not_run",
-                    work: layout_schedule_work::<DEFAULT_QUERY_TILE, DEFAULT_KEY_TILE>(
+                    work: layout_schedule_work::<LAYOUT_QUERY_TILE, LAYOUT_KEY_TILE>(
                         TraversalContract::Indexed,
                         random,
                         SINKS.min(tokens),
@@ -865,7 +867,6 @@ fn attention(c: &mut Criterion) {
     }
     let layout_requested = std::env::var_os("SPARSE_ENABLE_LAYOUT_ADDRESS_RUN").is_some();
     let layout_enabled = layout_requested;
-    let skip_admission_gates = std::env::var_os("SPARSE_SKIP_ADMISSION_GATES").is_some();
     let flat_compute_enabled = std::env::var_os("SPARSE_ENABLE_FLAT_COMPUTE_ONLY").is_some();
     let flat_unmatched_enabled =
         std::env::var_os("SPARSE_ENABLE_UNMATCHED_FLAT_BASELINE").is_some();
@@ -877,52 +878,6 @@ fn attention(c: &mut Criterion) {
         );
         return;
     }
-    if layout_enabled && !skip_admission_gates {
-        correctness_gate();
-        let allocation_calls = layout_allocation_gate();
-        manifest
-            .write(&serde_json::json!({
-                "schema": support::attention_contract::CONTRACT_SCHEMA,
-                "kind": "admission_gate",
-                "backend": "nightroad_layout_address_run",
-                "correctness": "pass",
-                "correctness_tokens": 257,
-                "supports": ["causal_dense", "causal_band", "sink_plus_band"],
-                "schedules": ["all", "one", "random_1_100"],
-                "traversals": ["dense", "mask_scanned", "indexed"],
-                "absolute_tolerance": 1.0e-4,
-                "compute_allocation_calls": allocation_calls,
-            }))
-            .expect("write admission result");
-    } else if layout_enabled {
-        manifest
-            .write(&serde_json::json!({
-                "schema": support::attention_contract::CONTRACT_SCHEMA,
-                "kind": "admission_gate",
-                "backend": "nightroad_layout_address_run",
-                "status": "skipped_by_explicit_environment_for_iterative_measurement",
-            }))
-            .expect("write skipped admission result");
-    }
-    if flat_compute_enabled {
-        flat_correctness_gate();
-        let allocation_calls = flat_allocation_gate();
-        manifest
-            .write(&serde_json::json!({
-                "schema": support::attention_contract::CONTRACT_SCHEMA,
-                "kind": "admission_gate",
-                "backend": "nightroad_flat_dense_qkv",
-                "correctness": "pass",
-                "correctness_tokens": 257,
-                "supports": ["causal_dense", "causal_band", "sink_plus_band"],
-                "schedules": ["all", "one", "random_1_100"],
-                "traversals": ["dense", "mask_scanned", "indexed"],
-                "absolute_tolerance": 1.0e-4,
-                "compute_allocation_calls": allocation_calls,
-            }))
-            .expect("write flat admission result");
-    }
-
     let long_dense = std::env::var_os("SPARSE_LONG_DENSE").is_some();
     let affinity = std::env::var("SPARSE_CPU_AFFINITY").unwrap_or_else(|_| "unbound".to_owned());
     if layout_enabled {

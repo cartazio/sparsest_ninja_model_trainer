@@ -17,9 +17,10 @@ env \
     perf record \
         --event cpu-clock:u \
         --freq 999 \
+        --delay 7000 \
         --output /tmp/tile_native_qk_n513.perf.data \
         -- \
-        taskset -c 0 $bench $filter --profile-time 10 \
+        taskset -c 0 $bench $filter --bench --profile-time 10 \
     2>&1 | tee benches/results/tile_native_qk_n513.perf.log
 
 set profile_status $pipestatus[1]
