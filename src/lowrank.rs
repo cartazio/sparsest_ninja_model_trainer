@@ -7,7 +7,7 @@
 //! Params: r·(rows+cols)  ≪  rows·cols.  Hand-rolled adjoints, no autodiff tape.
 
 use crate::ckpt::{rf32, wf32};
-use crate::rng::Rng;
+use crate::sampling::Rng;
 use std::io::{Read, Write};
 
 pub struct LowRank {

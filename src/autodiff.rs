@@ -53,7 +53,7 @@ impl Tape {
 /// hand-written Layer.backward. Replaces finite differences — agreement is to float roundoff.
 pub fn check_layer(seed: u64) -> f32 {
     use crate::layer::Layer;
-    use crate::rng::Rng;
+    use crate::sampling::Rng;
     let mut rng = Rng::new(seed);
     let (rows, cols, rank) = (24u32, 16u32, 4usize);
     let live = 120usize;

@@ -1,5 +1,5 @@
 use sparsest_ninja_model_trainer::dense_kernels::{panel_axpy, panel_dot, sgemm, Transpose};
-use sparsest_ninja_model_trainer::rng::{
+use sparsest_ninja_model_trainer::sampling::{
     domain::{TokenAttentionTopology, TokenAttentionValues},
     ExperimentSeed, Stream,
 };

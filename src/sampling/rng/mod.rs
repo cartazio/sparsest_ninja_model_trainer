@@ -1,5 +1,6 @@
-//! Reproducible random engines and experiment-root derivation.
+//! Random engines and experiment-root derivation beneath sampling semantics.
 
+use super::integers::uniform_below_from;
 use crate::keccak::sha3_256;
 use std::marker::PhantomData;
 
@@ -110,13 +111,19 @@ macro_rules! domain_tag {
     };
 }
 
-domain_tag!(domain::AttentionProbeControl, b"attention-probe/random-support-control");
+domain_tag!(
+    domain::AttentionProbeControl,
+    b"attention-probe/random-support-control"
+);
 domain_tag!(domain::ProbeParameters, b"probe/parameters");
 domain_tag!(domain::ProbeTrainingExamples, b"probe/training-examples");
 domain_tag!(domain::ProbeInitialEvaluation, b"probe/initial-evaluation");
 domain_tag!(domain::ProbeFinalEvaluation, b"probe/final-evaluation");
 domain_tag!(domain::ScalarOrderingTopology, b"scalar-ordering/topology");
-domain_tag!(domain::ScalarOrderingMeasurement, b"scalar-ordering/measurement");
+domain_tag!(
+    domain::ScalarOrderingMeasurement,
+    b"scalar-ordering/measurement"
+);
 domain_tag!(domain::TokenAttentionTopology, b"token-attention/topology");
 domain_tag!(domain::TokenAttentionValues, b"token-attention/values");
 
@@ -140,7 +147,7 @@ impl<D: DomainTag> Stream<D> {
     }
 
     pub fn uniform_below(&mut self, bound: u64) -> u64 {
-        self.engine.uniform_below(bound)
+        uniform_below_from(bound, || self.engine.next_u64())
     }
 }
 
@@ -198,17 +205,6 @@ impl L64X128Mix {
         let angle = 2.0 * std::f32::consts::PI * self.next_f32();
         self.spare_normal = Some(radius * angle.sin());
         radius * angle.cos()
-    }
-
-    pub fn uniform_below(&mut self, bound: u64) -> u64 {
-        assert!(bound > 0, "a random bound must be positive");
-        let threshold = bound.wrapping_neg() % bound;
-        loop {
-            let value = self.next_u64();
-            if value >= threshold {
-                return value % bound;
-            }
-        }
     }
 }
 
@@ -269,7 +265,7 @@ mod modern_tests {
         let mut rng = L64X128Mix::from_words([1, 2, 3, 4]);
         for bound in [1, 2, 3, 17, 257, u32::MAX as u64 + 17] {
             for _ in 0..1_000 {
-                assert!(rng.uniform_below(bound) < bound);
+                assert!(uniform_below_from(bound, || rng.next_u64()) < bound);
             }
         }
     }
@@ -277,17 +273,34 @@ mod modern_tests {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Rng { s: seed ^ 0x9E3779B97F4A7C15, spare: None }
+        Rng {
+            s: seed ^ 0x9E3779B97F4A7C15,
+            spare: None,
+        }
     }
-    pub fn state(&self) -> u64 { self.s }
-    pub fn from_state(st: u64) -> Self { Rng { s: st, spare: None } }
-    pub fn set_state(&mut self, s: u64) { self.s = s; self.spare = None; }
+    pub fn state(&self) -> u64 {
+        self.s
+    }
+    pub fn from_state(st: u64) -> Self {
+        Rng { s: st, spare: None }
+    }
+    pub fn set_state(&mut self, s: u64) {
+        self.s = s;
+        self.spare = None;
+    }
     /// Box–Muller pending-spare persistence — required for bit-exact resume.
     pub fn spare_state(&self) -> (u64, u32) {
-        match self.spare { Some(f) => (1, f.to_bits()), None => (0, 0) }
+        match self.spare {
+            Some(f) => (1, f.to_bits()),
+            None => (0, 0),
+        }
     }
     pub fn restore_spare(&mut self, st: (u64, u32)) {
-        self.spare = if st.0 == 1 { Some(f32::from_bits(st.1)) } else { None };
+        self.spare = if st.0 == 1 {
+            Some(f32::from_bits(st.1))
+        } else {
+            None
+        };
     }
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
@@ -296,6 +309,10 @@ impl Rng {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         z ^ (z >> 31)
+    }
+    #[inline]
+    pub fn uniform_below(&mut self, bound: u64) -> u64 {
+        uniform_below_from(bound, || self.next_u64())
     }
     #[inline]
     pub fn next_f32(&mut self) -> f32 {

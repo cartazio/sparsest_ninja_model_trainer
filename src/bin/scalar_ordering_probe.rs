@@ -1,4 +1,4 @@
-use sparsest_ninja_model_trainer::rng::{
+use sparsest_ninja_model_trainer::sampling::{
     domain::{ScalarOrderingMeasurement, ScalarOrderingTopology},
     ExperimentSeed, Stream,
 };

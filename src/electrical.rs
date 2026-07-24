@@ -15,7 +15,7 @@
 //! quantity `c_candidate * R_eff(u,v)`; the candidate's leverage after insertion is
 //! `novelty / (1 + novelty)`.
 
-use crate::rng::Rng;
+use crate::sampling::Rng;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

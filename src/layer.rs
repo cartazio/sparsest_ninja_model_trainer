@@ -12,7 +12,7 @@
 
 use crate::dense_kernels::{FloatWorkspace, TokenMatrix};
 use crate::lowrank::LowRank;
-use crate::rng::Rng;
+use crate::sampling::Rng;
 use crate::sparse::SparseMat;
 use std::io::{Read, Write};
 use std::rc::Rc;
