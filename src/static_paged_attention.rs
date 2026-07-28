@@ -492,24 +492,51 @@ fn qk_score_tiles<const PAGE: usize>(
     sources: usize,
     scale: f32,
     score_weights: &mut ScoreWeightWorkspace,
+    q_tiles: &mut [*const f32],
+    k_tiles: &mut [*const f32],
 ) {
     assert!(logical_queries <= score_weights.logical_queries);
     assert!(sources <= score_weights.logical_sources);
+    let query_panels = logical_queries.next_multiple_of(6) / 6;
+    let source_tiles = sources.next_multiple_of(16) / 16;
+    assert!(q_tiles.len() >= query_panels * 8);
+    assert!(k_tiles.len() >= source_tiles * 8);
+    for query_panel in 0..query_panels {
+        let query_token = query_start + query_panel * 6;
+        let query_page = query_token / qkv.page_tokens();
+        let query_tile = query_token % qkv.page_tokens() / 6;
+        for lane_tile in 0..8 {
+            let q = qkv
+                .q_tile(head, query_page, lane_tile, query_tile)
+                .expect("tiled QK requires a complete physical Q tile");
+            assert_eq!(q.shape, [16, 6]);
+            assert_eq!(q.values.len(), 96);
+            q_tiles[query_panel * 8 + lane_tile] = q.values.as_ptr();
+        }
+    }
+    for source_tile in 0..source_tiles {
+        for lane_tile in 0..8 {
+            let k = qkv
+                .k_tile(head, page, lane_tile, source_tile)
+                .expect("tiled QK requires a complete physical K tile");
+            assert_eq!(k.shape, [16, 16]);
+            assert_eq!(k.values.len(), 256);
+            k_tiles[source_tile * 8 + lane_tile] = k.values.as_ptr();
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"),
+        "tiled QK requires AVX2 and FMA"
+    );
     for query in (0..logical_queries.next_multiple_of(6)).step_by(6) {
         for source in (0..sources.next_multiple_of(16)).step_by(16) {
-            let source_count = (sources - source.min(sources)).min(16);
             score_weights.with_tile_mut(query, source, |tile| {
-                tile.fill(0.0);
-                assert!(
-                    qk_tile_panel(qkv, query_start + query, head, page, source, scale, tile),
-                    "tiled QK requires 128 lanes, Q tile [16,6] Column, \
-                     K tile [16,16] Column, 6-aligned query panels, and \
-                     16-aligned source panels"
-                );
-                if source_count < 16 {
-                    for row in tile.chunks_exact_mut(16) {
-                        row[source_count..].fill(0.0);
-                    }
+                let q_tiles = std::array::from_fn(|lane| q_tiles[query / 6 * 8 + lane]);
+                let k_tiles = std::array::from_fn(|lane| k_tiles[source / 16 * 8 + lane]);
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    qk_avx2_6x16_tiles(q_tiles, k_tiles, scale, tile.as_mut_ptr());
                 }
             });
         }
@@ -747,9 +774,10 @@ fn weighted_values<const PAGE: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pv_avx2_6x16_tile(
-    weights: *const f32,
-    v: *const f32,
+unsafe fn pv_avx2_6x16_tiles(
+    weight_tiles: *const *const f32,
+    v_tiles: *const *const f32,
+    source_tiles: usize,
     output: *mut f32,
     output_stride: usize,
 ) {
@@ -767,28 +795,32 @@ unsafe fn pv_avx2_6x16_tile(
     let mut c41 = _mm256_loadu_ps(output.add(4 * output_stride + 8));
     let mut c50 = _mm256_loadu_ps(output.add(5 * output_stride));
     let mut c51 = _mm256_loadu_ps(output.add(5 * output_stride + 8));
-    for source in 0..16 {
-        let v = v.add(source * 16);
-        let v0 = _mm256_loadu_ps(v);
-        let v1 = _mm256_loadu_ps(v.add(8));
-        let w0 = _mm256_set1_ps(*weights.add(source));
-        c00 = _mm256_fmadd_ps(w0, v0, c00);
-        c01 = _mm256_fmadd_ps(w0, v1, c01);
-        let w1 = _mm256_set1_ps(*weights.add(16 + source));
-        c10 = _mm256_fmadd_ps(w1, v0, c10);
-        c11 = _mm256_fmadd_ps(w1, v1, c11);
-        let w2 = _mm256_set1_ps(*weights.add(32 + source));
-        c20 = _mm256_fmadd_ps(w2, v0, c20);
-        c21 = _mm256_fmadd_ps(w2, v1, c21);
-        let w3 = _mm256_set1_ps(*weights.add(48 + source));
-        c30 = _mm256_fmadd_ps(w3, v0, c30);
-        c31 = _mm256_fmadd_ps(w3, v1, c31);
-        let w4 = _mm256_set1_ps(*weights.add(64 + source));
-        c40 = _mm256_fmadd_ps(w4, v0, c40);
-        c41 = _mm256_fmadd_ps(w4, v1, c41);
-        let w5 = _mm256_set1_ps(*weights.add(80 + source));
-        c50 = _mm256_fmadd_ps(w5, v0, c50);
-        c51 = _mm256_fmadd_ps(w5, v1, c51);
+    for source_tile in 0..source_tiles {
+        let weights = *weight_tiles.add(source_tile);
+        let v = *v_tiles.add(source_tile);
+        for source in 0..16 {
+            let v = v.add(source * 16);
+            let v0 = _mm256_loadu_ps(v);
+            let v1 = _mm256_loadu_ps(v.add(8));
+            let w0 = _mm256_set1_ps(*weights.add(source));
+            c00 = _mm256_fmadd_ps(w0, v0, c00);
+            c01 = _mm256_fmadd_ps(w0, v1, c01);
+            let w1 = _mm256_set1_ps(*weights.add(16 + source));
+            c10 = _mm256_fmadd_ps(w1, v0, c10);
+            c11 = _mm256_fmadd_ps(w1, v1, c11);
+            let w2 = _mm256_set1_ps(*weights.add(32 + source));
+            c20 = _mm256_fmadd_ps(w2, v0, c20);
+            c21 = _mm256_fmadd_ps(w2, v1, c21);
+            let w3 = _mm256_set1_ps(*weights.add(48 + source));
+            c30 = _mm256_fmadd_ps(w3, v0, c30);
+            c31 = _mm256_fmadd_ps(w3, v1, c31);
+            let w4 = _mm256_set1_ps(*weights.add(64 + source));
+            c40 = _mm256_fmadd_ps(w4, v0, c40);
+            c41 = _mm256_fmadd_ps(w4, v1, c41);
+            let w5 = _mm256_set1_ps(*weights.add(80 + source));
+            c50 = _mm256_fmadd_ps(w5, v0, c50);
+            c51 = _mm256_fmadd_ps(w5, v1, c51);
+        }
     }
     _mm256_storeu_ps(output, c00);
     _mm256_storeu_ps(output.add(8), c01);
@@ -812,35 +844,47 @@ fn weighted_tile_values<const PAGE: usize>(
     sources: usize,
     score_weights: &ScoreWeightWorkspace,
     values: &mut [f32],
+    weight_tiles: &mut [*const f32],
+    v_tiles: &mut [*const f32],
 ) {
     let lanes = qkv.lanes();
     assert_eq!(lanes, 128);
+    let source_tiles = sources.next_multiple_of(16) / 16;
+    assert!(weight_tiles.len() >= source_tiles);
+    assert!(v_tiles.len() >= 8 * source_tiles);
+    for lane_tile in 0..8 {
+        for source_tile in 0..source_tiles {
+            let v = qkv
+                .v_tile(head, page, lane_tile, source_tile)
+                .expect("tiled PV requires a complete physical V tile");
+            assert_eq!(v.shape, [16, 16]);
+            assert_eq!(v.values.len(), 256);
+            v_tiles[lane_tile * source_tiles + source_tile] = v.values.as_ptr();
+        }
+    }
     for query in (0..logical_queries.next_multiple_of(6)).step_by(6) {
-        for source in (0..sources.next_multiple_of(16)).step_by(16) {
-            score_weights.with_tile(query, source, |tile| {
-                for lane_tile in 0..8 {
-                    let v = qkv
-                        .v_tile(head, page, lane_tile, source / 16)
-                        .expect("tiled PV requires a complete physical V tile");
-                    assert_eq!(v.shape, [16, 16]);
-                    assert_eq!(v.values.len(), 256);
-                    #[cfg(target_arch = "x86_64")]
-                    if std::arch::is_x86_feature_detected!("avx2")
-                        && std::arch::is_x86_feature_detected!("fma")
-                    {
-                        unsafe {
-                            pv_avx2_6x16_tile(
-                                tile.as_ptr(),
-                                v.values.as_ptr(),
-                                values.as_mut_ptr().add(query * lanes + lane_tile * 16),
-                                lanes,
-                            );
-                        }
-                    } else {
-                        panic!("tiled PV requires AVX2 and FMA");
-                    }
-                }
+        for source_tile in 0..source_tiles {
+            score_weights.with_tile(query, source_tile * 16, |tile| {
+                weight_tiles[source_tile] = tile.as_ptr();
             });
+        }
+        for lane_tile in 0..8 {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                unsafe {
+                    pv_avx2_6x16_tiles(
+                        weight_tiles.as_ptr(),
+                        v_tiles[lane_tile * source_tiles..].as_ptr(),
+                        source_tiles,
+                        values.as_mut_ptr().add(query * lanes + lane_tile * 16),
+                        lanes,
+                    );
+                }
+            } else {
+                panic!("tiled PV requires AVX2 and FMA");
+            }
         }
     }
 }
@@ -937,6 +981,24 @@ impl ScoreWeightWorkspace {
     }
 }
 
+struct ResolvedTilePlan {
+    pv_weights: Vec<*const f32>,
+    pv_v: Vec<*const f32>,
+    qk_q: Vec<*const f32>,
+    qk_k: Vec<*const f32>,
+}
+
+impl ResolvedTilePlan {
+    fn new(query_capacity: usize, page_capacity: usize) -> Self {
+        Self {
+            pv_weights: vec![std::ptr::null(); page_capacity.div_ceil(16)],
+            pv_v: vec![std::ptr::null(); 8 * page_capacity.div_ceil(16)],
+            qk_q: vec![std::ptr::null(); 8 * query_capacity.div_ceil(6)],
+            qk_k: vec![std::ptr::null(); 8 * page_capacity.div_ceil(16)],
+        }
+    }
+}
+
 pub struct StaticPagedAttentionWorkspace {
     query_capacity: usize,
     page_capacity: usize,
@@ -948,6 +1010,7 @@ pub struct StaticPagedAttentionWorkspace {
     maxima: Vec<f32>,
     sums: Vec<f32>,
     values: Vec<f32>,
+    resolved_tiles: ResolvedTilePlan,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1000,14 +1063,25 @@ unsafe fn exp_avx2(value: std::arch::x86_64::__m256) -> std::arch::x86_64::__m25
     let reduced = _mm256_fnmadd_ps(exponent_float, _mm256_set1_ps(-2.121_944_4e-4), reduced);
     let square = _mm256_mul_ps(reduced, reduced);
 
-    let mut polynomial = _mm256_set1_ps(1.987_569_1e-4);
-    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(1.398_2e-3));
-    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(8.333_452e-3));
-    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(4.166_579_6e-2));
-    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(1.666_666_6e-1));
-    polynomial = _mm256_fmadd_ps(polynomial, reduced, _mm256_set1_ps(5.000_000_1e-1));
-    polynomial = _mm256_fmadd_ps(polynomial, square, reduced);
-    polynomial = _mm256_add_ps(polynomial, _mm256_set1_ps(1.0));
+    let fourth = _mm256_mul_ps(square, square);
+    let high = _mm256_fmadd_ps(
+        _mm256_set1_ps(1.987_569_1e-4),
+        reduced,
+        _mm256_set1_ps(1.398_2e-3),
+    );
+    let middle = _mm256_fmadd_ps(
+        _mm256_set1_ps(8.333_452e-3),
+        reduced,
+        _mm256_set1_ps(4.166_579_6e-2),
+    );
+    let low = _mm256_fmadd_ps(
+        _mm256_set1_ps(1.666_666_6e-1),
+        reduced,
+        _mm256_set1_ps(5.000_000_1e-1),
+    );
+    let polynomial = _mm256_fmadd_ps(high, fourth, _mm256_fmadd_ps(middle, square, low));
+    let polynomial = _mm256_fmadd_ps(polynomial, square, reduced);
+    let polynomial = _mm256_add_ps(polynomial, _mm256_set1_ps(1.0));
 
     let power_of_two = _mm256_slli_epi32(_mm256_add_epi32(exponent, _mm256_set1_epi32(127)), 23);
     _mm256_and_ps(
@@ -1063,6 +1137,7 @@ impl StaticPagedAttentionWorkspace {
             maxima: vec![f32::NEG_INFINITY; query_capacity],
             sums: vec![0.0; query_capacity],
             values: vec![0.0; query_capacity * lanes],
+            resolved_tiles: ResolvedTilePlan::new(query_capacity, page_capacity),
         }
     }
 }
@@ -1105,6 +1180,8 @@ fn accumulate_segment<const PAGE: usize>(
         sources,
         1.0 / (qkv.lanes() as f32).sqrt(),
         &mut workspace.score_weights,
+        &mut workspace.resolved_tiles.qk_q,
+        &mut workspace.resolved_tiles.qk_k,
     );
     let full_rectangle = rectangle_fully_attended(
         query_start,
@@ -1161,6 +1238,8 @@ fn accumulate_segment<const PAGE: usize>(
         sources,
         &workspace.score_weights,
         segment_values,
+        &mut workspace.resolved_tiles.pv_weights,
+        &mut workspace.resolved_tiles.pv_v,
     );
 
     for query in 0..queries {

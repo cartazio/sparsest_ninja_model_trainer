@@ -2,6 +2,9 @@
 /target-*/
 /crates/*/target/
 /crates/*/Cargo.lock
+/.codex-experiment/
+/.local-cache/
+/*.pdb
 /*.ckpt
 /*.ckpt.meta
 /*.ckpt.prev

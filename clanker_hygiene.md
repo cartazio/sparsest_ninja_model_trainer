@@ -6,6 +6,21 @@ This is the operational map for humans and automated agents working on
 NightRoad. The code is for Carter. Compilation is necessary; formatting is a
 changeset operation, not ambient cleanup. Preserve logical changeset boundaries.
 
+## Agent authorization gate
+
+Before doing substantive work in this repository, an automated agent must:
+
+1. Read this file completely.
+2. Load and apply the environment-provided critical-reading discipline.
+
+If the critical-reading discipline cannot be loaded in the current environment,
+the agent is not authorized to work on this repository. It must stop without
+analyzing or modifying repository state and report the missing capability to
+Carter.
+
+A summary, handoff, excerpt, or prior familiarity is not a substitute for
+reading this file and loading critical reading.
+
 ## Non-negotiable rules
 
 1. Read before changing. Do not infer a subsystem from filenames or one call

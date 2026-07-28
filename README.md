@@ -1,5 +1,12 @@
 # Sparsest Ninja Model Trainer — formerly sparse_cml Nightroad
 
+## Required reading for agents
+
+Automated agents must read [`clanker_hygiene.md`](clanker_hygiene.md)
+completely before doing substantive work in this repository. Its authorization
+gate applies: if the environment-provided critical-reading discipline cannot
+be loaded, the agent is not authorized to work on this repository.
+
 Bare-metal Rust experiments for decoder language models whose linear operators are never
 materialized densely. Each projection is `W = U V^T + S`, where `S` is mutable scalar CSR
 support and the optional low-rank escape path is disabled by default for headline budgets.
