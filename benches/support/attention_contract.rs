@@ -18,6 +18,61 @@ pub const SCHEDULE_LOGICAL_OBJECT: u64 = 0x6170_7065_6e64_0001;
 pub const FIXTURE_ROOT_HEX: &str =
     "023796389073278688a16840f35181da6c29a227b59ec50ff420a19e5286c889";
 
+/// Identity of the exact source tree and effective build inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildIdentity {
+    pub code_version: &'static str,
+    pub source_sha3_256: &'static str,
+}
+
+impl BuildIdentity {
+    pub fn current() -> Self {
+        Self {
+            code_version: env!("CODE_VERSION"),
+            source_sha3_256: env!("SOURCE_SHA3_256"),
+        }
+    }
+}
+
+/// CPU capabilities visible to this process.
+///
+/// These are not an executed-kernel claim. Actual dispatch must be reported
+/// by the kernel or benchmark arm that made the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuFeatures {
+    pub avx2: bool,
+    pub fma: bool,
+}
+
+impl CpuFeatures {
+    #[cfg(target_arch = "x86_64")]
+    pub fn detect() -> Self {
+        Self {
+            avx2: std::arch::is_x86_feature_detected!("avx2"),
+            fma: std::arch::is_x86_feature_detected!("fma"),
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn detect() -> Self {
+        Self {
+            avx2: false,
+            fma: false,
+        }
+    }
+}
+
+/// Reproducible identity of an external comparison baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaselineIdentity<'a> {
+    pub library: &'a str,
+    pub commit: &'a str,
+    pub build_flags: &'a str,
+    /// What the external runtime reported as executed.
+    pub dispatched_kernel: &'a str,
+    pub threads: usize,
+}
+
 pub struct TokenAttentionFixture {
     pub q: Vec<f32>,
     pub k: Vec<f32>,
@@ -499,7 +554,11 @@ pub struct CaseContract<'a> {
 
 impl CaseContract<'_> {
     pub fn to_json(&self) -> Value {
-        json!({
+        let build = BuildIdentity::current();
+        let cpu = CpuFeatures::detect();
+        // Insert provenance after building the main object to stay below
+        // serde_json's recursive macro expansion limit.
+        let mut value = json!({
             "schema": CONTRACT_SCHEMA,
             "kind": "criterion_case",
             "case_id": self.case_id,
@@ -537,6 +596,67 @@ impl CaseContract<'_> {
             "append_v_bytes": self.append_v_bytes,
             "packed_bytes": self.packed_bytes,
             "pages_concatenated": self.pages_concatenated,
+        });
+        let map = value
+            .as_object_mut()
+            .expect("the case contract literal is a JSON object");
+        map.insert("code_version".into(), json!(build.code_version));
+        map.insert(
+            "source_sha3_256".into(),
+            json!(build.source_sha3_256),
+        );
+        map.insert("cpu_avx2".into(), json!(cpu.avx2));
+        map.insert("cpu_fma".into(), json!(cpu.fma));
+        value
+    }
+}
+
+/// One explicit measured-versus-baseline pairing.
+///
+/// Kernel-path fields are supplied by the two arms; CPU feature detection is
+/// intentionally insufficient evidence of what executed.
+#[derive(Clone, Copy, Debug)]
+pub struct ComparisonArm<'a> {
+    pub comparison_id: &'a str,
+    pub measured_case_id: &'a str,
+    pub measured_kernel: &'a str,
+    pub baseline_case_id: &'a str,
+    pub baseline: BaselineIdentity<'a>,
+    pub measured_median_ns: f64,
+    pub baseline_median_ns: f64,
+}
+
+impl ComparisonArm<'_> {
+    pub fn speedup_ratio(&self) -> Option<f64> {
+        (self.measured_median_ns > 0.0 && self.baseline_median_ns > 0.0)
+            .then_some(self.baseline_median_ns / self.measured_median_ns)
+    }
+
+    /// Positive means the measured arm is faster than the baseline.
+    pub fn speedup_pct(&self) -> Option<f64> {
+        self.speedup_ratio().map(|ratio| (ratio - 1.0) * 100.0)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let build = BuildIdentity::current();
+        json!({
+            "schema": CONTRACT_SCHEMA,
+            "kind": "comparison_arm",
+            "comparison_id": self.comparison_id,
+            "measured_case_id": self.measured_case_id,
+            "measured_kernel": self.measured_kernel,
+            "baseline_case_id": self.baseline_case_id,
+            "baseline_library": self.baseline.library,
+            "baseline_commit": self.baseline.commit,
+            "baseline_build_flags": self.baseline.build_flags,
+            "baseline_dispatched_kernel": self.baseline.dispatched_kernel,
+            "baseline_threads": self.baseline.threads,
+            "measured_median_ns": self.measured_median_ns,
+            "baseline_median_ns": self.baseline_median_ns,
+            "speedup_ratio": self.speedup_ratio(),
+            "speedup_pct": self.speedup_pct(),
+            "code_version": build.code_version,
+            "source_sha3_256": build.source_sha3_256,
         })
     }
 }
