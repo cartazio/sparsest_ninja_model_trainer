@@ -1,0 +1,36 @@
+[package]
+name = "semantic-cells"
+version = "0.1.0"
+edition = "2021"
+authors = ["Carter Schonwald <carter@cstheory.net>"]
+
+# Semantic-slot recurrent cells for paired-slot experiments (femto architecture).
+# All cells implement the SemanticCell trait; forward/backward are hand-written,
+# and every cell has a tape-based grad oracle in tests.
+#
+# Staged scope:
+#   Stage 1 (this crate, present):
+#     - real cells: plain / leaky / residual / rms_residual / GRU / additive / gain
+#     - complex unit-rotation cell (the femto phase cell)
+#     - detach boundary as first-class op
+#     - gradient bake-off harness (reproduces Experiment 1 numerically)
+#     - paired-slot machine skeleton (Byte/More/Done alphabet, trace generator,
+#       per-slot loss hook interface)
+#
+#   Stage 2 (planned, TODO markers in-tree):
+#     - full unitary linear layer + radial gate (phase-proposal primitives)
+#     - gauge-covariant attention transport T = c̄/|c|
+#     - commutator relation channel
+#
+#   Stage 3 (planned):
+#     - density-matrix cell state (mixed states, separable per position)
+#     - ρ = W ρ W† update as unitary conjugation
+#     - rank-managed low-rank ρ storage
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bin]]
+name = "femto_grad"
+path = "src/bin/femto_grad.rs"
