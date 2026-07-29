@@ -307,7 +307,7 @@ end InstanceChecks
 Non-strided, rank-aware projection.
 
 `pick` consumes an axis and removes it.
-`keep` consumes an axis and retains a half-open interval.
+`keep` consumes an axis and retains an inclusive interval.
 `all` consumes and retains a complete axis.
 -/
 inductive RSlice : Nat → Nat → Type where
@@ -317,7 +317,7 @@ inductive RSlice : Nat → Nat → Type where
       RSlice srcRank dstRank →
       RSlice (Nat.succ srcRank) dstRank
   | keep {srcRank dstRank : Nat} :
-      (first pastLast : Nat) →
+      (first last : Nat) →
       RSlice srcRank dstRank →
       RSlice (Nat.succ srcRank) (Nat.succ dstRank)
   | all {srcRank dstRank : Nat} :
@@ -326,7 +326,7 @@ inductive RSlice : Nat → Nat → Type where
 
 inductive ProjectionError where
   | pickedCoordinateOutOfBounds
-  | emptyOrReversedInterval
+  | reversedInterval
   | intervalOutOfBounds
 
 /--
