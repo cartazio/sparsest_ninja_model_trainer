@@ -1,0 +1,149 @@
+diff --git a/src/transformer.rs b/src/transformer.rs
+index e5b8755..292ccf7 100644
+--- a/src/transformer.rs
++++ b/src/transformer.rs
+@@ -5,7 +5,7 @@
+ //! same hand-written adjoint. Tied embedding (input gather + output projection).
+ 
+ use crate::dense_kernels::{FloatBuffer, FloatWorkspace, TokenMatrix};
+-use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel};
++use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel, TrainableBranch};
+ use crate::rng::Rng;
+ use numerical_layout::{Dense, Layout};
+ 
+@@ -27,7 +27,7 @@ impl AttentionImpl {
+     }
+ }
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone)]
+ pub struct Cfg {
+     pub d_model: usize,
+     pub n_layer: usize,
+@@ -45,6 +45,10 @@ pub struct Cfg {
+     pub perf_events: bool,
+     pub attention_impl: AttentionImpl,
+     pub sequence_kernel: SequenceKernel,
++    /// Optional semantic-cells probe. When `Some(...)`, a parallel
++    /// semantic-state trace is maintained per-batch (see
++    /// `crate::semantic_probe`). Does not affect model output or loss.
++    pub semantic_probe: Option<crate::semantic_probe::SemanticProbeCfg>,
+ }
+ 
+ fn silu(z: f32) -> f32 {
+@@ -549,6 +553,7 @@ impl Model {
+         }
+         debug_assert!(live_by_matrix.next().is_none());
+         let emb_n = emb.len();
++        let perf_events = cfg.perf_events;
+         Model {
+             cfg,
+             emb,
+@@ -557,7 +562,7 @@ impl Model {
+             emb_v: vec![0.0; emb_n],
+             blocks,
+             norm_f: Rms::new(d),
+-            perf: crate::perf::Profiler::new(cfg.perf_events),
++            perf: crate::perf::Profiler::new(perf_events),
+             attention_probe: None,
+             attention_probe_emitted: false,
+             tensor_workspace: crate::dense_kernels::FloatWorkspace::new(),
+@@ -3204,6 +3209,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
+         perf_events: gi("--perf_events", 0) != 0,
+         attention_impl,
+         sequence_kernel,
++        semantic_probe: None,
+     };
+     // CASCADE controller (GPT design). Outer proportional density loop steers the ratio
+     // setpoint; inner RatioController drives λ algebraically. Earned-dead pruning turns
+@@ -3374,7 +3380,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
+     );
+     #[cfg(feature = "alloc-profile")]
+     let alloc_model = crate::alloc_profile::Snapshot::now();
+-    let mut m = Model::new(cfg, init_seed, young_promote_after, &mut init_rng);
++    let mut m = Model::new(cfg.clone(), init_seed, young_promote_after, &mut init_rng);
+     let objective_tokens = if m.cfg.attention_impl.final_next_byte() {
+         1
+     } else {
+@@ -4270,12 +4276,13 @@ mod tests {
+             perf_events: false,
+             attention_impl: AttentionImpl::Materialized,
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+         for attention_impl in [AttentionImpl::Materialized, AttentionImpl::Online] {
+-            let mut cfg = cfg;
++            let mut cfg = cfg.clone();
+             cfg.attention_impl = attention_impl;
+             let mut rng = Rng::new(11);
+-            let mut model = Model::new(cfg, 11, 16, &mut rng);
++            let mut model = Model::new(cfg.clone(), 11, 16, &mut rng);
+             let tokens = [1usize, 2, 3, 4];
+             let targets = [2usize, 3, 4, 5];
+             model.zero_grad();
+@@ -4317,8 +4324,9 @@ mod tests {
+             perf_events: false,
+             attention_impl: AttentionImpl::Materialized,
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+-        let mut online = base;
++        let mut online = base.clone();
+         online.attention_impl = AttentionImpl::Online;
+         let mut materialized_rng = Rng::new(0x0A11CE);
+         let mut online_rng = Rng::new(0x0A11CE);
+@@ -4371,9 +4379,10 @@ mod tests {
+                 switches_per_edge: 4,
+             },
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+         let mut rng = Rng::new(0xe8a_d3e2);
+-        let mut model = Model::new(cfg, 0xe8a_d3e2, 16, &mut rng);
++        let mut model = Model::new(cfg.clone(), 0xe8a_d3e2, 16, &mut rng);
+         let tokens = [1usize, 2, 3, 4, 5];
+         let targets = [91usize, 92, 93, 94, 6];
+         model.zero_grad();
+@@ -4419,9 +4428,10 @@ mod tests {
+                 switches_per_edge: 2,
+             },
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+         let mut rng = Rng::new(0xb1d1);
+-        let mut model = Model::new(cfg, 0xb1d1, 16, &mut rng);
++        let mut model = Model::new(cfg.clone(), 0xb1d1, 16, &mut rng);
+         let tokens = [1usize, 2, 3, 4, 5];
+         let a = model.loss_and_grad(&tokens, &[6, 7, 8, 9, 10], false);
+         let b = model.loss_and_grad(&tokens, &[90, 91, 92, 93, 10], false);
+@@ -4449,8 +4459,9 @@ mod tests {
+             perf_events: false,
+             attention_impl: AttentionImpl::Materialized,
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+-        let mut scalar_cfg = panel_cfg;
++        let mut scalar_cfg = panel_cfg.clone();
+         scalar_cfg.sequence_kernel = SequenceKernel::Scalar;
+         let mut panel_rng = Rng::new(0x51ca_1ab1_e);
+         let mut scalar_rng = Rng::new(0x51ca_1ab1_e);
+@@ -4493,6 +4504,7 @@ mod tests {
+             perf_events: false,
+             attention_impl: AttentionImpl::Materialized,
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         }
+     }
+ 
+@@ -4544,9 +4556,10 @@ mod tests {
+             perf_events: false,
+             attention_impl: AttentionImpl::Materialized,
+             sequence_kernel: SequenceKernel::Panel,
++            semantic_probe: None,
+         };
+         let mut rng = Rng::new(0x6838);
+-        let mut model = Model::new(cfg, 0x6838, 16, &mut rng);
++        let mut model = Model::new(cfg.clone(), 0x6838, 16, &mut rng);
+         model.zero_grad();
+         model.loss_and_grad(&[1, 2], &[2, 3], true);
+         model.mb_accum();
