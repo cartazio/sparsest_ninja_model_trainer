@@ -240,7 +240,8 @@ Corpus sampling:\n\
   --sample_temporal_lists 0|1  --sample_stride BYTES\n\
   sample_stride=0 selects independent uniform windows; positive stride rolls with overlap.\n\n\
 Attention and projection:\n\
-  --attention_impl materialized|online|dense_bidi|expander\n\
+  --arch mini|prime-chunks|gemma4-31b\n\
+  --attention_impl materialized|online|dense_bidi|prime_chunks|expander\n\
   --attention_degree K  --attention_local_radius R  --attention_switches_per_edge N\n\
   --projection_impl scalar|panel\n\n\
 Validation and diagnostics:\n\

@@ -77,7 +77,7 @@ hashes. The measured corpus is 2,997,536 bytes with SHA-256
 ```sh
 cargo test
 
-cargo run --release -- \
+cargo run --release --bin sparse_cml -- \
   --transformer 1 --data data/scisci_gutenberg.bin \
   --arch gemma4-31b --arm g8 --sparse_budget 10000000 \
   --seq_len 8 --steps 1000 --warmup_steps 100 --check_every 25 \
@@ -87,6 +87,23 @@ cargo run --release -- \
   --g8_solver ac2 --g8_ac_k 2 \
   --g8_conductance_span 1 \
   --lr 0.0001 --rank 0 --perf_events 1 --stem output/g8/run
+```
+
+The experimental vanilla `--arch prime-chunks` preset is a 71-layer, 512-wide,
+four-head decoder. Layer `l` uses causal dense attention independently in
+non-overlapping chunks whose widths cycle through `7, 13, 37, 53, 89`; the final
+short chunk is physically padded and logically masked. With 128-wide heads and
+equal query/key-value head counts, AVX2+FMA hosts use the static paged tiled
+attention kernel. A smaller real-corpus smoke configuration is:
+
+```sh
+cargo run --release --bin sparse_cml -- \
+  --transformer 1 --data data/scisci_gutenberg.bin \
+  --corpus_spans data/scisci_gutenberg.bin.spans.tsv \
+  --arch prime-chunks --n_layer 20 \
+  --d_model 384 --n_head 3 --n_kv_head 3 --d_head 128 --d_ff 768 \
+  --seq_len 96 --steps 2 --rank 0 --check_every 0 \
+  --val_windows 1 --val_every 1 --report_every 1
 ```
 
 `--g8_resistance_dims 0` is the paths-only ablation. Hardware performance monitoring unit

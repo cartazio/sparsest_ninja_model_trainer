@@ -14,6 +14,7 @@ pub enum AttentionImpl {
     Materialized,
     Online,
     DenseBidirectional,
+    PrimeChunks,
     Expander {
         degree: usize,
         local_radius: usize,
@@ -512,6 +513,10 @@ impl Model {
                         accepted_switches: 0,
                     })
                 }
+                AttentionImpl::PrimeChunks => Some(crate::attention_support::dense_chunk_support(
+                    cfg.seq_len,
+                    crate::attention_support::prime_chunk_width(bi),
+                )),
                 AttentionImpl::Expander {
                     degree,
                     local_radius,
@@ -743,6 +748,31 @@ impl Model {
         let mut h = TokenMatrix::from_fn_in(&tensor_workspace, t_len, d, |token, feature| {
             self.emb[tokens[token] * d + feature] * embed_scale
         });
+        let tile_native_prime_chunks = self.cfg.attention_impl == AttentionImpl::PrimeChunks
+            && self.cfg.d_head == 128
+            && self.cfg.n_head == self.cfg.n_kv_head
+            && {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
+        let tile_attention_pool = tile_native_prime_chunks.then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("prime-chunk attention thread pool")
+        });
+        let mut tile_attention_workspace = tile_native_prime_chunks.then(|| {
+            sparsest_ninja_model_trainer::static_paged_attention::StaticPagedAttentionWorkspace::new(
+                96, 96, 128,
+            )
+        });
         struct BCache {
             spec: AttnSpec,
             hin: TokenMatrix,
@@ -911,25 +941,89 @@ impl Model {
             self.perf.stop("linear_fwd");
             // Per-head causal dense or explicitly supported bidirectional attention.
             self.perf.start("attention_core");
-            let mut p = (self.cfg.attention_impl != AttentionImpl::Online).then(|| {
-                let row_lengths: Vec<usize> =
-                    if let Some(support) = self.blocks[bi].attention_support.as_ref() {
-                        support.incoming.iter().map(Vec::len).collect()
-                    } else {
-                        (0..t_len)
-                            .map(|query| {
-                                let first = spec
-                                    .window
-                                    .map(|window| (query + 1).saturating_sub(window))
-                                    .unwrap_or(0);
-                                query + 1 - first
-                            })
-                            .collect()
-                    };
-                AttentionWeights::zeros_in(&tensor_workspace, nh, row_lengths)
-            });
+            let mut p = (self.cfg.attention_impl != AttentionImpl::Online
+                && !tile_native_prime_chunks)
+                .then(|| {
+                    let row_lengths: Vec<usize> =
+                        if let Some(support) = self.blocks[bi].attention_support.as_ref() {
+                            support.incoming.iter().map(Vec::len).collect()
+                        } else {
+                            (0..t_len)
+                                .map(|query| {
+                                    let first = spec
+                                        .window
+                                        .map(|window| (query + 1).saturating_sub(window))
+                                        .unwrap_or(0);
+                                    query + 1 - first
+                                })
+                                .collect()
+                        };
+                    AttentionWeights::zeros_in(&tensor_workspace, nh, row_lengths)
+                });
             let mut lse = TokenMatrix::overwrite_in(&tensor_workspace, t_len, nh);
             let mut ah = TokenMatrix::zeros_in(&tensor_workspace, t_len, hd);
+            if tile_native_prime_chunks {
+                const QUERY_TILE: usize = 96;
+                const PAGE: usize = 96;
+                let chunk_width = crate::attention_support::prime_chunk_width(bi);
+                for first in (0..t_len).step_by(chunk_width) {
+                    let end = (first + chunk_width).min(t_len);
+                    let chunk_tokens = end - first;
+                    let q_chunk: Vec<f32> = (first..end)
+                        .flat_map(|token| q[token].iter().copied())
+                        .collect();
+                    let k_chunk: Vec<f32> = (first..end)
+                        .flat_map(|token| k[token].iter().copied())
+                        .collect();
+                    let v_chunk: Vec<f32> = (first..end)
+                        .flat_map(|token| v[token].iter().copied())
+                        .collect();
+                    let qkv = sparsest_ninja_model_trainer::static_paged_qkv::StaticPagedQkv::<
+                        PAGE,
+                    >::from_token_major_with_config(
+                        chunk_tokens,
+                        nh,
+                        dhd,
+                        &q_chunk,
+                        &k_chunk,
+                        &v_chunk,
+                        sparsest_ninja_model_trainer::static_paged_qkv::QkvLayoutConfig::panelized(
+                            PAGE, dhd,
+                        ),
+                    );
+                    let relation = sparsest_ninja_model_trainer::streaming_sink_attention::streaming_sink_layout::<
+                        QUERY_TILE,
+                        PAGE,
+                        1,
+                    >(chunk_tokens, 0, chunk_tokens);
+                    let mut chunk_output = vec![0.0f32; chunk_tokens * hd];
+                    let mut chunk_lse = vec![0.0f32; chunk_tokens * nh];
+                    sparsest_ninja_model_trainer::static_paged_attention::static_paged_fused_attention_range_with_workspace_and_lse::<
+                        QUERY_TILE,
+                        PAGE,
+                    >(
+                        sparsest_ninja_model_trainer::streaming_sink_attention::OuterTraversal::Indexed,
+                        tile_attention_pool.as_ref().expect("tile attention pool"),
+                        &relation,
+                        &qkv,
+                        0,
+                        chunk_tokens,
+                        0,
+                        chunk_tokens,
+                        &mut chunk_output,
+                        &mut chunk_lse,
+                        tile_attention_workspace
+                            .as_mut()
+                            .expect("tile attention workspace"),
+                    );
+                    for local in 0..chunk_tokens {
+                        ah[first + local]
+                            .copy_from_slice(&chunk_output[local * hd..(local + 1) * hd]);
+                        lse[first + local]
+                            .copy_from_slice(&chunk_lse[local * nh..(local + 1) * nh]);
+                    }
+                }
+            }
             let mut accelerated_panels = (self.cfg.attention_impl == AttentionImpl::Materialized
                 && crate::dense_kernels::accelerated())
             .then(|| {
@@ -941,6 +1035,9 @@ impl Model {
                 )
             });
             for head in 0..nh {
+                if tile_native_prime_chunks {
+                    continue;
+                }
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
                 if let Some(support) = self.blocks[bi].attention_support.as_ref() {
@@ -1097,10 +1194,15 @@ impl Model {
                         if probe.head.is_some() && probe.head != Some(head) {
                             continue;
                         }
-                        let first = spec
-                            .window
-                            .map(|w| (query + 1).saturating_sub(w))
-                            .unwrap_or(0);
+                        let first = self.blocks[bi]
+                            .attention_support
+                            .as_ref()
+                            .and_then(|support| support.incoming[query].first().copied())
+                            .unwrap_or_else(|| {
+                                spec.window
+                                    .map(|w| (query + 1).saturating_sub(w))
+                                    .unwrap_or(0)
+                            });
                         let reconstructed;
                         let probabilities: &[f32] = if let Some(materialized) = p.as_ref() {
                             materialized.row(head, query)
@@ -1737,32 +1839,66 @@ impl Model {
                     continue;
                 }
                 if let Some(support) = self.blocks[bi].attention_support.as_ref() {
-                    let materialized =
-                        c.p.as_ref()
-                            .expect("expander attention reverse needs retained probabilities");
-                    for i in 0..t_len {
-                        let sources = &support.incoming[i];
-                        let probability = materialized.row(head, i);
-                        debug_assert_eq!(sources.len(), probability.len());
-                        let mut probability_dot = 0.0f32;
-                        for (slot, &j) in sources.iter().enumerate() {
-                            let mut adjoint = 0.0f32;
-                            for e in 0..dhd {
-                                adjoint += dah[i][off + e] * c.v[j][kv_off + e];
-                                dv[j][kv_off + e] += probability[slot] * dah[i][off + e];
+                    if let Some(materialized) = c.p.as_ref() {
+                        for i in 0..t_len {
+                            let sources = &support.incoming[i];
+                            let probability = materialized.row(head, i);
+                            debug_assert_eq!(sources.len(), probability.len());
+                            let mut probability_dot = 0.0f32;
+                            for (slot, &j) in sources.iter().enumerate() {
+                                let mut adjoint = 0.0f32;
+                                for e in 0..dhd {
+                                    adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                                    dv[j][kv_off + e] += probability[slot] * dah[i][off + e];
+                                }
+                                probability_dot += probability[slot] * adjoint;
                             }
-                            probability_dot += probability[slot] * adjoint;
+                            for (slot, &j) in sources.iter().enumerate() {
+                                let mut probability_adjoint = 0.0f32;
+                                for e in 0..dhd {
+                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                                }
+                                let score_adjoint = probability[slot]
+                                    * (probability_adjoint - probability_dot)
+                                    * scale;
+                                for e in 0..dhd {
+                                    dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
+                                    dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
+                                }
+                            }
                         }
-                        for (slot, &j) in sources.iter().enumerate() {
-                            let mut probability_adjoint = 0.0f32;
-                            for e in 0..dhd {
-                                probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                    } else {
+                        for i in 0..t_len {
+                            let sources = &support.incoming[i];
+                            let probability = |j: usize| {
+                                let mut score = 0.0;
+                                for e in 0..dhd {
+                                    score += c.q[i][off + e] * c.k[j][kv_off + e];
+                                }
+                                (score * scale - c.lse[i][head]).exp()
+                            };
+                            let mut probability_dot = 0.0f32;
+                            for &j in sources {
+                                let p = probability(j);
+                                let mut probability_adjoint = 0.0f32;
+                                for e in 0..dhd {
+                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                                    dv[j][kv_off + e] += p * dah[i][off + e];
+                                }
+                                probability_dot += p * probability_adjoint;
                             }
-                            let score_adjoint =
-                                probability[slot] * (probability_adjoint - probability_dot) * scale;
-                            for e in 0..dhd {
-                                dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
-                                dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
+                            for &j in sources {
+                                let p = probability(j);
+                                let mut probability_adjoint = 0.0f32;
+                                for e in 0..dhd {
+                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
+                                }
+                                let score_adjoint =
+                                    p * (probability_adjoint - probability_dot) * scale;
+                                for e in 0..dhd {
+                                    dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
+                                    dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
+                                }
                             }
                         }
                     }
@@ -3099,21 +3235,30 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     let batch = (gi("--batch", 1).max(1)) as usize; // windows per optimizer step
     let arch = gs("--arch", "mini");
     assert!(
-        matches!(arch.as_str(), "mini" | "gemma4-31b"),
-        "--arch must be mini or gemma4-31b (got {arch})"
+        matches!(arch.as_str(), "mini" | "prime-chunks" | "gemma4-31b"),
+        "--arch must be mini, prime-chunks, or gemma4-31b (got {arch})"
     );
     let gemma4 = arch == "gemma4-31b";
-    let attention_impl_name = gs("--attention_impl", "materialized");
+    let prime_chunks = arch == "prime-chunks";
+    let attention_impl_name = gs(
+        "--attention_impl",
+        if prime_chunks {
+            "prime_chunks"
+        } else {
+            "materialized"
+        },
+    );
     let attention_impl = match attention_impl_name.as_str() {
         "materialized" => AttentionImpl::Materialized,
         "online" => AttentionImpl::Online,
         "dense_bidi" => AttentionImpl::DenseBidirectional,
+        "prime_chunks" => AttentionImpl::PrimeChunks,
         "expander" => AttentionImpl::Expander {
             degree: gi("--attention_degree", 10).max(1) as usize,
             local_radius: gi("--attention_local_radius", 0).max(0) as usize,
             switches_per_edge: gi("--attention_switches_per_edge", 8).max(0) as usize,
         },
-        _ => panic!("--attention_impl must be materialized, online, dense_bidi, or expander (got {attention_impl_name})"),
+        _ => panic!("--attention_impl must be materialized, online, dense_bidi, prime_chunks, or expander (got {attention_impl_name})"),
     };
     let projection_impl_name = gs("--projection_impl", "panel");
     let sequence_kernel = match projection_impl_name.as_str() {
@@ -3123,20 +3268,35 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     };
     let dm = if gemma4 {
         crate::budget::gemma4_31b::D_MODEL
+    } else if prime_chunks {
+        gi("--d_model", 512) as usize
     } else {
         gi("--d_model", 128) as usize
     };
     let nl = if gemma4 {
         crate::budget::gemma4_31b::N_LAYER
+    } else if prime_chunks {
+        gi("--n_layer", 71) as usize
     } else {
         gi("--n_layer", 4) as usize
     };
     let nh = if gemma4 {
         32
+    } else if prime_chunks {
+        gi("--n_head", 4) as usize
     } else {
         gi("--n_head", 4) as usize
     };
-    let sl = gi("--seq_len", if gemma4 { 8 } else { 64 }) as usize;
+    let sl = gi(
+        "--seq_len",
+        if gemma4 {
+            8
+        } else if prime_chunks {
+            127
+        } else {
+            64
+        },
+    ) as usize;
     assert!(
         gemma4 || (nh > 0 && dm % nh == 0),
         "d_model must divide evenly over n_head"
@@ -3153,6 +3313,8 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     };
     let dff = if gemma4 {
         crate::budget::gemma4_31b::D_FF
+    } else if prime_chunks {
+        gi("--d_ff", 1_024) as usize
     } else {
         gi("--d_ff", (dm * 2) as i64) as usize
     };
@@ -3307,6 +3469,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     let g8_solver = gs("--g8_solver", "ac2");
     let g8_ac_k = gi("--g8_ac_k", 2).max(1) as u32;
     println!("# arch = {arch}  arm = {arm}  batch = {batch}");
+    if attention_impl == AttentionImpl::PrimeChunks {
+        println!(
+            "# prime chunk cycle {:?} trailer=masked logical padding",
+            crate::attention_support::PRIME_CHUNK_CYCLE
+        );
+    }
     println!(
         "# seeds run={} init={} data={} dynamics={} electrical={}",
         seed, init_seed, data_seed, dynamics_seed, electrical_root_seed
@@ -3707,7 +3875,19 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
                 0.0
             },
         ); // λ-free, generation-weighted
-        m.adam_step(gf("--lr", if gemma4 { 1e-4 } else { 3e-3 }), step as i32);
+        m.adam_step(
+            gf(
+                "--lr",
+                if gemma4 {
+                    1e-4
+                } else if prime_chunks {
+                    3e-4
+                } else {
+                    3e-3
+                },
+            ),
+            step as i32,
+        );
         if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
             m.glide_condemned(theta_dead, g6_k_evict, check_every.max(1));
         }
@@ -4387,6 +4567,92 @@ mod tests {
                 "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}"
             );
         }
+    }
+
+    #[test]
+    fn prime_chunks_tile_native_adjoint_matches_finite_difference() {
+        let cfg = Cfg {
+            d_model: 128,
+            n_layer: 2,
+            n_head: 1,
+            n_kv_head: 1,
+            d_head: 128,
+            d_ff: 256,
+            seq_len: 11,
+            vocab: 256,
+            live: 36_000,
+            rank: 0,
+            structured: false,
+            rope_theta: 10_000.0,
+            gemma4: false,
+            perf_events: false,
+            attention_impl: AttentionImpl::PrimeChunks,
+            sequence_kernel: SequenceKernel::Panel,
+        };
+        let mut rng = Rng::new(0x71c7_c1e);
+        let mut model = Model::new(cfg, 0x71c7_c1e, 16, &mut rng);
+        let tokens = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let targets = [91usize, 92, 93, 94, 95, 96, 97, 98, 99, 100, 12];
+        model.zero_grad();
+        model.loss_and_grad(&tokens, &targets, true);
+        let eps = 1.0e-2f32;
+        for &index in &[32usize, 65, 99, 160] {
+            let analytic = model.emb_grad(index);
+            let saved = *model.emb_at(index);
+            *model.emb_at(index) = saved + eps;
+            let plus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved - eps;
+            let minus = model.loss_and_grad(&tokens, &targets, false);
+            *model.emb_at(index) = saved;
+            let numeric = (plus - minus) / (2.0 * eps);
+            let relative = (analytic - numeric).abs() / (analytic.abs() + numeric.abs() + 1.0e-6);
+            assert!(
+                relative < 2.0e-2,
+                "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn prime_chunks_objective_trains_every_next_byte() {
+        let cfg = Cfg {
+            d_model: 16,
+            n_layer: 2,
+            n_head: 2,
+            n_kv_head: 2,
+            d_head: 8,
+            d_ff: 32,
+            seq_len: 11,
+            vocab: 256,
+            live: 4_608,
+            rank: 0,
+            structured: false,
+            rope_theta: 10_000.0,
+            gemma4: false,
+            perf_events: false,
+            attention_impl: AttentionImpl::PrimeChunks,
+            sequence_kernel: SequenceKernel::Panel,
+        };
+        let mut rng = Rng::new(0x71c7);
+        let mut model = Model::new(cfg, 0x71c7, 16, &mut rng);
+        let tokens = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let a = model.loss_and_grad(
+            &tokens,
+            &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+            false,
+        );
+        let b = model.loss_and_grad(
+            &tokens,
+            &[90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 22],
+            false,
+        );
+        let c = model.loss_and_grad(
+            &tokens,
+            &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23],
+            false,
+        );
+        assert_ne!(a, b, "each known-context next-byte target must train");
+        assert_ne!(a, c, "the unseen final target must enter the objective");
     }
 
     #[test]

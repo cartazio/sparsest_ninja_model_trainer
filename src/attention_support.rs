@@ -1,12 +1,44 @@
-//! Exact regular token-attention supports built as colored path covers.
+//! Exact token-attention supports.
 
 use crate::sampling::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
+
+pub const PRIME_CHUNK_CYCLE: [usize; 5] = [7, 13, 37, 53, 89];
 
 #[derive(Clone, Debug)]
 pub struct RegularSupport {
     pub incoming: Vec<Vec<usize>>,
     pub proposed_switches: usize,
     pub accepted_switches: usize,
+}
+
+pub fn prime_chunk_width(logical_layer: usize) -> usize {
+    PRIME_CHUNK_CYCLE[logical_layer % PRIME_CHUNK_CYCLE.len()]
+}
+
+pub fn padded_chunk_extent(tokens: usize, chunk_width: usize) -> usize {
+    assert!(tokens > 0, "attention support needs at least one token");
+    assert!(chunk_width > 0, "attention chunk width must be positive");
+    tokens.div_ceil(chunk_width) * chunk_width
+}
+
+/// Dense causal attention inside consecutive fixed-width chunks.
+///
+/// The physical extent is [`padded_chunk_extent`]. The support contains only
+/// logical token indices, so the short trailing chunk behaves exactly as if
+/// padding keys were masked before softmax without allocating dummy tokens.
+pub fn dense_chunk_support(tokens: usize, chunk_width: usize) -> RegularSupport {
+    let _physical_extent = padded_chunk_extent(tokens, chunk_width);
+    let incoming = (0..tokens)
+        .map(|target| {
+            let first = target / chunk_width * chunk_width;
+            (first..=target).collect()
+        })
+        .collect();
+    RegularSupport {
+        incoming,
+        proposed_switches: 0,
+        accepted_switches: 0,
+    }
 }
 
 fn shuffle(values: &mut [usize], rng: &mut Stream<TokenAttentionTopology>) {
@@ -137,5 +169,24 @@ mod tests {
         let other = strict_regular_path_covers(17, 4, 2, root, 9);
         assert_eq!(a.incoming, replay.incoming);
         assert_ne!(a.incoming, other.incoming);
+    }
+
+    #[test]
+    fn prime_chunk_cycle_uses_the_nearest_prime_below_ninety_one() {
+        let widths: Vec<usize> = (0..12).map(prime_chunk_width).collect();
+        assert_eq!(widths, [7, 13, 37, 53, 89, 7, 13, 37, 53, 89, 7, 13]);
+    }
+
+    #[test]
+    fn dense_chunks_mask_the_padded_trailer() {
+        let support = dense_chunk_support(17, 7);
+        assert_eq!(padded_chunk_extent(17, 7), 21);
+        assert_eq!(support.incoming[0], vec![0]);
+        assert_eq!(support.incoming[6], (0..7).collect::<Vec<_>>());
+        assert_eq!(support.incoming[7], vec![7]);
+        assert_eq!(support.incoming[13], (7..14).collect::<Vec<_>>());
+        assert_eq!(support.incoming[14], vec![14]);
+        assert_eq!(support.incoming[16], (14..17).collect::<Vec<_>>());
+        assert!(support.incoming.iter().flatten().all(|source| *source < 17));
     }
 }

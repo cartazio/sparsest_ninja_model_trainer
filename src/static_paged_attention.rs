@@ -1280,6 +1280,7 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
     window: usize,
     output: &mut [f32],
     workspace: &mut StaticPagedAttentionWorkspace,
+    mut logsumexp: Option<&mut [f32]>,
 ) {
     assert_eq!(query_start % 6, 0);
     assert!(query_start <= requested_start);
@@ -1334,6 +1335,10 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
         for query in requested_start - query_start..requested_end - query_start {
             assert!(workspace.sums[query] > 0.0);
             let inverse = workspace.sums[query].recip();
+            if let Some(values) = logsumexp.as_deref_mut() {
+                values[(query_start + query) * qkv.heads() + head] =
+                    workspace.maxima[query] + workspace.sums[query].ln();
+            }
             let source = query * qkv.lanes()..(query + 1) * qkv.lanes();
             let destination = ((query_start + query) * qkv.heads() + head) * qkv.lanes();
             for (output, &value) in output[destination..destination + qkv.lanes()]
@@ -1349,7 +1354,7 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
 /// Compute-only fused attention. All temporary storage is caller-owned and no
 /// allocation occurs after entry.
 #[allow(clippy::too_many_arguments)]
-pub fn static_paged_fused_attention_range_with_workspace<
+fn static_paged_fused_attention_range_with_workspace_impl<
     const QUERY_TILE: usize,
     const PAGE: usize,
 >(
@@ -1363,6 +1368,7 @@ pub fn static_paged_fused_attention_range_with_workspace<
     end_target: usize,
     output: &mut [f32],
     workspace: &mut StaticPagedAttentionWorkspace,
+    mut logsumexp: Option<&mut [f32]>,
 ) -> f32 {
     assert!(QUERY_TILE > 0);
     assert_eq!(QUERY_TILE % 6, 0);
@@ -1375,6 +1381,9 @@ pub fn static_paged_fused_attention_range_with_workspace<
     assert_eq!(workspace.lanes, qkv.lanes());
     let row_width = qkv.heads() * qkv.lanes();
     assert_eq!(output.len(), qkv.tokens() * row_width);
+    if let Some(values) = logsumexp.as_ref() {
+        assert_eq!(values.len(), qkv.tokens() * qkv.heads());
+    }
 
     let mut start = first_target;
     while start < end_target {
@@ -1396,6 +1405,7 @@ pub fn static_paged_fused_attention_range_with_workspace<
             window,
             output,
             workspace,
+            logsumexp.as_deref_mut(),
         );
         start = end;
     }
@@ -1403,6 +1413,72 @@ pub fn static_paged_fused_attention_range_with_workspace<
         .iter()
         .step_by(row_width)
         .sum()
+}
+
+/// Compute-only fused attention with caller-owned workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn static_paged_fused_attention_range_with_workspace<
+    const QUERY_TILE: usize,
+    const PAGE: usize,
+>(
+    traversal: OuterTraversal,
+    pool: &rayon::ThreadPool,
+    relation: &StreamingSinkLayout,
+    qkv: &StaticPagedQkv<PAGE>,
+    sinks: usize,
+    window: usize,
+    first_target: usize,
+    end_target: usize,
+    output: &mut [f32],
+    workspace: &mut StaticPagedAttentionWorkspace,
+) -> f32 {
+    static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
+        traversal,
+        pool,
+        relation,
+        qkv,
+        sinks,
+        window,
+        first_target,
+        end_target,
+        output,
+        workspace,
+        None,
+    )
+}
+
+/// The same tile-native attention while retaining row log-normalizers for the
+/// recomputed softmax training adjoint.
+#[allow(clippy::too_many_arguments)]
+pub fn static_paged_fused_attention_range_with_workspace_and_lse<
+    const QUERY_TILE: usize,
+    const PAGE: usize,
+>(
+    traversal: OuterTraversal,
+    pool: &rayon::ThreadPool,
+    relation: &StreamingSinkLayout,
+    qkv: &StaticPagedQkv<PAGE>,
+    sinks: usize,
+    window: usize,
+    first_target: usize,
+    end_target: usize,
+    output: &mut [f32],
+    logsumexp: &mut [f32],
+    workspace: &mut StaticPagedAttentionWorkspace,
+) -> f32 {
+    static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
+        traversal,
+        pool,
+        relation,
+        qkv,
+        sinks,
+        window,
+        first_target,
+        end_target,
+        output,
+        workspace,
+        Some(logsumexp),
+    )
 }
 
 /// Compatibility wrapper that allocates a workspace. Keep this outside
