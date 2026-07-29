@@ -702,9 +702,57 @@ impl<'a> PanelSum<'a> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn panel_axpy_avx2_fma(scale: f32, input: &[f32], output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let scale_vector = _mm256_set1_ps(scale);
+    let mut index = 0;
+    while index + 8 <= input.len() {
+        let x = _mm256_loadu_ps(input.as_ptr().add(index));
+        let y = _mm256_loadu_ps(output.as_ptr().add(index));
+        _mm256_storeu_ps(
+            output.as_mut_ptr().add(index),
+            _mm256_fmadd_ps(scale_vector, x, y),
+        );
+        index += 8;
+    }
+    for index in index..input.len() {
+        output[index] += scale * input[index];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn panel_dot_avx2_fma(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sums = _mm256_setzero_ps();
+    let mut index = 0;
+    while index + 8 <= left.len() {
+        let a = _mm256_loadu_ps(left.as_ptr().add(index));
+        let b = _mm256_loadu_ps(right.as_ptr().add(index));
+        sums = _mm256_fmadd_ps(a, b, sums);
+        index += 8;
+    }
+    let mut lanes = [0.0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), sums);
+    let mut result = lanes.into_iter().sum::<f32>();
+    for index in index..left.len() {
+        result += left[index] * right[index];
+    }
+    result
+}
+
 #[inline]
 pub fn panel_axpy(scale: f32, input: &[f32], output: &mut [f32]) {
     assert_eq!(input.len(), output.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe {
+            panel_axpy_avx2_fma(scale, input, output);
+        }
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -729,6 +777,10 @@ pub fn panel_axpy(scale: f32, input: &[f32], output: &mut [f32]) {
 #[inline]
 pub fn panel_dot(left: &[f32], right: &[f32]) -> f32 {
     assert_eq!(left.len(), right.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return unsafe { panel_dot_avx2_fma(left, right) };
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -822,7 +874,23 @@ pub enum Transpose {
 }
 
 pub const fn accelerated() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "openblas"),
+        all(target_os = "linux", feature = "blis")
+    ))
+}
+
+pub const fn sgemm_backend_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "accelerate_cblas_sgemm"
+    } else if cfg!(all(target_os = "linux", feature = "blis")) {
+        "blis_cblas_sgemm"
+    } else if cfg!(all(target_os = "linux", feature = "openblas")) {
+        "openblas_cblas_sgemm"
+    } else {
+        "rust_scalar_sgemm"
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -89,19 +89,22 @@ cargo run --release --bin sparse_cml -- \
   --lr 0.0001 --rank 0 --perf_events 1 --stem output/g8/run
 ```
 
-The experimental vanilla `--arch prime-chunks` preset is a 71-layer, 512-wide,
-four-head decoder. Layer `l` uses causal dense attention independently in
-non-overlapping chunks whose widths cycle through `7, 13, 37, 53, 89`; the final
-short chunk is physically padded and logically masked. With 128-wide heads and
-equal query/key-value head counts, AVX2+FMA hosts use the static paged tiled
-attention kernel. A smaller real-corpus smoke configuration is:
+The experimental `--arch prime-chunks` preset is a 71-layer, 512-wide,
+eight-head model. Layer `l` uses full-square, non-triangular attention
+independently in non-overlapping intervals whose widths cycle through
+`7, 13, 37, 53, 89`; only the final ragged interval is logically masked.
+Logical interval width is independent of packed pages and the AVX microkernel.
+Q, K, and V are projected once per layer, packed once per layer on accelerated
+hosts, and reused across every interval. The objective withholds the final
+byte and scores only that unseen byte. A smaller real-corpus smoke
+configuration is:
 
 ```sh
 cargo run --release --bin sparse_cml -- \
   --transformer 1 --data data/scisci_gutenberg.bin \
   --corpus_spans data/scisci_gutenberg.bin.spans.tsv \
   --arch prime-chunks --n_layer 20 \
-  --d_model 384 --n_head 3 --n_kv_head 3 --d_head 128 --d_ff 768 \
+  --d_model 256 --n_head 4 --n_kv_head 4 --d_head 64 --d_ff 512 \
   --seq_len 96 --steps 2 --rank 0 --check_every 0 \
   --val_windows 1 --val_every 1 --report_every 1
 ```

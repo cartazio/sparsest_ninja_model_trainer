@@ -5,6 +5,7 @@ use crate::streaming_sink_attention::{
 use numerical_layout::{
     AllocateLayout, AllocatedFormat, Array, CompiledAffineRun, Dense, Layout, Nest, Padded, Tiled,
 };
+use rayon::prelude::*;
 
 type ScoreTiles = Nest<Dense<2>, Tiled<Dense<2>, 2>, 2>;
 type ScorePage = Padded<ScoreTiles, 2>;
@@ -62,7 +63,7 @@ fn axpy_line(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn qk_avx2_6x16_run<const PAGE: usize>(
+unsafe fn line_qk_avx2_mr6_nr16<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     query_tokens: [Option<usize>; 6],
     head: usize,
@@ -179,13 +180,14 @@ unsafe fn qk_avx2_6x16_run<const PAGE: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn qk_avx2_6x16_tiles(
-    q_tiles: [*const f32; 8],
-    k_tiles: [*const f32; 8],
+unsafe fn nested_qk_avx2_mr6_nr16(
+    q_tiles: &[*const f32],
+    k_tiles: &[*const f32],
     scale_scalar: f32,
     scores: *mut f32,
 ) {
     use std::arch::x86_64::*;
+    assert_eq!(q_tiles.len(), k_tiles.len());
 
     let mut c00 = _mm256_setzero_ps();
     let mut c01 = _mm256_setzero_ps();
@@ -200,7 +202,7 @@ unsafe fn qk_avx2_6x16_tiles(
     let mut c50 = _mm256_setzero_ps();
     let mut c51 = _mm256_setzero_ps();
 
-    for panel in 0..8 {
+    for panel in 0..q_tiles.len() {
         let q = q_tiles[panel];
         let k = k_tiles[panel];
         for contracted in 0..16 {
@@ -245,6 +247,55 @@ unsafe fn qk_avx2_6x16_tiles(
     _mm256_storeu_ps(scores.add(88), _mm256_mul_ps(c51, scale));
 }
 
+/// Arithmetic-only harness for the active MR6xNR16 nested QK leaf.
+///
+/// Inputs are already in the leaf's physical orientation.  This deliberately
+/// excludes layout resolution, allocation, softmax, and traversal.
+#[doc(hidden)]
+pub fn microbench_qk_mr6_nr16(
+    q: &[f32],
+    k: &[f32],
+    lane_panels: usize,
+    scale: f32,
+    scores: &mut [f32],
+) -> f32 {
+    assert_eq!(q.len(), lane_panels * 16 * 6);
+    assert_eq!(k.len(), lane_panels * 16 * 16);
+    assert_eq!(scores.len(), 6 * 16);
+    assert!(lane_panels <= 32);
+    let mut q_tiles = [std::ptr::null(); 32];
+    let mut k_tiles = [std::ptr::null(); 32];
+    for panel in 0..lane_panels {
+        q_tiles[panel] = q[panel * 96..].as_ptr();
+        k_tiles[panel] = k[panel * 256..].as_ptr();
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe {
+            nested_qk_avx2_mr6_nr16(
+                &q_tiles[..lane_panels],
+                &k_tiles[..lane_panels],
+                scale,
+                scores.as_mut_ptr(),
+            );
+        }
+    } else {
+        for query in 0..6 {
+            for source in 0..16 {
+                scores[query * 16 + source] = scale
+                    * (0..lane_panels)
+                        .flat_map(|panel| (0..16).map(move |lane| (panel, lane)))
+                        .map(|(panel, lane)| {
+                            q[panel * 96 + lane * 6 + query]
+                                * k[panel * 256 + lane * 16 + source]
+                        })
+                        .sum::<f32>();
+            }
+        }
+    }
+    scores.iter().step_by(16).sum()
+}
+
 fn qk_tile_panel<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     query_token: usize,
@@ -286,7 +337,7 @@ fn qk_tile_panel<const PAGE: usize>(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         unsafe {
-            qk_avx2_6x16_tiles(q_tiles, k_tiles, scale, scores.as_mut_ptr());
+            nested_qk_avx2_mr6_nr16(&q_tiles, &k_tiles, scale, scores.as_mut_ptr());
         }
         return true;
     }
@@ -428,7 +479,7 @@ fn qk_scores<const PAGE: usize>(
                         QK_6X16_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     unsafe {
-                        qk_avx2_6x16_run(
+                        line_qk_avx2_mr6_nr16(
                             qkv,
                             query_tokens,
                             head,
@@ -499,29 +550,31 @@ fn qk_score_tiles<const PAGE: usize>(
     assert!(sources <= score_weights.logical_sources);
     let query_panels = logical_queries.next_multiple_of(6) / 6;
     let source_tiles = sources.next_multiple_of(16) / 16;
-    assert!(q_tiles.len() >= query_panels * 8);
-    assert!(k_tiles.len() >= source_tiles * 8);
+    assert_eq!(qkv.lanes() % 16, 0);
+    let lane_tiles = qkv.lanes() / 16;
+    assert!(q_tiles.len() >= query_panels * lane_tiles);
+    assert!(k_tiles.len() >= source_tiles * lane_tiles);
     for query_panel in 0..query_panels {
         let query_token = query_start + query_panel * 6;
         let query_page = query_token / qkv.page_tokens();
         let query_tile = query_token % qkv.page_tokens() / 6;
-        for lane_tile in 0..8 {
+        for lane_tile in 0..lane_tiles {
             let q = qkv
                 .q_tile(head, query_page, lane_tile, query_tile)
                 .expect("tiled QK requires a complete physical Q tile");
             assert_eq!(q.shape, [16, 6]);
             assert_eq!(q.values.len(), 96);
-            q_tiles[query_panel * 8 + lane_tile] = q.values.as_ptr();
+            q_tiles[query_panel * lane_tiles + lane_tile] = q.values.as_ptr();
         }
     }
     for source_tile in 0..source_tiles {
-        for lane_tile in 0..8 {
+        for lane_tile in 0..lane_tiles {
             let k = qkv
                 .k_tile(head, page, lane_tile, source_tile)
                 .expect("tiled QK requires a complete physical K tile");
             assert_eq!(k.shape, [16, 16]);
             assert_eq!(k.values.len(), 256);
-            k_tiles[source_tile * 8 + lane_tile] = k.values.as_ptr();
+            k_tiles[source_tile * lane_tiles + lane_tile] = k.values.as_ptr();
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -532,11 +585,11 @@ fn qk_score_tiles<const PAGE: usize>(
     for query in (0..logical_queries.next_multiple_of(6)).step_by(6) {
         for source in (0..sources.next_multiple_of(16)).step_by(16) {
             score_weights.with_tile_mut(query, source, |tile| {
-                let q_tiles = std::array::from_fn(|lane| q_tiles[query / 6 * 8 + lane]);
-                let k_tiles = std::array::from_fn(|lane| k_tiles[source / 16 * 8 + lane]);
+                let q_tiles = &q_tiles[query / 6 * lane_tiles..(query / 6 + 1) * lane_tiles];
+                let k_tiles = &k_tiles[source / 16 * lane_tiles..(source / 16 + 1) * lane_tiles];
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
-                    qk_avx2_6x16_tiles(q_tiles, k_tiles, scale, tile.as_mut_ptr());
+                    nested_qk_avx2_mr6_nr16(q_tiles, k_tiles, scale, tile.as_mut_ptr());
                 }
             });
         }
@@ -545,7 +598,7 @@ fn qk_score_tiles<const PAGE: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pv_avx2_6x16_run<const PAGE: usize>(
+unsafe fn line_pv_avx2_mr6_nr16<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     weights: &[f32],
     head: usize,
@@ -721,7 +774,7 @@ fn weighted_values<const PAGE: usize>(
                         PV_6X16_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     unsafe {
-                        pv_avx2_6x16_run(
+                        line_pv_avx2_mr6_nr16(
                             qkv,
                             &weights[query * weight_stride..(query + 6) * weight_stride],
                             head,
@@ -774,7 +827,7 @@ fn weighted_values<const PAGE: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn pv_avx2_6x16_tiles(
+unsafe fn nested_pv_avx2_mr6_nr16(
     weight_tiles: *const *const f32,
     v_tiles: *const *const f32,
     source_tiles: usize,
@@ -836,6 +889,52 @@ unsafe fn pv_avx2_6x16_tiles(
     _mm256_storeu_ps(output.add(5 * output_stride + 8), c51);
 }
 
+/// Arithmetic-only harness for the active MR6xNR16 nested PV leaf.
+#[doc(hidden)]
+pub fn microbench_pv_mr6_nr16(
+    weights: &[f32],
+    v: &[f32],
+    source_tiles: usize,
+    output: &mut [f32],
+) -> f32 {
+    assert_eq!(weights.len(), source_tiles * 6 * 16);
+    assert_eq!(v.len(), source_tiles * 16 * 16);
+    assert_eq!(output.len(), 6 * 16);
+    assert!(source_tiles <= 16);
+    let mut weight_tiles = [std::ptr::null(); 16];
+    let mut v_tiles = [std::ptr::null(); 16];
+    for tile in 0..source_tiles {
+        weight_tiles[tile] = weights[tile * 96..].as_ptr();
+        v_tiles[tile] = v[tile * 256..].as_ptr();
+    }
+    output.fill(0.0);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        unsafe {
+            nested_pv_avx2_mr6_nr16(
+                weight_tiles[..source_tiles].as_ptr(),
+                v_tiles[..source_tiles].as_ptr(),
+                source_tiles,
+                output.as_mut_ptr(),
+                16,
+            );
+        }
+    } else {
+        for query in 0..6 {
+            for lane in 0..16 {
+                output[query * 16 + lane] = (0..source_tiles)
+                    .flat_map(|tile| (0..16).map(move |source| (tile, source)))
+                    .map(|(tile, source)| {
+                        weights[tile * 96 + query * 16 + source]
+                            * v[tile * 256 + source * 16 + lane]
+                    })
+                    .sum();
+            }
+        }
+    }
+    output.iter().step_by(16).sum()
+}
+
 fn weighted_tile_values<const PAGE: usize>(
     qkv: &StaticPagedQkv<PAGE>,
     logical_queries: usize,
@@ -848,11 +947,12 @@ fn weighted_tile_values<const PAGE: usize>(
     v_tiles: &mut [*const f32],
 ) {
     let lanes = qkv.lanes();
-    assert_eq!(lanes, 128);
+    assert_eq!(lanes % 16, 0);
+    let lane_tiles = lanes / 16;
     let source_tiles = sources.next_multiple_of(16) / 16;
     assert!(weight_tiles.len() >= source_tiles);
-    assert!(v_tiles.len() >= 8 * source_tiles);
-    for lane_tile in 0..8 {
+    assert!(v_tiles.len() >= lane_tiles * source_tiles);
+    for lane_tile in 0..lane_tiles {
         for source_tile in 0..source_tiles {
             let v = qkv
                 .v_tile(head, page, lane_tile, source_tile)
@@ -868,13 +968,13 @@ fn weighted_tile_values<const PAGE: usize>(
                 weight_tiles[source_tile] = tile.as_ptr();
             });
         }
-        for lane_tile in 0..8 {
+        for lane_tile in 0..lane_tiles {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
                 unsafe {
-                    pv_avx2_6x16_tiles(
+                    nested_pv_avx2_mr6_nr16(
                         weight_tiles.as_ptr(),
                         v_tiles[lane_tile * source_tiles..].as_ptr(),
                         source_tiles,
@@ -1152,6 +1252,7 @@ fn accumulate_segment<const PAGE: usize>(
     kv_end: usize,
     sinks: usize,
     window: usize,
+    dense_page: bool,
     workspace: &mut StaticPagedAttentionWorkspace,
 ) {
     let source_start = page * qkv.page_tokens();
@@ -1183,14 +1284,15 @@ fn accumulate_segment<const PAGE: usize>(
         &mut workspace.resolved_tiles.qk_q,
         &mut workspace.resolved_tiles.qk_k,
     );
-    let full_rectangle = rectangle_fully_attended(
-        query_start,
-        query_start + queries,
-        source_start,
-        source_start + sources,
-        sinks,
-        window,
-    );
+    let full_rectangle = dense_page
+        || rectangle_fully_attended(
+            query_start,
+            query_start + queries,
+            source_start,
+            source_start + sources,
+            sinks,
+            window,
+        );
     let mut any = false;
     for query in 0..queries {
         let target = query_start + query;
@@ -1269,7 +1371,7 @@ fn accumulate_segment<const PAGE: usize>(
 #[allow(clippy::too_many_arguments)]
 fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
     traversal: OuterTraversal,
-    relation: &StreamingSinkLayout,
+    relation: Option<&StreamingSinkLayout>,
     qkv: &StaticPagedQkv<PAGE>,
     query_start: usize,
     query_end: usize,
@@ -1278,11 +1380,13 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
     kv_end: usize,
     sinks: usize,
     window: usize,
+    dense_page: bool,
+    output_origin: usize,
     output: &mut [f32],
     workspace: &mut StaticPagedAttentionWorkspace,
     mut logsumexp: Option<&mut [f32]>,
 ) {
-    assert_eq!(query_start % 6, 0);
+    assert_eq!((query_start % qkv.page_tokens()) % 6, 0);
     assert!(query_start <= requested_start);
     assert!(requested_end <= query_end);
     let queries = query_end - query_start;
@@ -1303,31 +1407,37 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
                     kv_end,
                     sinks,
                     window,
+                    dense_page,
                     workspace,
                 );
             }
         };
-        match traversal {
-            OuterTraversal::Dense => {
-                for page in 0..occupied {
-                    run_page(page);
-                }
-            }
-            OuterTraversal::MaskScanned => {
-                for page in 0..occupied {
-                    let source_start = page * qkv.page_tokens();
-                    let source_end = (source_start + qkv.page_tokens()).min(kv_end);
-                    if (query_start..query_end).any(|target| {
-                        (source_start..source_end)
-                            .any(|source| attends(target, source, sinks, window))
-                    }) {
+        if dense_page {
+            run_page(query_start / qkv.page_tokens());
+        } else {
+            match traversal {
+                OuterTraversal::Dense => {
+                    for page in 0..occupied {
                         run_page(page);
                     }
                 }
-            }
-            OuterTraversal::Indexed => {
-                for &page in indexed_key_blocks(relation, query_start / QUERY_TILE) {
-                    run_page(page as usize);
+                OuterTraversal::MaskScanned => {
+                    for page in 0..occupied {
+                        let source_start = page * qkv.page_tokens();
+                        let source_end = (source_start + qkv.page_tokens()).min(kv_end);
+                        if (query_start..query_end).any(|target| {
+                            (source_start..source_end)
+                                .any(|source| attends(target, source, sinks, window))
+                        }) {
+                            run_page(page);
+                        }
+                    }
+                }
+                OuterTraversal::Indexed => {
+                    let relation = relation.expect("indexed traversal requires a relation");
+                    for &page in indexed_key_blocks(relation, query_start / QUERY_TILE) {
+                        run_page(page as usize);
+                    }
                 }
             }
         }
@@ -1336,11 +1446,12 @@ fn query_chunk<const QUERY_TILE: usize, const PAGE: usize>(
             assert!(workspace.sums[query] > 0.0);
             let inverse = workspace.sums[query].recip();
             if let Some(values) = logsumexp.as_deref_mut() {
-                values[(query_start + query) * qkv.heads() + head] =
+                values[(query_start + query - output_origin) * qkv.heads() + head] =
                     workspace.maxima[query] + workspace.sums[query].ln();
             }
             let source = query * qkv.lanes()..(query + 1) * qkv.lanes();
-            let destination = ((query_start + query) * qkv.heads() + head) * qkv.lanes();
+            let destination =
+                ((query_start + query - output_origin) * qkv.heads() + head) * qkv.lanes();
             for (output, &value) in output[destination..destination + qkv.lanes()]
                 .iter_mut()
                 .zip(&workspace.values[source])
@@ -1360,7 +1471,7 @@ fn static_paged_fused_attention_range_with_workspace_impl<
 >(
     traversal: OuterTraversal,
     _pool: &rayon::ThreadPool,
-    relation: &StreamingSinkLayout,
+    relation: Option<&StreamingSinkLayout>,
     qkv: &StaticPagedQkv<PAGE>,
     sinks: usize,
     window: usize,
@@ -1369,29 +1480,31 @@ fn static_paged_fused_attention_range_with_workspace_impl<
     output: &mut [f32],
     workspace: &mut StaticPagedAttentionWorkspace,
     mut logsumexp: Option<&mut [f32]>,
+    dense_page: bool,
+    output_origin: usize,
 ) -> f32 {
     assert!(QUERY_TILE > 0);
     assert_eq!(QUERY_TILE % 6, 0);
-    assert_eq!(PAGE % 16, 0);
-    assert_eq!(PAGE % 6, 0);
     assert!(first_target < end_target && end_target <= qkv.tokens());
     assert_eq!(PAGE, qkv.page_tokens());
     assert!(workspace.query_capacity >= QUERY_TILE);
     assert!(workspace.page_capacity >= qkv.page_tokens());
     assert_eq!(workspace.lanes, qkv.lanes());
     let row_width = qkv.heads() * qkv.lanes();
-    assert_eq!(output.len(), qkv.tokens() * row_width);
+    assert!(output_origin <= first_target);
+    assert!(output.len() >= (end_target - output_origin) * row_width);
     if let Some(values) = logsumexp.as_ref() {
-        assert_eq!(values.len(), qkv.tokens() * qkv.heads());
+        assert!(values.len() >= (end_target - output_origin) * qkv.heads());
     }
 
     let mut start = first_target;
     while start < end_target {
         let query_tile_end = (start / QUERY_TILE + 1) * QUERY_TILE;
-        let page_end = (start / qkv.page_tokens() + 1) * qkv.page_tokens();
+        let page_start = start / qkv.page_tokens() * qkv.page_tokens();
+        let page_end = page_start + qkv.page_tokens();
         let end = end_target.min(query_tile_end).min(page_end);
-        let panel_start = start / 6 * 6;
-        let panel_end = end.next_multiple_of(6);
+        let panel_start = page_start + (start - page_start) / 6 * 6;
+        let panel_end = page_start + (end - page_start).next_multiple_of(6);
         query_chunk::<QUERY_TILE, PAGE>(
             traversal,
             relation,
@@ -1403,13 +1516,15 @@ fn static_paged_fused_attention_range_with_workspace_impl<
             end_target,
             sinks,
             window,
+            dense_page,
+            output_origin,
             output,
             workspace,
             logsumexp.as_deref_mut(),
         );
         start = end;
     }
-    output[first_target * row_width..end_target * row_width]
+    output[(first_target - output_origin) * row_width..(end_target - output_origin) * row_width]
         .iter()
         .step_by(row_width)
         .sum()
@@ -1435,7 +1550,7 @@ pub fn static_paged_fused_attention_range_with_workspace<
     static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
         traversal,
         pool,
-        relation,
+        Some(relation),
         qkv,
         sinks,
         window,
@@ -1444,6 +1559,8 @@ pub fn static_paged_fused_attention_range_with_workspace<
         output,
         workspace,
         None,
+        false,
+        0,
     )
 }
 
@@ -1469,7 +1586,7 @@ pub fn static_paged_fused_attention_range_with_workspace_and_lse<
     static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
         traversal,
         pool,
-        relation,
+        Some(relation),
         qkv,
         sinks,
         window,
@@ -1478,7 +1595,90 @@ pub fn static_paged_fused_attention_range_with_workspace_and_lse<
         output,
         workspace,
         Some(logsumexp),
+        false,
+        0,
     )
+}
+
+/// Full-square, non-triangular attention independently inside every static
+/// page. `PAGE` is the logical block width; the nested Q/K/V layouts own all
+/// physical microtile padding.
+#[allow(clippy::too_many_arguments)]
+pub fn static_paged_dense_pages_with_workspace_and_lse<
+    const QUERY_TILE: usize,
+    const PAGE: usize,
+>(
+    pool: &rayon::ThreadPool,
+    qkv: &StaticPagedQkv<PAGE>,
+    first_target: usize,
+    end_target: usize,
+    output: &mut [f32],
+    logsumexp: &mut [f32],
+    workspace: &mut StaticPagedAttentionWorkspace,
+) -> f32 {
+    static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
+        OuterTraversal::Dense,
+        pool,
+        None,
+        qkv,
+        0,
+        PAGE,
+        first_target,
+        end_target,
+        output,
+        workspace,
+        Some(logsumexp),
+        true,
+        0,
+    )
+}
+
+/// Parallel application of independent full-square dense pages.
+///
+/// The iterator's mutable chunks are the ownership proof: each worker receives
+/// one disjoint logical page of output and LSE storage. `PAGE` remains logical;
+/// the nested operand layouts and score workspace own physical tile padding.
+pub fn static_paged_dense_pages_parallel_with_lse<const QUERY_TILE: usize, const PAGE: usize>(
+    pool: &rayon::ThreadPool,
+    qkv: &StaticPagedQkv<PAGE>,
+    output: &mut [f32],
+    logsumexp: &mut [f32],
+) -> f32 {
+    assert!(PAGE > 0);
+    let row_width = qkv.heads() * qkv.lanes();
+    assert_eq!(output.len(), qkv.tokens() * row_width);
+    assert_eq!(logsumexp.len(), qkv.tokens() * qkv.heads());
+
+    pool.install(|| {
+        output
+            .par_chunks_mut(PAGE * row_width)
+            .zip(logsumexp.par_chunks_mut(PAGE * qkv.heads()))
+            .enumerate()
+            .for_each_init(
+                || StaticPagedAttentionWorkspace::new(QUERY_TILE, PAGE, qkv.lanes()),
+                |workspace, (page, (page_output, page_lse))| {
+                    let first_target = page * PAGE;
+                    let end_target = (first_target + PAGE).min(qkv.tokens());
+                    static_paged_fused_attention_range_with_workspace_impl::<QUERY_TILE, PAGE>(
+                        OuterTraversal::Dense,
+                        pool,
+                        None,
+                        qkv,
+                        0,
+                        PAGE,
+                        first_target,
+                        end_target,
+                        page_output,
+                        workspace,
+                        Some(page_lse),
+                        true,
+                        first_target,
+                    );
+                },
+            );
+    });
+
+    output.iter().step_by(row_width).sum()
 }
 
 /// Compatibility wrapper that allocates a workspace. Keep this outside
@@ -1581,6 +1781,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn static_dense_prime_pages_are_full_square_and_mask_physical_padding() {
+        const PAGE: usize = 29;
+        const QUERY_TILE: usize = 96;
+        let (tokens, heads, lanes) = (61, 2, 128);
+        let mut q = vec![0.0f32; tokens * heads * lanes];
+        let mut k = vec![0.0f32; q.len()];
+        let mut v = vec![0.0f32; q.len()];
+        for token in 0..tokens {
+            for head in 0..heads {
+                for lane in 0..lanes {
+                    let slot = (token * heads + head) * lanes + lane;
+                    q[slot] = ((slot * 17 + 3) % 101) as f32 / 101.0 - 0.5;
+                    k[slot] = ((slot * 29 + 5) % 103) as f32 / 103.0 - 0.5;
+                    v[slot] = ((slot * 43 + 7) % 107) as f32 / 107.0 - 0.5;
+                }
+            }
+        }
+        let qkv = StaticPagedQkv::<PAGE>::from_token_major_with_config(
+            tokens,
+            heads,
+            lanes,
+            &q,
+            &k,
+            &v,
+            QkvLayoutConfig::panelized(PAGE, lanes),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut output = vec![f32::NAN; q.len()];
+        let mut lse = vec![f32::NAN; tokens * heads];
+        let mut workspace = StaticPagedAttentionWorkspace::new(QUERY_TILE, PAGE, lanes);
+        static_paged_dense_pages_with_workspace_and_lse::<QUERY_TILE, PAGE>(
+            &pool,
+            &qkv,
+            0,
+            tokens,
+            &mut output,
+            &mut lse,
+            &mut workspace,
+        );
+
+        let scale = 1.0 / (lanes as f32).sqrt();
+        for query in 0..tokens {
+            let first = query / PAGE * PAGE;
+            let end = (first + PAGE).min(tokens);
+            for head in 0..heads {
+                let mut scores = Vec::with_capacity(end - first);
+                for source in first..end {
+                    let q_row =
+                        &q[(query * heads + head) * lanes..(query * heads + head + 1) * lanes];
+                    let k_row =
+                        &k[(source * heads + head) * lanes..(source * heads + head + 1) * lanes];
+                    scores.push(
+                        q_row
+                            .iter()
+                            .zip(k_row)
+                            .map(|(left, right)| left * right)
+                            .sum::<f32>()
+                            * scale,
+                    );
+                }
+                let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let denominator: f32 = scores.iter().map(|score| (*score - maximum).exp()).sum();
+                let expected_lse = maximum + denominator.ln();
+                assert!((lse[query * heads + head] - expected_lse).abs() < 3.0e-5);
+                for lane in 0..lanes {
+                    let expected: f32 = (first..end)
+                        .zip(&scores)
+                        .map(|(source, score)| {
+                            let probability = (*score - maximum).exp() / denominator;
+                            probability * v[(source * heads + head) * lanes + lane]
+                        })
+                        .sum();
+                    let actual = output[(query * heads + head) * lanes + lane];
+                    assert!(
+                        (actual - expected).abs() < 3.0e-5,
+                        "query={query} head={head} lane={lane} actual={actual} expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_parallel_dense_prime_matches_serial<const PAGE: usize>() {
+        const QUERY_TILE: usize = 96;
+        let (tokens, heads, lanes) = (PAGE * 2 + 3, 2, 32);
+        let values = tokens * heads * lanes;
+        let q: Vec<_> = (0..values)
+            .map(|slot| ((slot * 17 + 3) % 101) as f32 / 101.0 - 0.5)
+            .collect();
+        let k: Vec<_> = (0..values)
+            .map(|slot| ((slot * 29 + 5) % 103) as f32 / 103.0 - 0.5)
+            .collect();
+        let v: Vec<_> = (0..values)
+            .map(|slot| ((slot * 43 + 7) % 107) as f32 / 107.0 - 0.5)
+            .collect();
+        let qkv = StaticPagedQkv::<PAGE>::from_token_major_with_config(
+            tokens,
+            heads,
+            lanes,
+            &q,
+            &k,
+            &v,
+            QkvLayoutConfig::panelized(PAGE, lanes),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut serial = vec![f32::NAN; values];
+        let mut serial_lse = vec![f32::NAN; tokens * heads];
+        let mut workspace = StaticPagedAttentionWorkspace::new(QUERY_TILE, PAGE, lanes);
+        static_paged_dense_pages_with_workspace_and_lse::<QUERY_TILE, PAGE>(
+            &pool,
+            &qkv,
+            0,
+            tokens,
+            &mut serial,
+            &mut serial_lse,
+            &mut workspace,
+        );
+
+        let mut parallel = vec![f32::NAN; values];
+        let mut parallel_lse = vec![f32::NAN; tokens * heads];
+        static_paged_dense_pages_parallel_with_lse::<QUERY_TILE, PAGE>(
+            &pool,
+            &qkv,
+            &mut parallel,
+            &mut parallel_lse,
+        );
+        assert_eq!(parallel, serial, "PAGE={PAGE} output");
+        assert_eq!(parallel_lse, serial_lse, "PAGE={PAGE} logsumexp");
+    }
+
+    #[test]
+    fn every_prime_code_parallelizes_as_disjoint_dense_pages_with_a_tail() {
+        assert_parallel_dense_prime_matches_serial::<29>();
+        assert_parallel_dense_prime_matches_serial::<37>();
+        assert_parallel_dense_prime_matches_serial::<53>();
+        assert_parallel_dense_prime_matches_serial::<71>();
+        assert_parallel_dense_prime_matches_serial::<89>();
     }
 
     #[test]

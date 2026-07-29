@@ -407,6 +407,10 @@ impl Layer {
         self.s.mb_finalize(b);
         self.lr.scale_grad(1.0 / b);
     }
+    pub fn mb_finalize_grad_only(&mut self, b: f32) {
+        self.s.mb_finalize_grad_only(b);
+        self.lr.scale_grad(1.0 / b);
+    }
 
     pub fn adam(&mut self, lr: f32, b1: f32, b2: f32, eps: f32, t: i32) {
         self.s.adam_step(lr, b1, b2, eps, t);

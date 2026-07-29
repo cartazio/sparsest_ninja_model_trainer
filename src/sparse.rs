@@ -1815,6 +1815,14 @@ impl SparseMat {
             self.g2acc[off] *= inv;
         }
     }
+    /// Scale only the optimizer gradient when contribution tracking/CML is disabled.
+    pub fn mb_finalize_grad_only(&mut self, b: f32) {
+        let inv = 1.0 / b;
+        for gradient in &mut self.grad {
+            *gradient *= inv;
+        }
+        self.g2acc.fill(0.0);
+    }
     pub fn grad_ref(&self) -> &[f32] {
         &self.grad
     }

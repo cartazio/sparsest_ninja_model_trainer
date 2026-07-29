@@ -24,7 +24,14 @@ pub enum AttentionImpl {
 
 impl AttentionImpl {
     fn final_next_byte(self) -> bool {
-        matches!(self, Self::DenseBidirectional | Self::Expander { .. })
+        matches!(
+            self,
+            Self::DenseBidirectional | Self::PrimeChunks | Self::Expander { .. }
+        )
+    }
+
+    fn rolling_prefixes(self) -> bool {
+        matches!(self, Self::PrimeChunks)
     }
 }
 
@@ -45,6 +52,7 @@ pub struct Cfg {
     pub gemma4: bool,
     pub perf_events: bool,
     pub attention_impl: AttentionImpl,
+    pub prime_chunk_cycle: [usize; 5],
     pub sequence_kernel: SequenceKernel,
 }
 
@@ -515,7 +523,7 @@ impl Model {
                 }
                 AttentionImpl::PrimeChunks => Some(crate::attention_support::dense_chunk_support(
                     cfg.seq_len,
-                    crate::attention_support::prime_chunk_width(bi),
+                    cfg.prime_chunk_cycle[bi % cfg.prime_chunk_cycle.len()],
                 )),
                 AttentionImpl::Expander {
                     degree,
@@ -712,15 +720,94 @@ impl Model {
             bl.wd.mb_finalize(b);
         }
     }
+    pub fn mb_finalize_grad_only(&mut self, b: f32) {
+        let inv = 1.0 / b;
+        for g in self.emb_g.iter_mut() {
+            *g *= inv;
+        }
+        self.norm_f.scale_grad(inv);
+        for bl in self.blocks.iter_mut() {
+            bl.n1.scale_grad(inv);
+            bl.n2.scale_grad(inv);
+            bl.post_attn.scale_grad(inv);
+            bl.post_ff.scale_grad(inv);
+            bl.q_norm.scale_grad(inv);
+            bl.k_norm.scale_grad(inv);
+            bl.wq.mb_finalize_grad_only(b);
+            bl.wk.mb_finalize_grad_only(b);
+            if let Some(wv) = bl.wv.as_mut() {
+                wv.mb_finalize_grad_only(b);
+            }
+            bl.wo.mb_finalize_grad_only(b);
+            bl.wg.mb_finalize_grad_only(b);
+            bl.wu.mb_finalize_grad_only(b);
+            bl.wd.mb_finalize_grad_only(b);
+        }
+    }
 
     /// Full forward+backward for one sequence; returns mean cross-entropy loss and fills grads.
     pub fn loss_and_grad(&mut self, tokens: &[usize], targets: &[usize], grad: bool) -> f32 {
+        assert!(
+            !tokens.is_empty() && tokens.len() <= self.cfg.seq_len,
+            "runtime token length {} must be in 1..={} for the configured attention capacity",
+            tokens.len(),
+            self.cfg.seq_len,
+        );
+        assert_eq!(
+            targets.len(),
+            tokens.len(),
+            "one target slot is required per input token; final-answer objectives ignore the known-context slots"
+        );
         let probe_active = !self.attention_probe_emitted && self.attention_probe.is_some();
         let key = (tokens.len() as u64) | ((probe_active as u64) << 62) | ((grad as u64) << 63);
         self.tensor_workspace.begin(key);
         let loss = self.loss_and_grad_inner(tokens, targets, grad);
         self.tensor_workspace.finish();
         loss
+    }
+
+    /// Literal autoregressive reveal order for dense prime chunks.
+    ///
+    /// Prefix `1..=i` is the complete physical input for prediction `i+1`; no padding or
+    /// unrevealed token is present in the attention problem. Gradients accumulate over
+    /// prefixes. Sparse contribution energy records each prefix prediction separately.
+    pub fn rolling_prefix_loss_and_grad(
+        &mut self,
+        tokens: &[usize],
+        targets: &[usize],
+        grad: bool,
+        track_contributions: bool,
+    ) -> f32 {
+        assert!(
+            self.cfg.attention_impl.rolling_prefixes(),
+            "rolling-prefix evaluation is reserved for prefix-trained attention"
+        );
+        assert_eq!(tokens.len(), targets.len());
+        assert!(!tokens.is_empty() && tokens.len() <= self.cfg.seq_len);
+        let mut loss = 0.0f32;
+        for end in 1..=tokens.len() {
+            if grad && track_contributions {
+                self.mb_snapshot();
+            }
+            loss += self.loss_and_grad(&tokens[..end], &targets[..end], grad);
+            if grad && track_contributions {
+                self.mb_accum();
+            }
+        }
+        loss / tokens.len() as f32
+    }
+
+    pub fn mean_objective_loss(&mut self, tokens: &[usize], targets: &[usize]) -> f32 {
+        if self.cfg.attention_impl.rolling_prefixes() {
+            self.rolling_prefix_loss_and_grad(tokens, targets, false, false)
+        } else {
+            let objectives = if self.cfg.attention_impl.final_next_byte() {
+                1
+            } else {
+                tokens.len()
+            };
+            self.loss_and_grad(tokens, targets, false) / objectives as f32
+        }
     }
 
     fn loss_and_grad_inner(&mut self, tokens: &[usize], targets: &[usize], grad: bool) -> f32 {
@@ -747,31 +834,6 @@ impl Model {
         };
         let mut h = TokenMatrix::from_fn_in(&tensor_workspace, t_len, d, |token, feature| {
             self.emb[tokens[token] * d + feature] * embed_scale
-        });
-        let tile_native_prime_chunks = self.cfg.attention_impl == AttentionImpl::PrimeChunks
-            && self.cfg.d_head == 128
-            && self.cfg.n_head == self.cfg.n_kv_head
-            && {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    std::arch::is_x86_feature_detected!("avx2")
-                        && std::arch::is_x86_feature_detected!("fma")
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    false
-                }
-            };
-        let tile_attention_pool = tile_native_prime_chunks.then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .expect("prime-chunk attention thread pool")
-        });
-        let mut tile_attention_workspace = tile_native_prime_chunks.then(|| {
-            sparsest_ninja_model_trainer::static_paged_attention::StaticPagedAttentionWorkspace::new(
-                96, 96, 128,
-            )
         });
         struct BCache {
             spec: AttnSpec,
@@ -939,93 +1001,43 @@ impl Model {
                 Self::rope(&mut k[t], t, spec);
             }
             self.perf.stop("linear_fwd");
-            // Per-head causal dense or explicitly supported bidirectional attention.
+            // Per-head attention over either the ordinary causal relation or an
+            // explicit non-triangular support.
             self.perf.start("attention_core");
-            let mut p = (self.cfg.attention_impl != AttentionImpl::Online
-                && !tile_native_prime_chunks)
-                .then(|| {
-                    let row_lengths: Vec<usize> =
-                        if let Some(support) = self.blocks[bi].attention_support.as_ref() {
-                            support.incoming.iter().map(Vec::len).collect()
-                        } else {
-                            (0..t_len)
-                                .map(|query| {
-                                    let first = spec
-                                        .window
-                                        .map(|window| (query + 1).saturating_sub(window))
-                                        .unwrap_or(0);
-                                    query + 1 - first
-                                })
-                                .collect()
-                        };
-                    AttentionWeights::zeros_in(&tensor_workspace, nh, row_lengths)
+            let runtime_prime_support =
+                (self.cfg.attention_impl == AttentionImpl::PrimeChunks).then(|| {
+                    crate::attention_support::dense_chunk_support(
+                        t_len,
+                        self.cfg.prime_chunk_cycle
+                            [bi % self.cfg.prime_chunk_cycle.len()],
+                    )
                 });
+            let attention_support = runtime_prime_support
+                .as_ref()
+                .or(self.blocks[bi].attention_support.as_ref());
+            let mut p = (self.cfg.attention_impl != AttentionImpl::Online).then(|| {
+                let row_lengths: Vec<usize> =
+                    if let Some(support) = attention_support {
+                        support.incoming.iter().map(Vec::len).collect()
+                    } else {
+                        (0..t_len)
+                            .map(|query| {
+                                let first = spec
+                                    .window
+                                    .map(|window| (query + 1).saturating_sub(window))
+                                    .unwrap_or(0);
+                                query + 1 - first
+                            })
+                            .collect()
+                    };
+                AttentionWeights::zeros_in(&tensor_workspace, nh, row_lengths)
+            });
             let mut lse = TokenMatrix::overwrite_in(&tensor_workspace, t_len, nh);
             let mut ah = TokenMatrix::zeros_in(&tensor_workspace, t_len, hd);
-            if tile_native_prime_chunks {
-                const QUERY_TILE: usize = 96;
-                const PAGE: usize = 96;
-                let chunk_width = crate::attention_support::prime_chunk_width(bi);
-                for first in (0..t_len).step_by(chunk_width) {
-                    let end = (first + chunk_width).min(t_len);
-                    let chunk_tokens = end - first;
-                    let q_chunk: Vec<f32> = (first..end)
-                        .flat_map(|token| q[token].iter().copied())
-                        .collect();
-                    let k_chunk: Vec<f32> = (first..end)
-                        .flat_map(|token| k[token].iter().copied())
-                        .collect();
-                    let v_chunk: Vec<f32> = (first..end)
-                        .flat_map(|token| v[token].iter().copied())
-                        .collect();
-                    let qkv = sparsest_ninja_model_trainer::static_paged_qkv::StaticPagedQkv::<
-                        PAGE,
-                    >::from_token_major_with_config(
-                        chunk_tokens,
-                        nh,
-                        dhd,
-                        &q_chunk,
-                        &k_chunk,
-                        &v_chunk,
-                        sparsest_ninja_model_trainer::static_paged_qkv::QkvLayoutConfig::panelized(
-                            PAGE, dhd,
-                        ),
-                    );
-                    let relation = sparsest_ninja_model_trainer::streaming_sink_attention::streaming_sink_layout::<
-                        QUERY_TILE,
-                        PAGE,
-                        1,
-                    >(chunk_tokens, 0, chunk_tokens);
-                    let mut chunk_output = vec![0.0f32; chunk_tokens * hd];
-                    let mut chunk_lse = vec![0.0f32; chunk_tokens * nh];
-                    sparsest_ninja_model_trainer::static_paged_attention::static_paged_fused_attention_range_with_workspace_and_lse::<
-                        QUERY_TILE,
-                        PAGE,
-                    >(
-                        sparsest_ninja_model_trainer::streaming_sink_attention::OuterTraversal::Indexed,
-                        tile_attention_pool.as_ref().expect("tile attention pool"),
-                        &relation,
-                        &qkv,
-                        0,
-                        chunk_tokens,
-                        0,
-                        chunk_tokens,
-                        &mut chunk_output,
-                        &mut chunk_lse,
-                        tile_attention_workspace
-                            .as_mut()
-                            .expect("tile attention workspace"),
-                    );
-                    for local in 0..chunk_tokens {
-                        ah[first + local]
-                            .copy_from_slice(&chunk_output[local * hd..(local + 1) * hd]);
-                        lse[first + local]
-                            .copy_from_slice(&chunk_lse[local * nh..(local + 1) * nh]);
-                    }
-                }
-            }
-            let mut accelerated_panels = (self.cfg.attention_impl == AttentionImpl::Materialized
-                && crate::dense_kernels::accelerated())
+            let mut accelerated_panels = (matches!(
+                self.cfg.attention_impl,
+                AttentionImpl::Materialized | AttentionImpl::PrimeChunks
+            ) && crate::dense_kernels::accelerated())
             .then(|| {
                 (
                     crate::dense_kernels::HeadPanel::from_token_matrix(&q, nh, dhd),
@@ -1035,12 +1047,73 @@ impl Model {
                 )
             });
             for head in 0..nh {
-                if tile_native_prime_chunks {
-                    continue;
-                }
                 let off = head * dhd;
                 let kv_off = (head / heads_per_kv) * dhd;
-                if let Some(support) = self.blocks[bi].attention_support.as_ref() {
+                if self.cfg.attention_impl == AttentionImpl::PrimeChunks {
+                    if let Some((q_panel, k_panel, v_panel, output_panel)) =
+                        accelerated_panels.as_mut()
+                    {
+                        let kv_head = head / heads_per_kv;
+                        let materialized = p
+                            .as_mut()
+                            .expect("prime-chunk attention retains probabilities");
+                        let chunk_width =
+                            self.cfg.prime_chunk_cycle[bi % self.cfg.prime_chunk_cycle.len()];
+                        let mut probability = vec![0.0f32; chunk_width * chunk_width];
+                        for first in (0..t_len).step_by(chunk_width) {
+                            let end = (first + chunk_width).min(t_len);
+                            let block_tokens = end - first;
+                            let block_elements = block_tokens * block_tokens;
+                            let query = &q_panel.head(head)[first * dhd..end * dhd];
+                            let key = &k_panel.head(kv_head)[first * dhd..end * dhd];
+                            let value = &v_panel.head(kv_head)[first * dhd..end * dhd];
+                            let block_probability = &mut probability[..block_elements];
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::No,
+                                crate::dense_kernels::Transpose::Yes,
+                                block_tokens,
+                                block_tokens,
+                                dhd,
+                                scale,
+                                query,
+                                key,
+                                0.0,
+                                block_probability,
+                            );
+                            for local_query in 0..block_tokens {
+                                let row = &mut block_probability
+                                    [local_query * block_tokens..(local_query + 1) * block_tokens];
+                                let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                let mut denominator = 0.0f32;
+                                for score in row.iter_mut() {
+                                    *score = (*score - maximum).exp();
+                                    denominator += *score;
+                                }
+                                for score in row.iter_mut() {
+                                    *score /= denominator;
+                                }
+                                lse[first + local_query][head] = maximum + denominator.ln();
+                                materialized
+                                    .row_mut(head, first + local_query)
+                                    .copy_from_slice(row);
+                            }
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::No,
+                                crate::dense_kernels::Transpose::No,
+                                block_tokens,
+                                dhd,
+                                block_tokens,
+                                1.0,
+                                block_probability,
+                                value,
+                                0.0,
+                                &mut output_panel.head_mut(head)[first * dhd..end * dhd],
+                            );
+                        }
+                        continue;
+                    }
+                }
+                if let Some(support) = attention_support {
                     let materialized = p
                         .as_mut()
                         .expect("expander attention retains probabilities");
@@ -1050,11 +1123,10 @@ impl Model {
                         debug_assert_eq!(probability.len(), sources.len());
                         let mut maximum = f32::NEG_INFINITY;
                         for (slot, &j) in sources.iter().enumerate() {
-                            let mut score = 0.0f32;
-                            for e in 0..dhd {
-                                score += q[i][off + e] * k[j][kv_off + e];
-                            }
-                            let score = score * scale;
+                            let score = crate::dense_kernels::panel_dot(
+                                &q[i][off..off + dhd],
+                                &k[j][kv_off..kv_off + dhd],
+                            ) * scale;
                             maximum = maximum.max(score);
                             probability[slot] = score;
                         }
@@ -1065,9 +1137,11 @@ impl Model {
                         }
                         for (&j, probability) in sources.iter().zip(probability.iter_mut()) {
                             *probability /= denominator;
-                            for e in 0..dhd {
-                                ah[i][off + e] += *probability * v[j][kv_off + e];
-                            }
+                            crate::dense_kernels::panel_axpy(
+                                *probability,
+                                &v[j][kv_off..kv_off + dhd],
+                                &mut ah[i][off..off + dhd],
+                            );
                         }
                         lse[i][head] = maximum + denominator.ln();
                     }
@@ -1722,7 +1796,21 @@ impl Model {
             let mut dk = TokenMatrix::zeros_in(&tensor_workspace, t_len, kv_hd);
             let mut dv = TokenMatrix::zeros_in(&tensor_workspace, t_len, kv_hd);
             self.perf.start("attention_bwd");
-            let mut accelerated_panels = (self.cfg.attention_impl == AttentionImpl::Materialized
+            let runtime_prime_support =
+                (self.cfg.attention_impl == AttentionImpl::PrimeChunks).then(|| {
+                    crate::attention_support::dense_chunk_support(
+                        t_len,
+                        self.cfg.prime_chunk_cycle
+                            [bi % self.cfg.prime_chunk_cycle.len()],
+                    )
+                });
+            let attention_support = runtime_prime_support
+                .as_ref()
+                .or(self.blocks[bi].attention_support.as_ref());
+            let mut accelerated_panels = (matches!(
+                self.cfg.attention_impl,
+                AttentionImpl::Materialized | AttentionImpl::PrimeChunks
+            ) && c.p.is_some()
                 && crate::dense_kernels::accelerated())
             .then(|| {
                 (
@@ -1745,6 +1833,111 @@ impl Model {
                     let materialized =
                         c.p.as_ref()
                             .expect("accelerated path requires materialized attention");
+                    if self.cfg.attention_impl == AttentionImpl::PrimeChunks {
+                        let chunk_width =
+                            self.cfg.prime_chunk_cycle[bi % self.cfg.prime_chunk_cycle.len()];
+                        let mut probability = vec![0.0f32; chunk_width * chunk_width];
+                        let mut score_adjoint = vec![0.0f32; chunk_width * chunk_width];
+                        let mut value_adjoint = vec![0.0f32; chunk_width * dhd];
+                        let mut key_adjoint = vec![0.0f32; chunk_width * dhd];
+                        for first in (0..t_len).step_by(chunk_width) {
+                            let end = (first + chunk_width).min(t_len);
+                            let block_tokens = end - first;
+                            let block_elements = block_tokens * block_tokens;
+                            let block_features = block_tokens * dhd;
+                            let block_probability = &mut probability[..block_elements];
+                            for local_query in 0..block_tokens {
+                                block_probability
+                                    [local_query * block_tokens..(local_query + 1) * block_tokens]
+                                    .copy_from_slice(materialized.row(head, first + local_query));
+                            }
+                            let block_score_adjoint = &mut score_adjoint[..block_elements];
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::No,
+                                crate::dense_kernels::Transpose::Yes,
+                                block_tokens,
+                                block_tokens,
+                                dhd,
+                                1.0,
+                                &dah_panel.head(head)[first * dhd..end * dhd],
+                                &v_panel.head(kv_head)[first * dhd..end * dhd],
+                                0.0,
+                                block_score_adjoint,
+                            );
+                            for local_query in 0..block_tokens {
+                                let row_start = local_query * block_tokens;
+                                let probability_row =
+                                    &block_probability[row_start..row_start + block_tokens];
+                                let adjoint_row =
+                                    &mut block_score_adjoint[row_start..row_start + block_tokens];
+                                let probability_dot: f32 = probability_row
+                                    .iter()
+                                    .zip(adjoint_row.iter())
+                                    .map(|(probability, adjoint)| probability * adjoint)
+                                    .sum();
+                                for (adjoint, probability) in
+                                    adjoint_row.iter_mut().zip(probability_row)
+                                {
+                                    *adjoint = *probability * (*adjoint - probability_dot) * scale;
+                                }
+                            }
+
+                            let block_value_adjoint = &mut value_adjoint[..block_features];
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::Yes,
+                                crate::dense_kernels::Transpose::No,
+                                block_tokens,
+                                dhd,
+                                block_tokens,
+                                1.0,
+                                block_probability,
+                                &dah_panel.head(head)[first * dhd..end * dhd],
+                                0.0,
+                                block_value_adjoint,
+                            );
+                            for (destination, source) in dv_panel.head_mut(kv_head)
+                                [first * dhd..end * dhd]
+                                .iter_mut()
+                                .zip(block_value_adjoint.iter().copied())
+                            {
+                                *destination += source;
+                            }
+
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::No,
+                                crate::dense_kernels::Transpose::No,
+                                block_tokens,
+                                dhd,
+                                block_tokens,
+                                1.0,
+                                block_score_adjoint,
+                                &k_panel.head(kv_head)[first * dhd..end * dhd],
+                                0.0,
+                                &mut dq_panel.head_mut(head)[first * dhd..end * dhd],
+                            );
+                            let block_key_adjoint = &mut key_adjoint[..block_features];
+                            crate::dense_kernels::sgemm(
+                                crate::dense_kernels::Transpose::Yes,
+                                crate::dense_kernels::Transpose::No,
+                                block_tokens,
+                                dhd,
+                                block_tokens,
+                                1.0,
+                                block_score_adjoint,
+                                &q_panel.head(head)[first * dhd..end * dhd],
+                                0.0,
+                                block_key_adjoint,
+                            );
+                            for (destination, source) in dk_panel.head_mut(kv_head)
+                                [first * dhd..end * dhd]
+                                .iter_mut()
+                                .zip(block_key_adjoint.iter().copied())
+                            {
+                                *destination += source;
+                            }
+                        }
+                        continue;
+                    }
                     let mut probability = vec![0.0f32; t_len * t_len];
                     for i in 0..t_len {
                         let first = spec.window.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
@@ -1838,7 +2031,7 @@ impl Model {
                     }
                     continue;
                 }
-                if let Some(support) = self.blocks[bi].attention_support.as_ref() {
+                if let Some(support) = attention_support {
                     if let Some(materialized) = c.p.as_ref() {
                         for i in 0..t_len {
                             let sources = &support.incoming[i];
@@ -1846,59 +2039,79 @@ impl Model {
                             debug_assert_eq!(sources.len(), probability.len());
                             let mut probability_dot = 0.0f32;
                             for (slot, &j) in sources.iter().enumerate() {
-                                let mut adjoint = 0.0f32;
-                                for e in 0..dhd {
-                                    adjoint += dah[i][off + e] * c.v[j][kv_off + e];
-                                    dv[j][kv_off + e] += probability[slot] * dah[i][off + e];
-                                }
+                                let adjoint = crate::dense_kernels::panel_dot(
+                                    &dah[i][off..off + dhd],
+                                    &c.v[j][kv_off..kv_off + dhd],
+                                );
+                                crate::dense_kernels::panel_axpy(
+                                    probability[slot],
+                                    &dah[i][off..off + dhd],
+                                    &mut dv[j][kv_off..kv_off + dhd],
+                                );
                                 probability_dot += probability[slot] * adjoint;
                             }
                             for (slot, &j) in sources.iter().enumerate() {
-                                let mut probability_adjoint = 0.0f32;
-                                for e in 0..dhd {
-                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
-                                }
+                                let probability_adjoint = crate::dense_kernels::panel_dot(
+                                    &dah[i][off..off + dhd],
+                                    &c.v[j][kv_off..kv_off + dhd],
+                                );
                                 let score_adjoint = probability[slot]
                                     * (probability_adjoint - probability_dot)
                                     * scale;
-                                for e in 0..dhd {
-                                    dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
-                                    dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
-                                }
+                                crate::dense_kernels::panel_axpy(
+                                    score_adjoint,
+                                    &c.k[j][kv_off..kv_off + dhd],
+                                    &mut dq[i][off..off + dhd],
+                                );
+                                crate::dense_kernels::panel_axpy(
+                                    score_adjoint,
+                                    &c.q[i][off..off + dhd],
+                                    &mut dk[j][kv_off..kv_off + dhd],
+                                );
                             }
                         }
                     } else {
                         for i in 0..t_len {
                             let sources = &support.incoming[i];
                             let probability = |j: usize| {
-                                let mut score = 0.0;
-                                for e in 0..dhd {
-                                    score += c.q[i][off + e] * c.k[j][kv_off + e];
-                                }
+                                let score = crate::dense_kernels::panel_dot(
+                                    &c.q[i][off..off + dhd],
+                                    &c.k[j][kv_off..kv_off + dhd],
+                                );
                                 (score * scale - c.lse[i][head]).exp()
                             };
                             let mut probability_dot = 0.0f32;
                             for &j in sources {
                                 let p = probability(j);
-                                let mut probability_adjoint = 0.0f32;
-                                for e in 0..dhd {
-                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
-                                    dv[j][kv_off + e] += p * dah[i][off + e];
-                                }
+                                let probability_adjoint = crate::dense_kernels::panel_dot(
+                                    &dah[i][off..off + dhd],
+                                    &c.v[j][kv_off..kv_off + dhd],
+                                );
+                                crate::dense_kernels::panel_axpy(
+                                    p,
+                                    &dah[i][off..off + dhd],
+                                    &mut dv[j][kv_off..kv_off + dhd],
+                                );
                                 probability_dot += p * probability_adjoint;
                             }
                             for &j in sources {
                                 let p = probability(j);
-                                let mut probability_adjoint = 0.0f32;
-                                for e in 0..dhd {
-                                    probability_adjoint += dah[i][off + e] * c.v[j][kv_off + e];
-                                }
+                                let probability_adjoint = crate::dense_kernels::panel_dot(
+                                    &dah[i][off..off + dhd],
+                                    &c.v[j][kv_off..kv_off + dhd],
+                                );
                                 let score_adjoint =
                                     p * (probability_adjoint - probability_dot) * scale;
-                                for e in 0..dhd {
-                                    dq[i][off + e] += score_adjoint * c.k[j][kv_off + e];
-                                    dk[j][kv_off + e] += score_adjoint * c.q[i][off + e];
-                                }
+                                crate::dense_kernels::panel_axpy(
+                                    score_adjoint,
+                                    &c.k[j][kv_off..kv_off + dhd],
+                                    &mut dq[i][off..off + dhd],
+                                );
+                                crate::dense_kernels::panel_axpy(
+                                    score_adjoint,
+                                    &c.q[i][off..off + dhd],
+                                    &mut dk[j][kv_off..kv_off + dhd],
+                                );
                             }
                         }
                     }
@@ -2216,6 +2429,9 @@ impl Model {
         }
         wsc(w, self.cfg.rope_theta.to_bits() as u64);
         wsc(w, self.cfg.gemma4 as u64);
+        for prime in self.cfg.prime_chunk_cycle {
+            wsc(w, prime as u64);
+        }
         wf32(w, &self.emb);
         wf32(w, &self.emb_m);
         wf32(w, &self.emb_v);
@@ -2235,7 +2451,7 @@ impl Model {
     }
     pub fn load_ckpt(&mut self, r: &mut impl std::io::Read) -> Result<(), String> {
         use crate::ckpt::*;
-        let _version = read_header(r, KIND_TRANSFORMER)?;
+        let version = read_header(r, KIND_TRANSFORMER)?;
         for want in [
             self.cfg.d_model,
             self.cfg.n_layer,
@@ -2264,6 +2480,21 @@ impl Model {
             return Err(format!(
                 "architecture mismatch: ckpt gemma4={got_gemma4} vs run {}",
                 self.cfg.gemma4
+            ));
+        }
+        if version.c < 1 {
+            return Err(
+                "checkpoint predates prime-chunk-cycle identity; refusing unsafe resume".to_owned(),
+            );
+        }
+        let mut got_prime_chunk_cycle = [0usize; 5];
+        for prime in &mut got_prime_chunk_cycle {
+            *prime = rsc(r) as usize;
+        }
+        if got_prime_chunk_cycle != self.cfg.prime_chunk_cycle {
+            return Err(format!(
+                "architecture mismatch: ckpt prime_chunk_cycle={got_prime_chunk_cycle:?} vs run {:?}",
+                self.cfg.prime_chunk_cycle
             ));
         }
         self.emb = rf32(r);
@@ -3260,6 +3491,15 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
         },
         _ => panic!("--attention_impl must be materialized, online, dense_bidi, prime_chunks, or expander (got {attention_impl_name})"),
     };
+    let prime_chunk_cycle = crate::attention_support::parse_prime_chunk_cycle(&gs(
+        "--prime_chunk_cycle",
+        &crate::attention_support::PRIME_CHUNK_CYCLE
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    ))
+    .unwrap_or_else(|error| panic!("invalid --prime_chunk_cycle: {error}"));
     let projection_impl_name = gs("--projection_impl", "panel");
     let sequence_kernel = match projection_impl_name.as_str() {
         "scalar" => SequenceKernel::Scalar,
@@ -3283,7 +3523,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     let nh = if gemma4 {
         32
     } else if prime_chunks {
-        gi("--n_head", 4) as usize
+        gi("--n_head", 8) as usize
     } else {
         gi("--n_head", 4) as usize
     };
@@ -3358,6 +3598,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
         gemma4,
         perf_events: gi("--perf_events", 0) != 0,
         attention_impl,
+        prime_chunk_cycle,
         sequence_kernel,
     };
     // CASCADE controller (GPT design). Outer proportional density loop steers the ratio
@@ -3381,6 +3622,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     let young_promote_after = 16u16;
     let young_demote_after = 8u16;
     let tenured_demote_after = 16u16;
+    let cml_enabled = gi("--cml", 1) != 0;
     let check_every = gi("--check_every", 25).max(0) as usize; // 0 = static support (no collections)
     let warmup_steps = gi("--warmup_steps", if gemma4 { 100 } else { 0 }).max(0) as usize;
     let regularization_ramp =
@@ -3472,7 +3714,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
     if attention_impl == AttentionImpl::PrimeChunks {
         println!(
             "# prime chunk cycle {:?} trailer=masked logical padding",
-            crate::attention_support::PRIME_CHUNK_CYCLE
+            cfg.prime_chunk_cycle
         );
     }
     println!(
@@ -3839,21 +4081,38 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
         }
     }
     for step in (start_step + 1)..=steps {
-        // Minibatch of `batch` windows. Per example accumulate Σg (optimizer) and Σg² (ring
-        // energy) separately; finalize normalizes both by B. One ring event per step.
+        // Minibatch of `batch` windows. PrimeChunks literally rolls every revealed prefix:
+        // each prefix contributes one final-next-byte gradient and one contribution-energy
+        // observation. Other objectives retain one gradient observation per full window.
         m.zero_grad();
         let mut l = 0.0f32;
+        let mut gradient_examples = 0usize;
         let mut step_samples = Vec::with_capacity(batch);
         for _ in 0..batch {
             let (ws, tk, tg) = win(&mut train_sampler, &mut pos, &train_spans);
             trace.record(ws);
-            m.mb_snapshot();
-            let sample_loss = m.loss_and_grad(&tk, &tg, true);
+            let sample_loss = if m.cfg.attention_impl.rolling_prefixes() {
+                gradient_examples += tk.len();
+                m.rolling_prefix_loss_and_grad(&tk, &tg, true, cml_enabled)
+            } else {
+                gradient_examples += 1;
+                if cml_enabled {
+                    m.mb_snapshot();
+                }
+                let loss = m.loss_and_grad(&tk, &tg, true);
+                if cml_enabled {
+                    m.mb_accum();
+                }
+                loss
+            };
             l += sample_loss;
             step_samples.push((ws, sample_loss / objective_tokens as f32));
-            m.mb_accum();
         }
-        m.mb_finalize(batch as f32);
+        if cml_enabled {
+            m.mb_finalize(gradient_examples as f32);
+        } else {
+            m.mb_finalize_grad_only(gradient_examples as f32);
+        }
         let l = l / batch as f32;
         let in_warmup = step <= warmup_steps;
         let reg_scale = if in_warmup {
@@ -3861,20 +4120,24 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
         } else {
             ((step - warmup_steps) as f32 / regularization_ramp as f32).min(1.0)
         };
-        let raw_pen = m.cml_pre_adam(
-            reg_scale * ctrl.lambda(),
-            pressure,
-            if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
-                g6_evict_boost
-            } else {
-                1.0
-            },
-            if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
-                gf("--l2_spread", 1.0)
-            } else {
-                0.0
-            },
-        ); // λ-free, generation-weighted
+        let raw_pen = if cml_enabled {
+            m.cml_pre_adam(
+                reg_scale * ctrl.lambda(),
+                pressure,
+                if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
+                    g6_evict_boost
+                } else {
+                    1.0
+                },
+                if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
+                    gf("--l2_spread", 1.0)
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            0.0
+        }; // λ-free, generation-weighted
         m.adam_step(
             gf(
                 "--lr",
@@ -3888,10 +4151,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             ),
             step as i32,
         );
-        if matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
+        if cml_enabled && matches!(arm.as_str(), "g6" | "g8") && !in_warmup {
             m.glide_condemned(theta_dead, g6_k_evict, check_every.max(1));
         }
-        ctrl.update(raw_pen, (l / objective_tokens as f32).max(1e-6)); // inner: λ tracks ratio_set
+        if cml_enabled {
+            ctrl.update(raw_pen, (l / objective_tokens as f32).max(1e-6));
+        }
         run_l += (l / objective_tokens as f32) as f64;
         run_n += 1;
 
@@ -3924,12 +4189,12 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
                     // Deterministic val (same fixed windows as periodic logging).
                     let mut v = 0.0f32;
                     for (vt, vg) in &val_windows {
-                        v += m.loss_and_grad(vt, vg, false);
+                        v += m.mean_objective_loss(vt, vg);
                     }
                     let v = if val_windows.is_empty() {
                         f32::NAN
                     } else {
-                        v / (val_windows.len() as f32 * objective_tokens as f32)
+                        v / val_windows.len() as f32
                     };
                     let (nz, tot) = m.density();
                     let block =
@@ -3972,7 +4237,11 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             break;
         }
 
-        if check_every > 0 && step > warmup_steps && (step - warmup_steps) % check_every == 0 {
+        if cml_enabled
+            && check_every > 0
+            && step > warmup_steps
+            && (step - warmup_steps) % check_every == 0
+        {
             // Directive spec:
             //   1) run generational collection + regrowth,
             //   2) compute cur_density from POST-EVENT counts,
@@ -4242,7 +4511,7 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             let mut vl = 0.0f64;
             if val_due {
                 for (vk, vg) in val_windows.iter() {
-                    vl += (m.loss_and_grad(vk, vg, false) / objective_tokens as f32) as f64;
+                    vl += m.mean_objective_loss(vk, vg) as f64;
                 }
             }
             vl = if !val_due {
@@ -4319,14 +4588,17 @@ pub fn run(data: &[u8], seed: u64, steps: usize, structured: bool, args: &crate:
             let _ = std::fs::rename(&ckpt_path, format!("{ckpt_path}.prev"));
             std::fs::rename(&tmp, &ckpt_path).unwrap();
             std::fs::write(format!("{ckpt_path}.meta"), format!(
-                "step={}\ncode={}\ngit_commit={}\nsource_sha3_256={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={} sample_temporal_lists={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?}\n\
+                "step={}\ncode={}\ngit_commit={}\nsource_sha3_256={}\narm={}\nseed={}\ninit_seed={}\ndata_seed={}\ndynamics_seed={}\nelectrical_seed={}\nsample_stride={} sample_overlap={} sample_temporal_lists={}\nd_model={} n_layer={} n_head={} n_kv_head={} d_head={} d_ff={} seq_len={} attention_impl={:?} prime_chunk_cycle={:?}\n\
                  corpus_digest={}\nwall_s={:.1}\n",
                 step, env!("CODE_VERSION"), env!("GIT_COMMIT"), env!("SOURCE_SHA3_256"),
                 arm, seed, init_seed, data_seed, dynamics_seed,
                 electrical_root_seed, sample_stride, sample_overlap, temporal_lists,
                 m.cfg.d_model, m.cfg.n_layer,
                 m.cfg.n_head, m.cfg.n_kv_head, m.cfg.d_head, m.cfg.d_ff, m.cfg.seq_len,
-                m.cfg.attention_impl, corpus_digest, t0.elapsed().as_secs_f32()))
+                m.cfg.attention_impl,
+                m.cfg.prime_chunk_cycle,
+                corpus_digest,
+                t0.elapsed().as_secs_f32()))
                 .expect("write checkpoint metadata");
         }
     }
@@ -4570,17 +4842,17 @@ mod tests {
     }
 
     #[test]
-    fn prime_chunks_tile_native_adjoint_matches_finite_difference() {
+    fn prime_chunks_adjoint_matches_finite_difference() {
         let cfg = Cfg {
             d_model: 128,
-            n_layer: 2,
-            n_head: 1,
-            n_kv_head: 1,
-            d_head: 128,
+            n_layer: 5,
+            n_head: 4,
+            n_kv_head: 4,
+            d_head: 32,
             d_ff: 256,
-            seq_len: 11,
+            seq_len: 17,
             vocab: 256,
-            live: 36_000,
+            live: 90_000,
             rank: 0,
             structured: false,
             rope_theta: 10_000.0,
@@ -4591,12 +4863,47 @@ mod tests {
         };
         let mut rng = Rng::new(0x71c7_c1e);
         let mut model = Model::new(cfg, 0x71c7_c1e, 16, &mut rng);
-        let tokens = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-        let targets = [91usize, 92, 93, 94, 95, 96, 97, 98, 99, 100, 12];
+        let tokens = [
+            1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        ];
+        let targets = [
+            91usize, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 18,
+        ];
         model.zero_grad();
-        model.loss_and_grad(&tokens, &targets, true);
-        let eps = 1.0e-2f32;
-        for &index in &[32usize, 65, 99, 160] {
+        let loss = model.loss_and_grad(&tokens, &targets, true);
+        assert!(loss.is_finite(), "training loss must be finite");
+        assert!(
+            model.emb_g.iter().all(|gradient| gradient.is_finite()),
+            "every embedding gradient must be finite"
+        );
+        assert!(
+            model.emb_g.iter().any(|gradient| *gradient != 0.0),
+            "embedding gradient must carry training signal"
+        );
+        for (layer, block) in model.blocks.iter().enumerate() {
+            for (name, projection) in [
+                ("q", &block.wq),
+                ("k", &block.wk),
+                ("v", block.wv.as_ref().expect("separate V projection")),
+                ("o", &block.wo),
+            ] {
+                let gradient = projection.s.grad_ref();
+                assert!(
+                    gradient.iter().all(|value| value.is_finite()),
+                    "layer {layer} W{name} gradients must be finite"
+                );
+                assert!(
+                    gradient.iter().any(|value| *value != 0.0),
+                    "layer {layer} W{name} must receive training signal"
+                );
+            }
+        }
+
+        // f32 central differences become cancellation-dominated for these ~1e-4
+        // derivatives. A 2e-2 step is empirically stable while remaining tiny
+        // relative to the normalized residual stream.
+        let eps = 2.0e-2f32;
+        for &index in &[32usize, 65, 99, 160, 513, 1027] {
             let analytic = model.emb_grad(index);
             let saved = *model.emb_at(index);
             *model.emb_at(index) = saved + eps;
@@ -4605,16 +4912,17 @@ mod tests {
             let minus = model.loss_and_grad(&tokens, &targets, false);
             *model.emb_at(index) = saved;
             let numeric = (plus - minus) / (2.0 * eps);
-            let relative = (analytic - numeric).abs() / (analytic.abs() + numeric.abs() + 1.0e-6);
+            let absolute = (analytic - numeric).abs();
+            let relative = absolute / (analytic.abs() + numeric.abs() + 1.0e-6);
             assert!(
-                relative < 2.0e-2,
-                "embedding {index}: analytic={analytic} numeric={numeric} relative={relative}"
+                absolute < 2.0e-5 || relative < 2.0e-2,
+                "embedding {index}: analytic={analytic} numeric={numeric} absolute={absolute} relative={relative}"
             );
         }
     }
 
     #[test]
-    fn prime_chunks_objective_trains_every_next_byte() {
+    fn prime_chunks_objective_trains_only_the_withheld_final_byte() {
         let cfg = Cfg {
             d_model: 16,
             n_layer: 2,
@@ -4651,7 +4959,10 @@ mod tests {
             &[12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23],
             false,
         );
-        assert_ne!(a, b, "each known-context next-byte target must train");
+        assert_eq!(
+            a, b,
+            "known-context shifted targets must not enter the objective"
+        );
         assert_ne!(a, c, "the unseen final target must enter the objective");
     }
 

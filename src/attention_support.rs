@@ -2,7 +2,58 @@
 
 use crate::sampling::{domain::TokenAttentionTopology, ExperimentSeed, Stream};
 
-pub const PRIME_CHUNK_CYCLE: [usize; 5] = [7, 13, 37, 53, 89];
+pub const PRIME_CHUNK_CYCLE: [usize; 5] = [29, 37, 53, 71, 89];
+
+/// Type witness for one statically specialized prime-block calculation.
+pub struct Prime<const P: usize>;
+
+pub trait PrimeWidth {
+    const WIDTH: usize;
+}
+
+impl<const P: usize> PrimeWidth for Prime<P> {
+    const WIDTH: usize = P;
+}
+
+pub type P29 = Prime<29>;
+pub type P37 = Prime<37>;
+pub type P53 = Prime<53>;
+pub type P71 = Prime<71>;
+pub type P89 = Prime<89>;
+
+/// Closed singleton code for eliminating a runtime layer number into one of
+/// the five monomorphized prime-width calculations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimeCode {
+    P29,
+    P37,
+    P53,
+    P71,
+    P89,
+}
+
+impl PrimeCode {
+    pub const fn for_layer(logical_layer: usize) -> Self {
+        match logical_layer % 5 {
+            0 => Self::P29,
+            1 => Self::P37,
+            2 => Self::P53,
+            3 => Self::P71,
+            4 => Self::P89,
+            _ => unreachable!(),
+        }
+    }
+
+    pub const fn width(self) -> usize {
+        match self {
+            Self::P29 => 29,
+            Self::P37 => 37,
+            Self::P53 => 53,
+            Self::P71 => 71,
+            Self::P89 => 89,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RegularSupport {
@@ -12,7 +63,27 @@ pub struct RegularSupport {
 }
 
 pub fn prime_chunk_width(logical_layer: usize) -> usize {
-    PRIME_CHUNK_CYCLE[logical_layer % PRIME_CHUNK_CYCLE.len()]
+    PrimeCode::for_layer(logical_layer).width()
+}
+
+pub fn parse_prime_chunk_cycle(text: &str) -> Result<[usize; 5], String> {
+    let values: Vec<usize> = text
+        .split(',')
+        .map(|item| {
+            item.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid prime chunk width {item:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let cycle: [usize; 5] = values
+        .try_into()
+        .map_err(|values: Vec<usize>| format!("prime chunk cycle needs 5 widths, got {}", values.len()))?;
+    for &width in &cycle {
+        if width < 2 || (2..).take_while(|divisor| divisor * divisor <= width).any(|divisor| width % divisor == 0) {
+            return Err(format!("prime chunk width {width} is not prime"));
+        }
+    }
+    Ok(cycle)
 }
 
 pub fn padded_chunk_extent(tokens: usize, chunk_width: usize) -> usize {
@@ -21,7 +92,7 @@ pub fn padded_chunk_extent(tokens: usize, chunk_width: usize) -> usize {
     tokens.div_ceil(chunk_width) * chunk_width
 }
 
-/// Dense causal attention inside consecutive fixed-width chunks.
+/// Dense non-triangular attention inside consecutive fixed-width chunks.
 ///
 /// The physical extent is [`padded_chunk_extent`]. The support contains only
 /// logical token indices, so the short trailing chunk behaves exactly as if
@@ -31,7 +102,8 @@ pub fn dense_chunk_support(tokens: usize, chunk_width: usize) -> RegularSupport 
     let incoming = (0..tokens)
         .map(|target| {
             let first = target / chunk_width * chunk_width;
-            (first..=target).collect()
+            let end = (first + chunk_width).min(tokens);
+            (first..end).collect()
         })
         .collect();
     RegularSupport {
@@ -172,21 +244,46 @@ mod tests {
     }
 
     #[test]
-    fn prime_chunk_cycle_uses_the_nearest_prime_below_ninety_one() {
+    fn prime_chunk_cycle_repeats_the_closed_static_family() {
         let widths: Vec<usize> = (0..12).map(prime_chunk_width).collect();
-        assert_eq!(widths, [7, 13, 37, 53, 89, 7, 13, 37, 53, 89, 7, 13]);
+        assert_eq!(
+            widths,
+            [29, 37, 53, 71, 89, 29, 37, 53, 71, 89, 29, 37]
+        );
+    }
+
+    #[test]
+    fn runtime_prime_cycle_parser_requires_exactly_five_primes() {
+        assert_eq!(
+            parse_prime_chunk_cycle("29,47,59,79,89").unwrap(),
+            [29, 47, 59, 79, 89]
+        );
+        assert!(parse_prime_chunk_cycle("29,47,59,79").is_err());
+        assert!(parse_prime_chunk_cycle("29,47,60,79,89").is_err());
     }
 
     #[test]
     fn dense_chunks_mask_the_padded_trailer() {
         let support = dense_chunk_support(17, 7);
         assert_eq!(padded_chunk_extent(17, 7), 21);
-        assert_eq!(support.incoming[0], vec![0]);
+        assert_eq!(support.incoming[0], (0..7).collect::<Vec<_>>());
         assert_eq!(support.incoming[6], (0..7).collect::<Vec<_>>());
-        assert_eq!(support.incoming[7], vec![7]);
+        assert_eq!(support.incoming[7], (7..14).collect::<Vec<_>>());
         assert_eq!(support.incoming[13], (7..14).collect::<Vec<_>>());
-        assert_eq!(support.incoming[14], vec![14]);
+        assert_eq!(support.incoming[14], (14..17).collect::<Vec<_>>());
         assert_eq!(support.incoming[16], (14..17).collect::<Vec<_>>());
         assert!(support.incoming.iter().flatten().all(|source| *source < 17));
+    }
+
+    #[test]
+    fn dense_chunks_are_square_and_cross_chunk_edges_are_absent() {
+        let support = dense_chunk_support(15, 7);
+        for target in 0..7 {
+            assert_eq!(support.incoming[target], (0..7).collect::<Vec<_>>());
+        }
+        for target in 7..14 {
+            assert_eq!(support.incoming[target], (7..14).collect::<Vec<_>>());
+        }
+        assert_eq!(support.incoming[14], vec![14]);
     }
 }
