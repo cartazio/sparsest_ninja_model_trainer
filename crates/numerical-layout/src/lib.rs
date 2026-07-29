@@ -23,7 +23,7 @@ pub use allocation::{
     AffineView, AllocateLayout, AllocatedFormat, AllocationError, CompiledAffineRun, StridedIter,
     StridedValues,
 };
-pub use buffer::{Array, FlatBuffer, StaticPagedStorage};
+pub use buffer::{Array, BufferRef, FlatBuffer, StaticPagedStorage};
 pub use csc::{Csc, CscAddress, CscBuildError, CscIndex, EmptyColumnRun};
 pub use csr::{Csr, CsrAddress, CsrBuildError, CsrIndex, EmptyRowRun};
 pub use dense::{Dense, DenseBuildError, DenseOrder};

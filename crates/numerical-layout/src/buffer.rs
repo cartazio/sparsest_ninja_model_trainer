@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// Array adds a name, not a semantic layer.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +40,74 @@ impl<Layout, Buffer> Array<(Layout, Buffer)> {
         self.0
     }
 }
+
+/// Shared ownership of one complete buffer.
+///
+/// A view or recursive decomposition clones this reference, not the buffer.
+/// Address transforms remain layout state; this type deliberately does not
+/// pretend to be an independently owned interior slice.
+#[repr(transparent)]
+pub struct BufferRef<Buffer>(Arc<Buffer>);
+
+impl<Buffer> BufferRef<Buffer> {
+    pub fn new(buffer: Buffer) -> Self {
+        Self(Arc::new(buffer))
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.0
+    }
+
+    /// Safe exclusive access exists only while this is the sole live
+    /// reference. Shared mutable decomposition requires a later, explicit
+    /// disjointness capability; it must not silently become copy-on-write.
+    pub fn buffer_mut(&mut self) -> Option<&mut Buffer> {
+        Arc::get_mut(&mut self.0)
+    }
+
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    pub fn shares_backing_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn try_into_buffer(self) -> Result<Buffer, Self> {
+        Arc::try_unwrap(self.0).map_err(Self)
+    }
+}
+
+impl<Buffer> Clone for BufferRef<Buffer> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<Buffer> std::ops::Deref for BufferRef<Buffer> {
+    type Target = Buffer;
+
+    fn deref(&self) -> &Self::Target {
+        self.buffer()
+    }
+}
+
+impl<Buffer: std::fmt::Debug> std::fmt::Debug for BufferRef<Buffer> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("BufferRef")
+            .field(self.buffer())
+            .finish()
+    }
+}
+
+impl<Buffer: PartialEq> PartialEq for BufferRef<Buffer> {
+    fn eq(&self, other: &Self) -> bool {
+        self.buffer() == other.buffer()
+    }
+}
+
+impl<Buffer: Eq> Eq for BufferRef<Buffer> {}
 
 pub struct FlatBuffer<T> {
     values: std::ptr::NonNull<T>,
@@ -167,5 +237,24 @@ mod tests {
             std::mem::size_of_val(&array),
             std::mem::size_of::<(u32, FlatBuffer<u8>)>()
         );
+    }
+
+    #[test]
+    fn buffer_ref_clones_share_one_complete_buffer() {
+        let mut original = BufferRef::new(FlatBuffer::new(vec![1_u8, 2, 3]));
+        assert_eq!(original.strong_count(), 1);
+        assert_eq!(
+            original.buffer_mut().unwrap().as_mut_slice(),
+            &mut [1, 2, 3]
+        );
+
+        let shared = original.clone();
+        assert!(original.shares_backing_with(&shared));
+        assert_eq!(original.strong_count(), 2);
+        assert!(original.buffer_mut().is_none());
+        drop(shared);
+
+        original.buffer_mut().unwrap().as_mut_slice()[1] = 9;
+        assert_eq!(original.as_slice(), &[1, 9, 3]);
     }
 }

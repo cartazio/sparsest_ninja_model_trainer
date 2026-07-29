@@ -1,5 +1,5 @@
 use crate::{
-    Csc, Csr, Dense, FlatBuffer, Layout, Nest, Padded, PaddedDense, Paged, PagedAddress,
+    BufferRef, Csc, Csr, Dense, FlatBuffer, Layout, Nest, Padded, PaddedDense, Paged, PagedAddress,
     StaticPaged, StaticPagedAddress, Tiled,
 };
 use std::convert::Infallible;
@@ -236,7 +236,7 @@ pub(crate) trait AllocationPolicy<T> {
 pub(crate) struct FlatAllocation;
 
 impl<T> AllocationPolicy<T> for FlatAllocation {
-    type Storage = FlatBuffer<T>;
+    type Storage = BufferRef<FlatBuffer<T>>;
     type Error = Infallible;
 
     fn realize_with<A, F>(
@@ -258,7 +258,7 @@ impl<T> AllocationPolicy<T> for FlatAllocation {
                 .expect("storage plan locators are in bounds");
             values[offset] = initialize(&entry.address, entry.locator);
         }
-        Ok(FlatBuffer::new(values))
+        Ok(BufferRef::new(FlatBuffer::new(values)))
     }
 }
 
@@ -270,7 +270,7 @@ where
     L: Layout<R>,
 {
     layout: L,
-    storage: FlatBuffer<T>,
+    storage: BufferRef<FlatBuffer<T>>,
     plan: AddressStoragePlan<L::Address>,
     plan_id: u64,
 }
@@ -565,6 +565,10 @@ where
         &self.storage
     }
 
+    pub fn buffer_ref(&self) -> &BufferRef<FlatBuffer<T>> {
+        &self.storage
+    }
+
     pub fn get(&self, address: &L::Address) -> Option<&T> {
         let locator = self.plan.locate(address)?;
         self.storage
@@ -634,18 +638,19 @@ where
         let last = run
             .first
             .checked_add(len.checked_sub(1)?.checked_mul(run.stride)?)?;
-        if last >= self.storage.as_slice().len() {
+        let storage = self.storage.buffer_mut()?;
+        if last >= storage.as_slice().len() {
             return None;
         }
         let values = if run.stride == 1 {
             AffineValuesMut::Contiguous(
-                self.storage
+                storage
                     .as_mut_slice()
                     .get_mut(run.first..run.first.checked_add(len)?)?,
             )
         } else {
             AffineValuesMut::Strided(StridedValuesMut {
-                values: self.storage.as_mut_slice(),
+                values: storage.as_mut_slice(),
                 first: run.first,
                 len,
                 stride: run.stride,
@@ -1023,6 +1028,31 @@ mod tests {
             array.format().storage().as_slice(),
             &[1, 1, 1, 1, 1, 1, 1, 1, 1, 11, 12, 13, 14, 15, 16, 17]
         );
+    }
+
+    #[test]
+    fn cloned_allocated_formats_share_the_complete_buffer() {
+        let layout = Dense::row([4]);
+        let array = layout
+            .allocate_flat_with(0usize, |address| *address)
+            .unwrap();
+        let run = array.format().compile_affine(&0, 4).unwrap();
+        let mut shared = array.clone();
+
+        assert!(array
+            .format()
+            .buffer_ref()
+            .shares_backing_with(shared.format().buffer_ref()));
+        assert_eq!(array.format().buffer_ref().strong_count(), 2);
+        assert!(shared.format_mut().view_mut(&run).is_none());
+
+        drop(array);
+        shared
+            .format_mut()
+            .view_mut(&run)
+            .unwrap()
+            .copy_from_slice(&[4, 3, 2, 1]);
+        assert_eq!(shared.format().storage().as_slice(), &[4, 3, 2, 1]);
     }
 
     #[test]
