@@ -286,8 +286,7 @@ pub fn microbench_qk_mr6_nr16(
                     * (0..lane_panels)
                         .flat_map(|panel| (0..16).map(move |lane| (panel, lane)))
                         .map(|(panel, lane)| {
-                            q[panel * 96 + lane * 6 + query]
-                                * k[panel * 256 + lane * 16 + source]
+                            q[panel * 96 + lane * 6 + query] * k[panel * 256 + lane * 16 + source]
                         })
                         .sum::<f32>();
             }

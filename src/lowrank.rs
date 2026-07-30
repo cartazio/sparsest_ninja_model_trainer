@@ -237,7 +237,7 @@ impl LowRank {
                 let base = row * self.r;
                 for rank in 0..self.r {
                     self.gu[base + rank] +=
-                        crate::dense_kernels::panel_dot(dy, latent.feature(rank));
+                        crate::dense_kernels::panel_feature_dot(dy, latent.feature(rank));
                     latent_adjoint_sum.add_scaled(rank, self.u[base + rank], dy);
                 }
             }
@@ -248,7 +248,7 @@ impl LowRank {
             let base = column * self.r;
             for rank in 0..self.r {
                 self.gv[base + rank] +=
-                    crate::dense_kernels::panel_dot(x, latent_adjoint.feature(rank));
+                    crate::dense_kernels::panel_feature_dot(x, latent_adjoint.feature(rank));
                 input_adjoint.add_scaled(column, self.v[base + rank], latent_adjoint.feature(rank));
             }
         }

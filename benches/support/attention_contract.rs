@@ -601,10 +601,7 @@ impl CaseContract<'_> {
             .as_object_mut()
             .expect("the case contract literal is a JSON object");
         map.insert("code_version".into(), json!(build.code_version));
-        map.insert(
-            "source_sha3_256".into(),
-            json!(build.source_sha3_256),
-        );
+        map.insert("source_sha3_256".into(), json!(build.source_sha3_256));
         map.insert("cpu_avx2".into(), json!(cpu.avx2));
         map.insert("cpu_fma".into(), json!(cpu.fma));
         value

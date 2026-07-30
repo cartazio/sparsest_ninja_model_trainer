@@ -1,13 +1,13 @@
 use sparsest_ninja_model_trainer::dense_kernels::{
     panel_axpy, panel_dot, sgemm, sgemm_backend_name, Transpose,
 };
-use sparsest_ninja_model_trainer::sampling::{
-    domain::{TokenAttentionTopology, TokenAttentionValues},
-    ExperimentSeed, Stream,
-};
 use sparsest_ninja_model_trainer::prime_attention_8::{
     microbench_pv_mr8_nr8, microbench_qk_mr8_nr8, PrimeAdjoint8, PrimeAttention8,
     PrimeBackwardWorkspace8, PrimeOutput8, PrimeTape8,
+};
+use sparsest_ninja_model_trainer::sampling::{
+    domain::{TokenAttentionTopology, TokenAttentionValues},
+    ExperimentSeed, Stream,
 };
 use sparsest_ninja_model_trainer::static_paged_attention::{
     microbench_pv_mr6_nr16, microbench_qk_mr6_nr16,
@@ -478,7 +478,11 @@ fn report_leaf_bakeoff<const PAGE: usize>(
     iterations: usize,
     repeats: usize,
 ) {
-    assert_eq!(lanes % 16, 0, "MR6 control requires a multiple of sixteen lanes");
+    assert_eq!(
+        lanes % 16,
+        0,
+        "MR6 control requires a multiple of sixteen lanes"
+    );
     let qtiles6 = PAGE.div_ceil(6);
     let stiles6 = PAGE.div_ceil(16);
     let qtiles8 = PAGE.div_ceil(8);
@@ -507,13 +511,7 @@ fn report_leaf_bakeoff<const PAGE: usize>(
             let mut checksum = 0.0;
             for _ in 0..repeats {
                 for _ in 0..qtiles6 * stiles6 {
-                    checksum += microbench_qk_mr6_nr16(
-                        &q6,
-                        &k6,
-                        lanes / 16,
-                        1.0,
-                        &mut scores6,
-                    );
+                    checksum += microbench_qk_mr6_nr16(&q6, &k6, lanes / 16, 1.0, &mut scores6);
                 }
             }
             checksum
@@ -534,8 +532,7 @@ fn report_leaf_bakeoff<const PAGE: usize>(
             let mut checksum = 0.0;
             for _ in 0..repeats {
                 for _ in 0..qtiles8 * stiles8 {
-                    checksum +=
-                        microbench_qk_mr8_nr8(&q8, &k8, lanes / 8, 1.0, &mut scores8);
+                    checksum += microbench_qk_mr8_nr8(&q8, &k8, lanes / 8, 1.0, &mut scores8);
                 }
             }
             checksum
@@ -556,8 +553,7 @@ fn report_leaf_bakeoff<const PAGE: usize>(
             let mut checksum = 0.0;
             for _ in 0..repeats {
                 for _ in 0..qtiles6 * (lanes / 16) {
-                    checksum +=
-                        microbench_pv_mr6_nr16(&weights6, &values6, stiles6, &mut output6);
+                    checksum += microbench_pv_mr6_nr16(&weights6, &values6, stiles6, &mut output6);
                 }
             }
             checksum
@@ -578,8 +574,7 @@ fn report_leaf_bakeoff<const PAGE: usize>(
             let mut checksum = 0.0;
             for _ in 0..repeats {
                 for _ in 0..qtiles8 * (lanes / 8) {
-                    checksum +=
-                        microbench_pv_mr8_nr8(&weights8, &values8, stiles8, &mut output8);
+                    checksum += microbench_pv_mr8_nr8(&weights8, &values8, stiles8, &mut output8);
                 }
             }
             checksum
@@ -779,46 +774,11 @@ fn main() {
     }
     if matches!(selected_pattern, "static" | "nested" | "square8") {
         match tokens {
-            29 => report_square8_dense::<29>(
-                &q,
-                &k,
-                &v,
-                &output_adjoint,
-                lanes,
-                iterations,
-            ),
-            37 => report_square8_dense::<37>(
-                &q,
-                &k,
-                &v,
-                &output_adjoint,
-                lanes,
-                iterations,
-            ),
-            53 => report_square8_dense::<53>(
-                &q,
-                &k,
-                &v,
-                &output_adjoint,
-                lanes,
-                iterations,
-            ),
-            71 => report_square8_dense::<71>(
-                &q,
-                &k,
-                &v,
-                &output_adjoint,
-                lanes,
-                iterations,
-            ),
-            89 => report_square8_dense::<89>(
-                &q,
-                &k,
-                &v,
-                &output_adjoint,
-                lanes,
-                iterations,
-            ),
+            29 => report_square8_dense::<29>(&q, &k, &v, &output_adjoint, lanes, iterations),
+            37 => report_square8_dense::<37>(&q, &k, &v, &output_adjoint, lanes, iterations),
+            53 => report_square8_dense::<53>(&q, &k, &v, &output_adjoint, lanes, iterations),
+            71 => report_square8_dense::<71>(&q, &k, &v, &output_adjoint, lanes, iterations),
+            89 => report_square8_dense::<89>(&q, &k, &v, &output_adjoint, lanes, iterations),
             _ => panic!("square8 pattern requires a prime-cycle token count"),
         }
     }

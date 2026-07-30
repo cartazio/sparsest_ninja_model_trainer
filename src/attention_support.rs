@@ -75,11 +75,15 @@ pub fn parse_prime_chunk_cycle(text: &str) -> Result<[usize; 5], String> {
                 .map_err(|_| format!("invalid prime chunk width {item:?}"))
         })
         .collect::<Result<_, _>>()?;
-    let cycle: [usize; 5] = values
-        .try_into()
-        .map_err(|values: Vec<usize>| format!("prime chunk cycle needs 5 widths, got {}", values.len()))?;
+    let cycle: [usize; 5] = values.try_into().map_err(|values: Vec<usize>| {
+        format!("prime chunk cycle needs 5 widths, got {}", values.len())
+    })?;
     for &width in &cycle {
-        if width < 2 || (2..).take_while(|divisor| divisor * divisor <= width).any(|divisor| width % divisor == 0) {
+        if width < 2
+            || (2..)
+                .take_while(|divisor| divisor * divisor <= width)
+                .any(|divisor| width % divisor == 0)
+        {
             return Err(format!("prime chunk width {width} is not prime"));
         }
     }
@@ -104,6 +108,25 @@ pub fn dense_chunk_support(tokens: usize, chunk_width: usize) -> RegularSupport 
             let first = target / chunk_width * chunk_width;
             let end = (first + chunk_width).min(tokens);
             (first..end).collect()
+        })
+        .collect();
+    RegularSupport {
+        incoming,
+        proposed_switches: 0,
+        accepted_switches: 0,
+    }
+}
+
+/// Lower-triangular attention inside consecutive fixed-width chunks.
+///
+/// Query `q` sees exactly the revealed keys from its chunk start through `q`.
+/// No edge crosses a chunk boundary and no future key is present.
+pub fn causal_chunk_support(tokens: usize, chunk_width: usize) -> RegularSupport {
+    let _physical_extent = padded_chunk_extent(tokens, chunk_width);
+    let incoming = (0..tokens)
+        .map(|target| {
+            let first = target / chunk_width * chunk_width;
+            (first..=target).collect()
         })
         .collect();
     RegularSupport {
@@ -246,10 +269,7 @@ mod tests {
     #[test]
     fn prime_chunk_cycle_repeats_the_closed_static_family() {
         let widths: Vec<usize> = (0..12).map(prime_chunk_width).collect();
-        assert_eq!(
-            widths,
-            [29, 37, 53, 71, 89, 29, 37, 53, 71, 89, 29, 37]
-        );
+        assert_eq!(widths, [29, 37, 53, 71, 89, 29, 37, 53, 71, 89, 29, 37]);
     }
 
     #[test]
@@ -285,5 +305,23 @@ mod tests {
             assert_eq!(support.incoming[target], (7..14).collect::<Vec<_>>());
         }
         assert_eq!(support.incoming[14], vec![14]);
+    }
+
+    #[test]
+    fn causal_chunks_contain_no_future_or_cross_chunk_edges() {
+        let support = causal_chunk_support(17, 7);
+        for target in 0..17 {
+            let first = target / 7 * 7;
+            assert_eq!(
+                support.incoming[target],
+                (first..=target).collect::<Vec<_>>()
+            );
+            assert!(
+                support.incoming[target]
+                    .iter()
+                    .all(|source| *source <= target),
+                "target {target} received a future edge"
+            );
+        }
     }
 }

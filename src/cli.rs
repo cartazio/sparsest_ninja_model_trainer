@@ -62,7 +62,9 @@ pub const OPTIONS: &[&str] = &[
     "--n_layer",
     "--perf_events",
     "--projection_impl",
+    "--program",
     "--prime_chunk_cycle",
+    "--prime_kernel",
     "--rank",
     "--reap_cap",
     "--reap_rate",
@@ -86,6 +88,7 @@ pub const OPTIONS: &[&str] = &[
     "--val_every",
     "--val_windows",
     "--warmup_steps",
+    "--workers",
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -105,6 +108,7 @@ pub enum ParseOutcome {
     Help,
 }
 
+#[derive(Clone)]
 pub struct Args {
     values: HashMap<String, String>,
     aliases_used: Vec<(String, String)>,
@@ -175,6 +179,17 @@ impl Args {
         }
     }
 
+    pub fn value(&self, option: &str) -> Option<&str> {
+        self.values.get(option).map(String::as_str)
+    }
+
+    pub fn with_defaults(mut self, defaults: impl IntoIterator<Item = (String, String)>) -> Self {
+        for (option, value) in defaults {
+            self.values.entry(option).or_insert(value);
+        }
+        self
+    }
+
     pub fn string(&self, option: &str, default: &str) -> String {
         self.values
             .get(option)
@@ -242,8 +257,10 @@ Corpus sampling:\n\
   --sample_temporal_lists 0|1  --sample_stride BYTES\n\
   sample_stride=0 selects independent uniform windows; positive stride rolls with overlap.\n\n\
 Attention and projection:\n\
+  --program NAME  select typed model/execution/trainer defaults from configs/transformers/NAME.toml\n\
+                  explicitly supplied CLI options override program defaults\n\
   --arch mini|prime-chunks|gemma4-31b\n\
-  --attention_impl materialized|online|dense_bidi|prime_chunks|expander\n\
+--attention_impl materialized|online|dense_bidi|prime_chunks_rolling|prime_chunks_causal|expander\n\
   --attention_degree K  --attention_local_radius R  --attention_switches_per_edge N\n\
   --projection_impl scalar|panel\n\n\
 Validation and diagnostics:\n\

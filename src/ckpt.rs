@@ -212,7 +212,7 @@ impl std::fmt::Display for FormatVersion {
 pub const FORMAT_VERSION: FormatVersion = FormatVersion {
     a: 1,
     b: 1,
-    c: 1,
+    c: 2,
     d: 0,
 };
 pub const KIND_TRANSFORMER: u32 = 0x54524146; // 'TRAF'

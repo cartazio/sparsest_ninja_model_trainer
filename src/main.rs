@@ -24,12 +24,15 @@ mod cli;
 mod control;
 mod ctl;
 mod dense_kernels;
+mod execution_plan;
 mod layer;
 mod layout;
 mod lowrank;
+mod model_program;
 mod sme2;
 mod sparse;
 mod tiled;
+mod trainer_plan;
 mod transformer;
 
 pub use sparsest_ninja_model_trainer::{
@@ -130,6 +133,21 @@ fn main() {
             eprintln!("error: {error}\n\n{}", cli::help());
             std::process::exit(2);
         }
+    };
+    let args = match args.value("--program").map(str::to_owned) {
+        Some(name) => {
+            let program = model_program::ExperimentProgram::load_named(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+                &name,
+            )
+            .unwrap_or_else(|error| panic!("cannot select program {name:?}: {error}"));
+            let defaults = program
+                .legacy_cli_defaults()
+                .unwrap_or_else(|error| panic!("program {name:?} is not executable: {error}"));
+            eprintln!("# program {name}: typed defaults selected; explicit CLI options override");
+            args.with_defaults(defaults)
+        }
+        None => args,
     };
     args.print_aliases();
     let gf = |k: &str, d: f32| args.f32(k, d);

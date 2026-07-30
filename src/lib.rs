@@ -8,6 +8,7 @@ pub mod electrical;
 pub mod keccak;
 pub mod perf;
 pub mod prime_attention_8;
+pub mod prime_change_set;
 pub mod sampling;
 pub mod scalar_ordering;
 pub mod static_paged_attention;

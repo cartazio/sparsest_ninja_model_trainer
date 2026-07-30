@@ -7,6 +7,8 @@
 //! token-major 8x8 tiles.  Construction from token-major slices is an adapter
 //! for tests and benchmarks, not part of the kernel contract.
 
+use rayon::prelude::*;
+
 #[derive(Clone)]
 pub struct PrimeAttention8<const P: usize> {
     tokens: usize,
@@ -34,6 +36,7 @@ pub struct PrimeTape8<const P: usize> {
     heads: usize,
     physical_tokens: usize,
     probabilities: Vec<f32>,
+    logsumexp: Vec<f32>,
 }
 
 pub struct PrimeAdjoint8<const P: usize> {
@@ -44,11 +47,24 @@ pub struct PrimeAdjoint8<const P: usize> {
 
 pub struct PrimeBackwardWorkspace8<const P: usize> {
     physical_tokens: usize,
+    groups: usize,
     dp: Vec<f32>,
     ds: Vec<f32>,
 }
 
 impl<const P: usize> PrimeAttention8<P> {
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn heads(&self) -> usize {
+        self.heads
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
     pub fn from_token_major(
         tokens: usize,
         heads: usize,
@@ -58,7 +74,11 @@ impl<const P: usize> PrimeAttention8<P> {
         v: &[f32],
     ) -> Self {
         assert!(P > 0 && tokens > 0 && heads > 0 && lanes > 0);
-        assert_eq!(lanes % 8, 0, "MR8xNR8 requires an eight-lane feature extent");
+        assert_eq!(
+            lanes % 8,
+            0,
+            "MR8xNR8 requires an eight-lane feature extent"
+        );
         let logical = tokens * heads * lanes;
         assert_eq!(q.len(), logical);
         assert_eq!(k.len(), logical);
@@ -79,10 +99,9 @@ impl<const P: usize> PrimeAttention8<P> {
                 for lane in 0..lanes {
                     let lane_tile = lane / 8;
                     let lane_lane = lane % 8;
-                    let base =
-                        (((page * heads + head) * lane_tiles + lane_tile) * token_tiles
-                            + token_tile)
-                            * 64;
+                    let base = (((page * heads + head) * lane_tiles + lane_tile) * token_tiles
+                        + token_tile)
+                        * 64;
                     let source = (token * heads + head) * lanes + lane;
                     packed_q[base + lane_lane * 8 + token_lane] = q[source];
                     packed_k[base + lane_lane * 8 + token_lane] = k[source];
@@ -109,12 +128,19 @@ impl<const P: usize> PrimeAttention8<P> {
 
     #[inline]
     fn tile_base(&self, page: usize, head: usize, lane_tile: usize, token_tile: usize) -> usize {
-        (((page * self.heads + head) * self.lane_tiles + lane_tile) * self.token_tiles
-            + token_tile)
+        (((page * self.heads + head) * self.lane_tiles + lane_tile) * self.token_tiles + token_tile)
             * 64
     }
 
     pub fn forward(&self, scale: f32) -> (PrimeOutput8<P>, PrimeTape8<P>) {
+        self.forward_with_causality(scale, false)
+    }
+
+    pub fn forward_causal(&self, scale: f32) -> (PrimeOutput8<P>, PrimeTape8<P>) {
+        self.forward_with_causality(scale, true)
+    }
+
+    fn forward_with_causality(&self, scale: f32, causal: bool) -> (PrimeOutput8<P>, PrimeTape8<P>) {
         let pages = self.tokens.div_ceil(P);
         let physical_tokens = self.physical_tokens();
         let mut output = PrimeOutput8 {
@@ -129,18 +155,35 @@ impl<const P: usize> PrimeAttention8<P> {
             tokens: self.tokens,
             heads: self.heads,
             physical_tokens,
-            probabilities: vec![
-                0.0;
-                pages * self.heads * physical_tokens * physical_tokens
-            ],
+            probabilities: vec![0.0; pages * self.heads * physical_tokens * physical_tokens],
+            logsumexp: vec![f32::NEG_INFINITY; pages * self.heads * physical_tokens],
         };
-        self.forward_into(scale, &mut output, &mut tape);
+        self.forward_into_with_causality(scale, causal, &mut output, &mut tape);
         (output, tape)
     }
 
     pub fn forward_into(
         &self,
         scale: f32,
+        output: &mut PrimeOutput8<P>,
+        tape: &mut PrimeTape8<P>,
+    ) -> f32 {
+        self.forward_into_with_causality(scale, false, output, tape)
+    }
+
+    pub fn forward_causal_into(
+        &self,
+        scale: f32,
+        output: &mut PrimeOutput8<P>,
+        tape: &mut PrimeTape8<P>,
+    ) -> f32 {
+        self.forward_into_with_causality(scale, true, output, tape)
+    }
+
+    fn forward_into_with_causality(
+        &self,
+        scale: f32,
+        causal: bool,
         output: &mut PrimeOutput8<P>,
         tape: &mut PrimeTape8<P>,
     ) -> f32 {
@@ -152,29 +195,40 @@ impl<const P: usize> PrimeAttention8<P> {
             (tape.tokens, tape.heads, tape.physical_tokens),
             (self.tokens, self.heads, self.physical_tokens())
         );
-        output.values.fill(0.0);
-        tape.probabilities.fill(0.0);
         let pages = self.tokens.div_ceil(P);
         let physical_tokens = self.physical_tokens();
-        for page in 0..pages {
-            let logical = (self.tokens - page * P).min(P);
-            for head in 0..self.heads {
-                let probability_base =
-                    (page * self.heads + head) * physical_tokens * physical_tokens;
-                let probabilities = &mut tape.probabilities
-                    [probability_base..probability_base + physical_tokens * physical_tokens];
+        let groups = pages * self.heads;
+        let group_storage = self.lane_tiles * self.token_tiles * 64;
+        let group_probabilities = physical_tokens * physical_tokens;
+        assert_eq!(output.values.len(), groups * group_storage);
+        assert_eq!(tape.probabilities.len(), groups * group_probabilities);
+        assert_eq!(tape.logsumexp.len(), groups * physical_tokens);
+
+        output
+            .values
+            .par_chunks_mut(group_storage)
+            .zip(tape.probabilities.par_chunks_mut(group_probabilities))
+            .zip(tape.logsumexp.par_chunks_mut(physical_tokens))
+            .enumerate()
+            .for_each(|(group, ((output, probabilities), logsumexp))| {
+                let page = group / self.heads;
+                let logical = (self.tokens - page * P).min(P);
+                let storage_base = group * group_storage;
+                let q = &self.q[storage_base..storage_base + group_storage];
+                let k = &self.k[storage_base..storage_base + group_storage];
+                let v = &self.v[storage_base..storage_base + group_storage];
+                logsumexp.fill(f32::NEG_INFINITY);
+
                 for query_tile in 0..self.token_tiles {
                     for source_tile in 0..self.token_tiles {
-                        let q = self.tile_base(page, head, 0, query_tile);
-                        let k = self.tile_base(page, head, 0, source_tile);
                         let scores = unsafe {
                             probabilities
                                 .as_mut_ptr()
                                 .add(query_tile * 8 * physical_tokens + source_tile * 8)
                         };
                         qk_dispatch(
-                            self.q[q..].as_ptr(),
-                            self.k[k..].as_ptr(),
+                            q[query_tile * 64..].as_ptr(),
+                            k[source_tile * 64..].as_ptr(),
                             self.lane_tiles,
                             self.token_tiles * 64,
                             scale,
@@ -190,40 +244,39 @@ impl<const P: usize> PrimeAttention8<P> {
                         row.fill(0.0);
                         continue;
                     }
-                    row[logical..].fill(f32::NEG_INFINITY);
-                    let maximum = row[..logical]
+                    let source_count = if causal { query + 1 } else { logical };
+                    row[source_count..].fill(f32::NEG_INFINITY);
+                    let maximum = row[..source_count]
                         .iter()
                         .copied()
                         .fold(f32::NEG_INFINITY, f32::max);
                     let mut sum = 0.0;
-                    for value in &mut row[..logical] {
+                    for value in &mut row[..source_count] {
                         *value = (*value - maximum).exp();
                         sum += *value;
                     }
                     let reciprocal = sum.recip();
-                    for value in &mut row[..logical] {
+                    for value in &mut row[..source_count] {
                         *value *= reciprocal;
                     }
-                    row[logical..].fill(0.0);
+                    row[source_count..].fill(0.0);
+                    logsumexp[query] = maximum + sum.ln();
                 }
                 for query_tile in 0..self.token_tiles {
                     for lane_tile in 0..self.lane_tiles {
-                        let v = self.tile_base(page, head, lane_tile, 0);
-                        let out = output.tile_base(page, head, lane_tile, query_tile);
+                        let v_base = lane_tile * self.token_tiles * 64;
+                        let output_base = (lane_tile * self.token_tiles + query_tile) * 64;
                         pv_dispatch(
-                            probabilities
-                                [query_tile * 8 * physical_tokens..]
-                                .as_ptr(),
+                            probabilities[query_tile * 8 * physical_tokens..].as_ptr(),
                             physical_tokens,
-                            self.v[v..].as_ptr(),
+                            v[v_base..].as_ptr(),
                             self.token_tiles,
                             64,
-                            output.values[out..].as_mut_ptr(),
+                            output[output_base..].as_mut_ptr(),
                         );
                     }
                 }
-            }
-        }
+            });
         output.values.iter().step_by(64).sum()
     }
 
@@ -253,7 +306,11 @@ impl<const P: usize> PrimeAttention8<P> {
             "tape belongs to another logical attention shape"
         );
         assert_eq!(
-            (output_adjoint.tokens, output_adjoint.heads, output_adjoint.lanes),
+            (
+                output_adjoint.tokens,
+                output_adjoint.heads,
+                output_adjoint.lanes
+            ),
             (self.tokens, self.heads, self.lanes),
             "output cotangent belongs to another logical attention shape"
         );
@@ -263,35 +320,50 @@ impl<const P: usize> PrimeAttention8<P> {
         assert_eq!(result.dv.len(), self.v.len());
         let pages = self.tokens.div_ceil(P);
         let physical_tokens = tape.physical_tokens;
-        result.dq.fill(0.0);
-        result.dk.fill(0.0);
-        result.dv.fill(0.0);
-        let (dp, ds) = (&mut workspace.dp, &mut workspace.ds);
-        for page in 0..pages {
-            let logical = (self.tokens - page * P).min(P);
-            for head in 0..self.heads {
+        let groups = pages * self.heads;
+        let group_storage = self.lane_tiles * self.token_tiles * 64;
+        let group_probabilities = physical_tokens * physical_tokens;
+        assert_eq!(workspace.groups, groups);
+        assert_eq!(workspace.dp.len(), groups * group_probabilities);
+        assert_eq!(workspace.ds.len(), groups * group_probabilities);
+
+        result
+            .dq
+            .par_chunks_mut(group_storage)
+            .zip(result.dk.par_chunks_mut(group_storage))
+            .zip(result.dv.par_chunks_mut(group_storage))
+            .zip(workspace.dp.par_chunks_mut(group_probabilities))
+            .zip(workspace.ds.par_chunks_mut(group_probabilities))
+            .enumerate()
+            .for_each(|(group, ((((dq, dk), dv), dp), ds))| {
+                let page = group / self.heads;
+                let logical = (self.tokens - page * P).min(P);
+                let storage_base = group * group_storage;
+                let q = &self.q[storage_base..storage_base + group_storage];
+                let k = &self.k[storage_base..storage_base + group_storage];
+                let v = &self.v[storage_base..storage_base + group_storage];
+                let output_adjoint =
+                    &output_adjoint.values[storage_base..storage_base + group_storage];
+                let probability_base = group * group_probabilities;
+                let probability =
+                    &tape.probabilities[probability_base..probability_base + group_probabilities];
+
+                dq.fill(0.0);
+                dk.fill(0.0);
+                dv.fill(0.0);
                 dp.fill(0.0);
                 ds.fill(0.0);
-                let probability_base =
-                    (page * self.heads + head) * physical_tokens * physical_tokens;
-                let probability = &tape.probabilities
-                    [probability_base..probability_base + physical_tokens * physical_tokens];
                 for query in 0..logical {
                     for source in 0..logical {
                         let mut dot = 0.0;
                         for lane_tile in 0..self.lane_tiles {
-                            let do_base = output_adjoint.tile_base(
-                                page,
-                                head,
-                                lane_tile,
-                                query / 8,
-                            ) + (query % 8) * 8;
+                            let do_base =
+                                (lane_tile * self.token_tiles + query / 8) * 64 + (query % 8) * 8;
                             let v_base =
-                                self.tile_base(page, head, lane_tile, source / 8)
-                                    + (source % 8) * 8;
+                                (lane_tile * self.token_tiles + source / 8) * 64 + (source % 8) * 8;
                             dot += dot8_dispatch(
-                                output_adjoint.values[do_base..].as_ptr(),
-                                self.v[v_base..].as_ptr(),
+                                output_adjoint[do_base..].as_ptr(),
+                                v[v_base..].as_ptr(),
                             );
                         }
                         dp[query * physical_tokens + source] = dot;
@@ -315,36 +387,26 @@ impl<const P: usize> PrimeAttention8<P> {
                         let dz = ds[query * physical_tokens + source];
                         for lane_tile in 0..self.lane_tiles {
                             let q_base =
-                                self.tile_base(page, head, lane_tile, query / 8)
-                                    + (query % 8);
+                                (lane_tile * self.token_tiles + query / 8) * 64 + query % 8;
                             let k_base =
-                                self.tile_base(page, head, lane_tile, source / 8)
-                                    + (source % 8);
-                            let do_base = output_adjoint.tile_base(
-                                page,
-                                head,
-                                lane_tile,
-                                query / 8,
-                            ) + (query % 8) * 8;
+                                (lane_tile * self.token_tiles + source / 8) * 64 + source % 8;
+                            let do_base =
+                                (lane_tile * self.token_tiles + query / 8) * 64 + (query % 8) * 8;
                             let dv_base =
-                                self.tile_base(page, head, lane_tile, source / 8)
-                                    + (source % 8) * 8;
+                                (lane_tile * self.token_tiles + source / 8) * 64 + (source % 8) * 8;
                             axpy8_dispatch(
                                 p,
-                                output_adjoint.values[do_base..].as_ptr(),
-                                result.dv[dv_base..].as_mut_ptr(),
+                                output_adjoint[do_base..].as_ptr(),
+                                dv[dv_base..].as_mut_ptr(),
                             );
                             for feature in 0..8 {
-                                result.dq[q_base + feature * 8] +=
-                                    dz * self.k[k_base + feature * 8];
-                                result.dk[k_base + feature * 8] +=
-                                    dz * self.q[q_base + feature * 8];
+                                dq[q_base + feature * 8] += dz * k[k_base + feature * 8];
+                                dk[k_base + feature * 8] += dz * q[q_base + feature * 8];
                             }
                         }
                     }
                 }
-            }
-        }
+            });
         result.dq.iter().step_by(64).sum::<f32>()
             + result.dk.iter().step_by(64).sum::<f32>()
             + result.dv.iter().step_by(64).sum::<f32>()
@@ -415,17 +477,11 @@ impl<const P: usize> PrimeOutput8<P> {
 
     #[inline]
     fn tile_base(&self, page: usize, head: usize, lane_tile: usize, token_tile: usize) -> usize {
-        (((page * self.heads + head) * self.lane_tiles + lane_tile) * self.token_tiles
-            + token_tile)
+        (((page * self.heads + head) * self.lane_tiles + lane_tile) * self.token_tiles + token_tile)
             * 64
     }
 
-    pub fn from_token_major(
-        tokens: usize,
-        heads: usize,
-        lanes: usize,
-        values: &[f32],
-    ) -> Self {
+    pub fn from_token_major(tokens: usize, heads: usize, lanes: usize, values: &[f32]) -> Self {
         let zero = vec![0.0; values.len()];
         let packed =
             PrimeAttention8::<P>::from_token_major(tokens, heads, lanes, &zero, &zero, values);
@@ -472,7 +528,27 @@ impl<const P: usize> PrimeTape8<P> {
                 0.0;
                 tokens.div_ceil(P) * heads * physical_tokens * physical_tokens
             ],
+            logsumexp: vec![f32::NEG_INFINITY; tokens.div_ceil(P) * heads * physical_tokens],
         }
+    }
+
+    pub fn probability_row(&self, query: usize, head: usize) -> &[f32] {
+        assert!(query < self.tokens);
+        assert!(head < self.heads);
+        let page = query / P;
+        let local_query = query % P;
+        let logical = (self.tokens - page * P).min(P);
+        let page_head = (page * self.heads + head) * self.physical_tokens * self.physical_tokens;
+        let row = page_head + local_query * self.physical_tokens;
+        &self.probabilities[row..row + logical]
+    }
+
+    pub fn logsumexp(&self, query: usize, head: usize) -> f32 {
+        assert!(query < self.tokens);
+        assert!(head < self.heads);
+        let page = query / P;
+        let local_query = query % P;
+        self.logsumexp[(page * self.heads + head) * self.physical_tokens + local_query]
     }
 }
 
@@ -485,10 +561,7 @@ impl<const P: usize> PrimeAdjoint8<P> {
         }
     }
 
-    pub fn to_token_major(
-        &self,
-        attention: &PrimeAttention8<P>,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    pub fn to_token_major(&self, attention: &PrimeAttention8<P>) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         (
             attention.unpack_feature_major(&self.dq),
             attention.unpack_feature_major(&self.dk),
@@ -500,10 +573,13 @@ impl<const P: usize> PrimeAdjoint8<P> {
 impl<const P: usize> PrimeBackwardWorkspace8<P> {
     pub fn new(attention: &PrimeAttention8<P>) -> Self {
         let physical_tokens = attention.physical_tokens();
+        let groups = attention.tokens.div_ceil(P) * attention.heads;
+        let group_probabilities = physical_tokens * physical_tokens;
         Self {
             physical_tokens,
-            dp: vec![0.0; physical_tokens * physical_tokens],
-            ds: vec![0.0; physical_tokens * physical_tokens],
+            groups,
+            dp: vec![0.0; groups * group_probabilities],
+            ds: vec![0.0; groups * group_probabilities],
         }
     }
 }
@@ -527,11 +603,8 @@ unsafe fn qk_avx2_mr8_nr8(
         for feature in 0..8 {
             let keys = _mm256_loadu_ps(k.add(feature * 8));
             for query in 0..8 {
-                c[query] = _mm256_fmadd_ps(
-                    _mm256_set1_ps(*q.add(feature * 8 + query)),
-                    keys,
-                    c[query],
-                );
+                c[query] =
+                    _mm256_fmadd_ps(_mm256_set1_ps(*q.add(feature * 8 + query)), keys, c[query]);
             }
         }
     }
@@ -556,17 +629,7 @@ fn qk_dispatch(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        unsafe {
-            qk_avx2_mr8_nr8(
-                q,
-                k,
-                panels,
-                panel_stride,
-                scale,
-                scores,
-                score_stride,
-            )
-        };
+        unsafe { qk_avx2_mr8_nr8(q, k, panels, panel_stride, scale, scores, score_stride) };
         return;
     }
     for query in 0..8 {
@@ -674,7 +737,9 @@ fn dot8_dispatch(left: *const f32, right: *const f32) -> f32 {
     if std::arch::is_x86_feature_detected!("avx2") {
         return unsafe { dot8_avx2(left, right) };
     }
-    (0..8).map(|lane| unsafe { *left.add(lane) * *right.add(lane) }).sum()
+    (0..8)
+        .map(|lane| unsafe { *left.add(lane) * *right.add(lane) })
+        .sum()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -754,8 +819,9 @@ mod tests {
     use super::*;
 
     fn verify_prime<const P: usize>() {
-        let (tokens, heads, lanes) = (P + 3, 1, 16);
+        let (tokens, heads, lanes) = (P + 3, 3, 16);
         let count = tokens * heads * lanes;
+        let index = |token: usize, head: usize, lane: usize| (token * heads + head) * lanes + lane;
         let q: Vec<_> = (0..count)
             .map(|index| ((index * 17 % 101) as f32 - 50.0) * 0.007)
             .collect();
@@ -769,9 +835,7 @@ mod tests {
             .map(|index| ((index * 61 % 109) as f32 - 54.0) * 0.004)
             .collect();
         let scale = (lanes as f32).sqrt().recip();
-        let attention = PrimeAttention8::<P>::from_token_major(
-            tokens, heads, lanes, &q, &k, &v,
-        );
+        let attention = PrimeAttention8::<P>::from_token_major(tokens, heads, lanes, &q, &k, &v);
         let (output, tape) = attention.forward(scale);
         let actual_output = output.to_token_major();
         let packed_output_adjoint =
@@ -786,56 +850,76 @@ mod tests {
         for first in (0..tokens).step_by(P) {
             let end = (first + P).min(tokens);
             let block = end - first;
-            let mut probability = vec![0.0; block * block];
-            for query in 0..block {
-                for source in 0..block {
-                    probability[query * block + source] = scale
-                        * (0..lanes)
+            for head in 0..heads {
+                let mut probability = vec![0.0; block * block];
+                for query in 0..block {
+                    for source in 0..block {
+                        probability[query * block + source] = scale
+                            * (0..lanes)
+                                .map(|lane| {
+                                    q[index(first + query, head, lane)]
+                                        * k[index(first + source, head, lane)]
+                                })
+                                .sum::<f32>();
+                    }
+                    let row = &mut probability[query * block..(query + 1) * block];
+                    let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let denominator: f32 = row.iter().map(|value| (*value - maximum).exp()).sum();
+                    let expected_lse = maximum + denominator.ln();
+                    for value in row.iter_mut() {
+                        *value = (*value - maximum).exp() / denominator;
+                    }
+                    let actual_row = tape.probability_row(first + query, head);
+                    let probability_error = actual_row
+                        .iter()
+                        .zip(row.iter())
+                        .map(|(actual, expected)| (actual - expected).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        probability_error < 3.0e-5,
+                        "P={P} head={head} query={} probability max error {probability_error}",
+                        first + query
+                    );
+                    let lse_error = (tape.logsumexp(first + query, head) - expected_lse).abs();
+                    assert!(
+                        lse_error < 3.0e-5,
+                        "P={P} head={head} query={} LSE error {lse_error}",
+                        first + query
+                    );
+                }
+                let mut ds = vec![0.0; block * block];
+                for query in 0..block {
+                    let mut correction = 0.0;
+                    for source in 0..block {
+                        let dp: f32 = (0..lanes)
                             .map(|lane| {
-                                q[(first + query) * lanes + lane]
-                                    * k[(first + source) * lanes + lane]
+                                output_adjoint[index(first + query, head, lane)]
+                                    * v[index(first + source, head, lane)]
                             })
-                            .sum::<f32>();
+                            .sum();
+                        ds[query * block + source] = dp;
+                        correction += probability[query * block + source] * dp;
+                    }
+                    for source in 0..block {
+                        ds[query * block + source] = probability[query * block + source]
+                            * (ds[query * block + source] - correction)
+                            * scale;
+                    }
                 }
-                let row = &mut probability[query * block..(query + 1) * block];
-                let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let denominator: f32 = row.iter().map(|value| (*value - maximum).exp()).sum();
-                for value in row {
-                    *value = (*value - maximum).exp() / denominator;
-                }
-            }
-            let mut ds = vec![0.0; block * block];
-            for query in 0..block {
-                let mut correction = 0.0;
-                for source in 0..block {
-                    let dp: f32 = (0..lanes)
-                        .map(|lane| {
-                            output_adjoint[(first + query) * lanes + lane]
-                                * v[(first + source) * lanes + lane]
-                        })
-                        .sum();
-                    ds[query * block + source] = dp;
-                    correction += probability[query * block + source] * dp;
-                }
-                for source in 0..block {
-                    ds[query * block + source] = probability[query * block + source]
-                        * (ds[query * block + source] - correction)
-                        * scale;
-                }
-            }
-            for query in 0..block {
-                for source in 0..block {
-                    let p = probability[query * block + source];
-                    let dz = ds[query * block + source];
-                    for lane in 0..lanes {
-                        expected_output[(first + query) * lanes + lane] +=
-                            p * v[(first + source) * lanes + lane];
-                        expected_dv[(first + source) * lanes + lane] +=
-                            p * output_adjoint[(first + query) * lanes + lane];
-                        expected_dq[(first + query) * lanes + lane] +=
-                            dz * k[(first + source) * lanes + lane];
-                        expected_dk[(first + source) * lanes + lane] +=
-                            dz * q[(first + query) * lanes + lane];
+                for query in 0..block {
+                    for source in 0..block {
+                        let p = probability[query * block + source];
+                        let dz = ds[query * block + source];
+                        for lane in 0..lanes {
+                            expected_output[index(first + query, head, lane)] +=
+                                p * v[index(first + source, head, lane)];
+                            expected_dv[index(first + source, head, lane)] +=
+                                p * output_adjoint[index(first + query, head, lane)];
+                            expected_dq[index(first + query, head, lane)] +=
+                                dz * k[index(first + source, head, lane)];
+                            expected_dk[index(first + source, head, lane)] +=
+                                dz * q[index(first + query, head, lane)];
+                        }
                     }
                 }
             }
@@ -853,15 +937,61 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(error < 3.0e-5, "P={P} {name} max error {error}");
         }
+
+        let physical_tokens = attention.physical_tokens();
+        let group_storage = attention.lane_tiles * attention.token_tiles * 64;
+        for page in 0..tokens.div_ceil(P) {
+            let logical = (tokens - page * P).min(P);
+            for head in 0..heads {
+                let group = page * heads + head;
+                let probability_base = group * physical_tokens * physical_tokens;
+                let storage_base = group * group_storage;
+                for query in 0..physical_tokens {
+                    let row = &tape.probabilities[probability_base + query * physical_tokens
+                        ..probability_base + (query + 1) * physical_tokens];
+                    if query >= logical {
+                        assert!(row.iter().all(|value| *value == 0.0));
+                        assert_eq!(
+                            tape.logsumexp[group * physical_tokens + query],
+                            f32::NEG_INFINITY
+                        );
+                    } else {
+                        assert!(row[logical..].iter().all(|value| *value == 0.0));
+                    }
+                }
+                for token in logical..physical_tokens {
+                    let token_tile = token / 8;
+                    let token_lane = token % 8;
+                    for lane_tile in 0..attention.lane_tiles {
+                        let tile =
+                            storage_base + (lane_tile * attention.token_tiles + token_tile) * 64;
+                        for lane in 0..8 {
+                            let feature_major = tile + lane * 8 + token_lane;
+                            let token_major = tile + token_lane * 8 + lane;
+                            assert_eq!(actual_adjoint.dq[feature_major], 0.0);
+                            assert_eq!(actual_adjoint.dk[feature_major], 0.0);
+                            assert_eq!(output.values[token_major], 0.0);
+                            assert_eq!(actual_adjoint.dv[token_major], 0.0);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn square8_primal_and_reverse_match_all_prime_oracles_with_ragged_tails() {
-        verify_prime::<29>();
-        verify_prime::<37>();
-        verify_prime::<53>();
-        verify_prime::<71>();
-        verify_prime::<89>();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| {
+                verify_prime::<29>();
+                verify_prime::<37>();
+                verify_prime::<53>();
+                verify_prime::<71>();
+                verify_prime::<89>();
+            });
     }
 
     #[test]
@@ -886,13 +1016,7 @@ mod tests {
         );
         for _ in 0..3 {
             attention.forward_into(0.25, &mut output, &mut tape);
-            attention.backward_into(
-                &tape,
-                &output_adjoint,
-                0.25,
-                &mut workspace,
-                &mut adjoint,
-            );
+            attention.backward_into(&tape, &output_adjoint, 0.25, &mut workspace, &mut adjoint);
         }
         assert_eq!(
             pointers,

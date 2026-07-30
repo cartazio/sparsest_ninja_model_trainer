@@ -452,6 +452,7 @@ pub struct SparseMat {
     gprev: Vec<f32>,     // scratch: grad snapshot before an example (per-example g_b via diff)
     side_row: Vec<f32>,  // EMA of output-adjoint energy  delta_i^2   (len rows)
     side_col: Vec<f32>,  // EMA of input energy           x_j^2       (len cols)
+    track_side_energy: bool,
     // G1: three per-coordinate arrays, kept aligned with CSR offsets through all rebuilds.
     generation: Vec<u8>,   // Generation as u8 (Nursery/Young/Tenured)
     age_checks: Vec<u16>,  // structural checks survived in current generation
@@ -509,6 +510,7 @@ impl SparseMat {
             gprev: vec![0.0; n],
             side_row: vec![0.0; rows as usize],
             side_col: vec![0.0; cols as usize],
+            track_side_energy: true,
             // G1: born-live coordinates start as Young (directive: not Nursery, to avoid
             // subjecting the whole init to nursery pressure at step 0).
             generation: vec![Generation::Young.to_u8(); n],
@@ -602,6 +604,7 @@ impl SparseMat {
             gprev: vec![0.0; n],
             side_row: vec![0.0; rows as usize],
             side_col: vec![0.0; cols as usize],
+            track_side_energy: true,
             generation: vec![Generation::Young.to_u8(); n],
             age_checks: vec![0; n],
             cold_checks: vec![0; n],
@@ -1763,11 +1766,38 @@ impl SparseMat {
                 self.csr.row_ptr[row] as usize,
                 self.csr.row_ptr[row + 1] as usize,
             );
-            for off in lo..hi {
+            let mut off = lo;
+            while off + 4 <= hi {
+                let columns = [
+                    self.csr.col_idx[off] as usize,
+                    self.csr.col_idx[off + 1] as usize,
+                    self.csr.col_idx[off + 2] as usize,
+                    self.csr.col_idx[off + 3] as usize,
+                ];
+                output.add_scaled4(
+                    row,
+                    [
+                        self.val[off],
+                        self.val[off + 1],
+                        self.val[off + 2],
+                        self.val[off + 3],
+                    ],
+                    std::array::from_fn(|lane| input.feature(columns[lane])),
+                );
+                off += 4;
+            }
+            for off in off..hi {
                 let column = self.csr.col_idx[off] as usize;
                 output.add_scaled(row, self.val[off], input.feature(column));
             }
         }
+    }
+
+    /// Side-energy EMAs are proposal state for CML regrowth only. Plain
+    /// optimizer runs disable them rather than paying a dense token sweep per
+    /// sparse projection.
+    pub fn set_side_energy_tracking(&mut self, enabled: bool) {
+        self.track_side_energy = enabled;
     }
 
     /// Given dy (len rows), fill self.grad[off] = dy[row]*x[col] and accumulate
@@ -1839,12 +1869,16 @@ impl SparseMat {
                 self.grad[off] += d * x[c]; // accumulate over sequence positions
                 dx[c] += self.val[off] * d;
             }
-            // CML2 separable side energy: output-adjoint delta_i^2 (EMA)
-            self.side_row[r] = 0.9 * self.side_row[r] + 0.1 * d * d;
+            if self.track_side_energy {
+                // CML2 separable side energy: output-adjoint delta_i^2 (EMA)
+                self.side_row[r] = 0.9 * self.side_row[r] + 0.1 * d * d;
+            }
         }
-        // input side energy x_j^2 (EMA) — the other factor of G_ij = delta_i * x_j
-        for c in 0..self.cols as usize {
-            self.side_col[c] = 0.9 * self.side_col[c] + 0.1 * x[c] * x[c];
+        if self.track_side_energy {
+            // input side energy x_j^2 (EMA) — the other factor of G_ij = delta_i * x_j
+            for c in 0..self.cols as usize {
+                self.side_col[c] = 0.9 * self.side_col[c] + 0.1 * x[c] * x[c];
+            }
         }
     }
 
@@ -1872,26 +1906,39 @@ impl SparseMat {
             for slot in lo..hi {
                 let row = self.adjoint.row_idx[slot] as usize;
                 let column = self.adjoint.col_idx[slot] as usize;
-                let x = input.feature(column);
-                let dy = output_adjoint.feature(row);
-                self.adjoint.grad[slot] += crate::dense_kernels::panel_dot(dy, x);
-                crate::dense_kernels::panel_axpy(
+                self.adjoint.grad[slot] += input_adjoint.dot_axpy(
+                    column,
                     self.adjoint.val[slot],
-                    dy,
-                    input_adjoint.feature_mut(column),
+                    output_adjoint.feature(row),
+                    input.feature(column),
                 );
             }
         }
         self.adjoint.merge_grad_into(&mut self.grad);
-        for row in 0..self.rows as usize {
-            let dy = output_adjoint.feature(row);
-            for &value in &dy[..output_adjoint.logical_tokens()] {
-                self.side_row[row] = 0.9 * self.side_row[row] + 0.1 * value * value;
+        self.update_panel_side_energy(input, output_adjoint);
+    }
+
+    fn update_panel_side_energy(
+        &mut self,
+        input: crate::dense_kernels::PanelRead<'_>,
+        output_adjoint: crate::dense_kernels::PanelRead<'_>,
+    ) {
+        if self.track_side_energy {
+            for row in 0..self.rows as usize {
+                let dy = output_adjoint.feature(row);
+                for block in 0..dy.token_blocks() {
+                    for &value in &dy.block(block)[..dy.valid_lanes(block)] {
+                        self.side_row[row] = 0.9 * self.side_row[row] + 0.1 * value * value;
+                    }
+                }
             }
-        }
-        for column in 0..self.cols as usize {
-            for &value in &input.feature(column)[..input.logical_tokens()] {
-                self.side_col[column] = 0.9 * self.side_col[column] + 0.1 * value * value;
+            for column in 0..self.cols as usize {
+                let x = input.feature(column);
+                for block in 0..x.token_blocks() {
+                    for &value in &x.block(block)[..x.valid_lanes(block)] {
+                        self.side_col[column] = 0.9 * self.side_col[column] + 0.1 * value * value;
+                    }
+                }
             }
         }
     }
@@ -2304,6 +2351,36 @@ mod g1_tests {
         }
         assert_eq!(scalar.side_row, panel.side_row);
         assert_eq!(scalar.side_col, panel.side_col);
+    }
+
+    #[test]
+    fn disabled_side_energy_tracking_leaves_proposal_state_untouched() {
+        let mut matrix = SparseMat::new_random(11, 13, 47, 0.3, &mut Rng::new(0xc011ec7));
+        matrix.set_side_energy_tracking(false);
+        let input = crate::dense_kernels::TokenMatrix::from_fn(17, 13, |token, feature| {
+            ((token * 31 + feature * 17 + 3) as f32 * 0.019).sin()
+        });
+        let output_adjoint =
+            crate::dense_kernels::TokenMatrix::from_fn(17, 11, |token, feature| {
+                ((token * 23 + feature * 29 + 5) as f32 * 0.013).cos()
+            });
+        let input_panel = crate::dense_kernels::FeaturePanel::from_token_matrix(&input);
+        let output_adjoint_panel =
+            crate::dense_kernels::FeaturePanel::from_token_matrix(&output_adjoint);
+        let mut input_adjoint = crate::dense_kernels::FeaturePanel::zeros(13, 17);
+        matrix.backward_panel(
+            input_panel.read(),
+            output_adjoint_panel.read(),
+            input_adjoint.sum(),
+        );
+        assert!(matrix.side_row.iter().all(|value| *value == 0.0));
+        assert!(matrix.side_col.iter().all(|value| *value == 0.0));
+        assert!(matrix.grad.iter().any(|value| *value != 0.0));
+        assert!(input_adjoint
+            .into_token_matrix()
+            .rows()
+            .flatten()
+            .any(|value| *value != 0.0));
     }
 
     /// Build a tiny SparseMat with `live` known coords and a fresh rng.

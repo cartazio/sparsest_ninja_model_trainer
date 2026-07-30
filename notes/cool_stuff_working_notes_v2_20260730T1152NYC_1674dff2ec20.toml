@@ -1,0 +1,203 @@
+[meta]
+author = "Carter Schonwald"
+scope_note = """
+Each entry is intended to stand alone as an idea-bearing note: it names the
+problem, proposed model, consequences, evidence boundary, and open work without
+requiring chat history. Source anchors are evidence about the current program,
+not authority over the architecture. These are Carter-supervised working
+judgments, not claims silently promoted into architecture law.
+"""
+
+[map]
+focus = [
+  "crates/numerical-layout/src/lib.rs",
+  "crates/numerical-layout/src/nest.rs",
+  "crates/numerical-layout/src/padded.rs",
+  "crates/numerical-layout/src/paged.rs",
+  "crates/numerical-layout/src/tiled.rs",
+  "src/dense_kernels.rs",
+  "src/static_paged_qkv.rs",
+  "src/static_paged_attention.rs",
+  "src/prime_attention_8.rs",
+  "src/layer.rs",
+  "src/transformer.rs",
+]
+
+[[frame]]
+title = "North star: absurd capability per stored weight and second"
+status = "Carter design law"
+statement = """
+Build genuinely efficient models whose quality-to-stored-weight ratio is
+redonkulous, while both training and inference are extremely fast in actual
+wall-clock time. Parameter efficiency, training throughput, inference latency,
+and learned quality are simultaneous design objectives. Layouts, sparsity,
+depth, local mixing, kernels, and trainer schedules are mechanisms serving this
+goal; none is the goal by itself.
+"""
+evidence = [
+  "Carter correction, 2026-07-30",
+]
+
+[[frame]]
+title = "Layout algebra buys experiments"
+status = "Carter design frame"
+statement = """
+`numerical-layout` exists to make physical representation experiments cheap.
+Compose logical and physical structure first; at the microkernel boundary,
+unwrap the representation to the exact pointers and strides the leaf needs.
+The default question is therefore “what cool lawful layout can we try now?”,
+not “can we avoid admitting that another layout exists?”
+"""
+evidence = [
+  "crates/numerical-layout/src/nest.rs",
+  "crates/numerical-layout/src/tiled.rs",
+  "crates/numerical-layout/src/padded.rs",
+  "crates/numerical-layout/src/paged.rs",
+]
+
+[[frame]]
+title = "Weird shapes are leverage"
+status = "measured project frame"
+statement = """
+Prime windows and padded tiles are not an embarrassment to hide behind generic
+SGEMM. Their stable, unusual shapes can reward purpose-built packed leaves.
+BLIS remains a serious control, while custom kernels are first-class candidates.
+"""
+evidence = [
+  "src/static_paged_attention.rs:183",
+  "src/prime_attention_8.rs:589",
+  "src/bin/token_attention_microbench.rs:473",
+]
+
+[[frame]]
+title = "Primal and reverse may deserve different physical views"
+status = "working frame"
+statement = """
+Gradient algebra fixes meaning, not storage orientation. A reverse-friendly
+layout is legitimate when it removes rematerialization or improves the actual
+wall clock, provided the dual law and update coherence are tested.
+"""
+evidence = [
+  "src/prime_attention_8.rs:381",
+  "src/static_paged_attention.rs:1567",
+]
+
+[[cool]]
+name = "Composable transformer programs"
+status = "sparse program selects current runtime; dense program is design-only"
+note = """
+Transformer designs should be products of independently named codes for linear
+maps, attention relations, MLPs, and block laws. Execution kernels and trainer
+objectives are separate programs. Named TOML configurations let experiments
+select compositions without source surgery or boolean soup.
+"""
+anchors = [
+  "src/model_program.rs",
+  "src/execution_plan.rs",
+  "src/trainer_plan.rs",
+  "configs/transformers",
+]
+next_moves = [
+  "Replace the temporary legacy-default resolver with direct construction from the typed program.",
+  "Add dense-static QKV and dense MLP as selectable linear-map codes.",
+  "Checkpoint canonical resolved architecture identity, not TOML spelling.",
+]
+
+[[cool]]
+name = "Semantic modules, not compatibility shards"
+status = "next structural refactor"
+note = """
+The transformer mega-file conflates model identity, block algebra, attention
+backends, parameter lifecycle, sparsity policy, checkpointing, data sampling,
+trainer scheduling, and metrics. Split those responsibilities into named
+modules so context and authority are visible in the source tree. This is a
+single-user research codebase: preserve mathematical behavior, checkpoint
+truth, and measured performance—not unused internal APIs, historical names, or
+forwarding wrappers. Current API shapes are evidence about coupling, not the
+model we must retain.
+"""
+anchors = [
+  "src/transformer.rs",
+  "src/dense_kernels.rs",
+  "src/static_paged_attention.rs",
+]
+next_moves = [
+  "Extract leaf responsibilities first and delete dead helpers at each boundary.",
+  "Keep each backend's primal and reverse law together.",
+  "Move the coupled block forward/reverse evaluator last, then give its tape an explicit type.",
+  "Verify loss, gradients, checkpoint identity, allocation behavior, and wall clock after each cut.",
+]
+
+[[cool]]
+name = "Dense static maps feeding packed attention directly"
+status = "next model experiment"
+note = """
+Prime width reduces token comparisons but does not shrink Wq/Wk/Wv dimensions.
+The current transformer still uses sparse-plus-low-rank learned maps and only
+packs their activation outputs afterward. The dense-static program should own
+genuinely dense Q/K/V and MLP weights, write packed Q/K/V directly, and keep
+packed adjoints through reverse.
+"""
+anchors = [
+  "src/model_program.rs",
+  "src/prime_attention_8.rs",
+  "src/dense_kernels.rs",
+  "src/transformer.rs",
+]
+next_moves = [
+  "Implement a real trainable dense linear-map variant with optimizer and checkpoint state.",
+  "Reuse MR8×8 leaves for direct packed Q/K/V where their operand laws match.",
+  "Measure forward, reverse, update, and end-to-end wall clock against the named sparse program.",
+]
+
+[[cool]]
+name = "Exact additive attention pages"
+status = "design hypothesis"
+note = """
+Disjoint score/value subsets can produce mergeable softmax summaries `(m,z,u)`.
+This permits parallel chunk evaluation and exact real-arithmetic merging without
+materializing the full comparison rectangle.
+"""
+anchors = [
+  "src/static_paged_attention.rs",
+  "src/prime_change_set.rs",
+]
+next_moves = [
+  "Type the summary and associative merge law.",
+  "Test deterministic fixed-order floating-point merges against materialized softmax.",
+  "Keep causal append and rolling bidirectional invalidation as distinct policies.",
+]
+
+[[cool]]
+name = "Const prime programs"
+status = "implemented mechanism with open experiments"
+note = """
+Closed prime widths are program variants, not runtime folklore. Const
+specialization lets layout padding, kernel selection, and cache identity agree.
+"""
+anchors = [
+  "src/attention_support.rs",
+  "src/prime_attention_8.rs",
+  "src/transformer.rs:196",
+]
+next_moves = [
+  "Keep the current semantic cycle stable while benchmarking packing-selected alternatives.",
+  "Surface kernel/backend identity in every wall-clock result.",
+]
+
+[[cool]]
+name = "Change-set execution over partitioned blocks"
+status = "scaffold requiring production integration"
+note = """
+Partitioned prime blocks permit a worker pool with disjoint publication and a
+layer barrier. Cache invalidation should follow changed ranges, not global
+rematerialization.
+"""
+anchors = [
+  "src/prime_change_set.rs",
+  "src/transformer.rs",
+]
+next_moves = [
+  "Prove publication has no holes and stale generations cannot publish.",
+  "Measure causal and rolling policies separately; do not call one the other.",
+]

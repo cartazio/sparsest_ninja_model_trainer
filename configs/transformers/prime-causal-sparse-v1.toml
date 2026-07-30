@@ -1,0 +1,72 @@
+name = "prime-causal-sparse-v1"
+
+[model.shape]
+d_model = 512
+layers = 71
+vocab = 256
+sequence_length = 1024
+
+[model.sparse_pool]
+live = 8142848
+support = "random"
+
+[model.block.attention]
+qk_norm = "none"
+
+[model.block.attention.heads]
+query = 8
+key_value = 8
+width = 64
+
+[model.block.attention.relation]
+kind = "prime_chunks"
+widths = [29, 37, 53, 71, 89]
+within_chunk = "causal"
+
+[model.block.attention.qkv]
+kind = "sparse_plus_low_rank"
+rank = 4
+
+[model.block.attention.output]
+kind = "sparse_plus_low_rank"
+rank = 4
+
+[model.block.attention.rope]
+theta_bits = 1176256512 # 10000.0f32
+dimensions = 64
+
+[model.block.mlp]
+hidden = 1024
+activation = "silu"
+
+[model.block.mlp.gate_up]
+kind = "sparse_plus_low_rank"
+rank = 4
+
+[model.block.mlp.down]
+kind = "sparse_plus_low_rank"
+rank = 4
+
+[model.block.law.attention]
+merge = "add"
+
+[model.block.law.attention.input_norm]
+kind = "rms"
+epsilon_bits = 897988541 # 1.0e-6f32
+
+[model.block.law.mlp]
+merge = "add"
+
+[model.block.law.mlp.input_norm]
+kind = "rms"
+epsilon_bits = 897988541 # 1.0e-6f32
+
+[execution]
+attention = "static_prime8"
+linear = "sparse_panel"
+workers = 16
+
+[trainer]
+objective = "all_next_tokens"
+batch = 1
+cml = "off"

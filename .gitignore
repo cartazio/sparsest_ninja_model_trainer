@@ -24,3 +24,5 @@
 /benches/reference/build/
 /benches/**/*.log
 notes/*.log
+**/__pycache__/
+*.py[cod]

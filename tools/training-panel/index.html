@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rolling Prefix Observatory</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p class="eyebrow">TURBO LAZY SPARSE · LIVE TRAINING</p>
+          <h1>Rolling Prefix Observatory</h1>
+        </div>
+        <div class="status"><span></span><b id="status">connecting</b></div>
+      </header>
+
+      <section class="metrics">
+        <article>
+          <p>Task loss</p>
+          <strong id="task-loss">—</strong>
+          <small>nats / predicted byte</small>
+        </article>
+        <article>
+          <p>Validation</p>
+          <strong id="val-loss">—</strong>
+          <small>fixed corpus windows</small>
+        </article>
+        <article>
+          <p>Update</p>
+          <strong id="step">—</strong>
+          <small id="objective-count">waiting for run</small>
+        </article>
+        <article>
+          <p>Throughput</p>
+          <strong id="throughput">—</strong>
+          <small>objectives / second</small>
+        </article>
+      </section>
+
+      <section class="plot-card">
+        <div class="plot-heading">
+          <div>
+            <p class="eyebrow">LEARNING CURVE</p>
+            <h2>Loss against optimizer update</h2>
+          </div>
+          <div class="legend">
+            <span class="task">Task</span>
+            <span class="validation">Validation</span>
+          </div>
+        </div>
+        <canvas id="loss-chart" aria-label="Task and validation loss chart"></canvas>
+      </section>
+
+      <section class="run-strip">
+        <div><span>Model</span><b id="model">—</b></div>
+        <div><span>Context</span><b id="context">—</b></div>
+        <div><span>Prime cycle</span><b id="cycle">—</b></div>
+        <div><span>CML</span><b id="cml">—</b></div>
+        <div><span>Metrics</span><b id="source">—</b></div>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

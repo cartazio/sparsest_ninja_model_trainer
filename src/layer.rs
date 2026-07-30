@@ -10,12 +10,11 @@
 //! Encapsulating both here makes it impossible to feed one branch in forward and forget
 //! it in backward (or in the val path) — the earlier bug class is structurally excluded.
 
-use crate::dense_kernels::{FloatWorkspace, TokenMatrix};
+use crate::dense_kernels::TokenMatrix;
 use crate::lowrank::LowRank;
 use crate::sampling::Rng;
 use crate::sparse::SparseMat;
 use std::io::{Read, Write};
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SequenceKernel {
@@ -53,15 +52,6 @@ impl<'a, const N: usize> LinearFanout<'a, N> {
         self.branches.map(|branch| branch.forward_panel(input))
     }
 
-    pub fn forward_panel_in(
-        self,
-        workspace: &Rc<FloatWorkspace>,
-        input: crate::dense_kernels::PanelRead<'_>,
-    ) -> [crate::dense_kernels::FeaturePanel; N] {
-        self.branches
-            .map(|branch| branch.forward_panel_in(workspace, input))
-    }
-
     pub fn forward_sequence(
         self,
         inputs: &TokenMatrix,
@@ -69,16 +59,6 @@ impl<'a, const N: usize> LinearFanout<'a, N> {
     ) -> [TokenMatrix; N] {
         self.branches
             .map(|branch| branch.forward_sequence(inputs, kernel))
-    }
-
-    pub fn forward_sequence_in(
-        self,
-        workspace: &Rc<FloatWorkspace>,
-        inputs: &TokenMatrix,
-        kernel: SequenceKernel,
-    ) -> [TokenMatrix; N] {
-        self.branches
-            .map(|branch| branch.forward_sequence_in(workspace, inputs, kernel))
     }
 }
 
@@ -111,22 +91,6 @@ impl<'a, const N: usize> LinearFanoutAdjoint<'a, N> {
         input_adjoint
     }
 
-    pub fn backward_panel_in(
-        self,
-        workspace: &Rc<FloatWorkspace>,
-        input: crate::dense_kernels::PanelRead<'_>,
-        output_adjoints: [crate::dense_kernels::PanelRead<'_>; N],
-    ) -> crate::dense_kernels::FeaturePanel {
-        let cols = self.branches[0].lr.cols;
-        let mut input_adjoint =
-            crate::dense_kernels::FeaturePanel::zeros_in(workspace, cols, input.logical_tokens());
-        let mut sum = input_adjoint.sum();
-        for (branch, output_adjoint) in self.branches.into_iter().zip(output_adjoints) {
-            branch.backward_panel_add(input, output_adjoint, sum.reborrow());
-        }
-        input_adjoint
-    }
-
     pub fn backward_sequence(
         self,
         inputs: &TokenMatrix,
@@ -140,30 +104,6 @@ impl<'a, const N: usize> LinearFanoutAdjoint<'a, N> {
         let mut input_adjoint = TokenMatrix::zeros(inputs.tokens(), cols);
         for (branch, output_adjoint) in self.branches.into_iter().zip(output_adjoints) {
             let branch_adjoint = branch.backward_sequence(inputs, output_adjoint, kernel);
-            for (sum, contribution) in input_adjoint.rows_mut().zip(branch_adjoint.rows()) {
-                for (sum, contribution) in sum.iter_mut().zip(contribution) {
-                    *sum += contribution;
-                }
-            }
-        }
-        input_adjoint
-    }
-
-    pub fn backward_sequence_in(
-        self,
-        workspace: &Rc<FloatWorkspace>,
-        inputs: &TokenMatrix,
-        output_adjoints: [&TokenMatrix; N],
-        kernel: SequenceKernel,
-    ) -> TokenMatrix {
-        assert!(output_adjoints
-            .iter()
-            .all(|output_adjoint| output_adjoint.tokens() == inputs.tokens()));
-        let cols = self.branches[0].lr.cols;
-        let mut input_adjoint = TokenMatrix::zeros_in(workspace, inputs.tokens(), cols);
-        for (branch, output_adjoint) in self.branches.into_iter().zip(output_adjoints) {
-            let branch_adjoint =
-                branch.backward_sequence_in(workspace, inputs, output_adjoint, kernel);
             for (sum, contribution) in input_adjoint.rows_mut().zip(branch_adjoint.rows()) {
                 for (sum, contribution) in sum.iter_mut().zip(contribution) {
                     *sum += contribution;
@@ -230,26 +170,6 @@ impl Layer {
         self.forward_panel(input_panel.read()).into_token_matrix()
     }
 
-    pub fn forward_sequence_in(
-        &self,
-        workspace: &Rc<FloatWorkspace>,
-        inputs: &TokenMatrix,
-        kernel: SequenceKernel,
-    ) -> TokenMatrix {
-        if kernel == SequenceKernel::Scalar {
-            let mut output = TokenMatrix::zeros_in(workspace, inputs.tokens(), self.lr.rows);
-            for (input, output) in inputs.rows().zip(output.rows_mut()) {
-                self.s.forward_add(input, output);
-                self.lr.forward_add(input, output);
-            }
-            return output;
-        }
-        let input_panel =
-            crate::dense_kernels::FeaturePanel::from_token_matrix_in(workspace, inputs);
-        self.forward_panel_in(workspace, input_panel.read())
-            .into_token_matrix_in(workspace)
-    }
-
     /// Panel-native merge. The caller owns the panel lifetime and may reuse one
     /// input across sibling projections.
     pub fn forward_panel(
@@ -260,21 +180,6 @@ impl Layer {
         assert_eq!(rows, self.s.rows as usize, "Layer branch row mismatch");
         let mut output_panel =
             crate::dense_kernels::FeaturePanel::zeros(rows, input.logical_tokens());
-        let mut output_sum = output_panel.sum();
-        self.s.forward_panel(input, output_sum.reborrow());
-        self.lr.forward_panel_add(input, output_sum.reborrow());
-        output_panel
-    }
-
-    pub fn forward_panel_in(
-        &self,
-        workspace: &Rc<FloatWorkspace>,
-        input: crate::dense_kernels::PanelRead<'_>,
-    ) -> crate::dense_kernels::FeaturePanel {
-        let rows = self.lr.rows;
-        assert_eq!(rows, self.s.rows as usize, "Layer branch row mismatch");
-        let mut output_panel =
-            crate::dense_kernels::FeaturePanel::zeros_in(workspace, rows, input.logical_tokens());
         let mut output_sum = output_panel.sum();
         self.s.forward_panel(input, output_sum.reborrow());
         self.lr.forward_panel_add(input, output_sum.reborrow());
@@ -318,34 +223,6 @@ impl Layer {
             .into_token_matrix()
     }
 
-    pub fn backward_sequence_in(
-        &mut self,
-        workspace: &Rc<FloatWorkspace>,
-        inputs: &TokenMatrix,
-        output_adjoints: &TokenMatrix,
-        kernel: SequenceKernel,
-    ) -> TokenMatrix {
-        assert_eq!(inputs.tokens(), output_adjoints.tokens());
-        if kernel == SequenceKernel::Scalar {
-            let mut input_adjoint = TokenMatrix::zeros_in(workspace, inputs.tokens(), self.lr.cols);
-            for ((input, output_adjoint), input_adjoint) in inputs
-                .rows()
-                .zip(output_adjoints.rows())
-                .zip(input_adjoint.rows_mut())
-            {
-                self.s.backward(input, output_adjoint, input_adjoint);
-                self.lr.backward(input, output_adjoint, input_adjoint);
-            }
-            return input_adjoint;
-        }
-        let input_panel =
-            crate::dense_kernels::FeaturePanel::from_token_matrix_in(workspace, inputs);
-        let output_adjoint_panel =
-            crate::dense_kernels::FeaturePanel::from_token_matrix_in(workspace, output_adjoints);
-        self.backward_panel_in(workspace, input_panel.read(), output_adjoint_panel.read())
-            .into_token_matrix_in(workspace)
-    }
-
     /// Panel-native split/merge dual. The returned input adjoint can be merged
     /// with sibling adjoints before any token-row reformat.
     pub fn backward_panel(
@@ -357,20 +234,6 @@ impl Layer {
         assert_eq!(cols, self.s.cols as usize, "Layer branch column mismatch");
         let mut input_adjoint_panel =
             crate::dense_kernels::FeaturePanel::zeros(cols, input.logical_tokens());
-        self.backward_panel_add(input, output_adjoint, input_adjoint_panel.sum());
-        input_adjoint_panel
-    }
-
-    pub fn backward_panel_in(
-        &mut self,
-        workspace: &Rc<FloatWorkspace>,
-        input: crate::dense_kernels::PanelRead<'_>,
-        output_adjoint: crate::dense_kernels::PanelRead<'_>,
-    ) -> crate::dense_kernels::FeaturePanel {
-        let cols = self.lr.cols;
-        assert_eq!(cols, self.s.cols as usize, "Layer branch column mismatch");
-        let mut input_adjoint_panel =
-            crate::dense_kernels::FeaturePanel::zeros_in(workspace, cols, input.logical_tokens());
         self.backward_panel_add(input, output_adjoint, input_adjoint_panel.sum());
         input_adjoint_panel
     }
@@ -393,6 +256,10 @@ impl Layer {
     pub fn zero_grad(&mut self) {
         self.s.zero_grad();
         self.lr.zero_grad();
+    }
+
+    pub fn set_side_energy_tracking(&mut self, enabled: bool) {
+        self.s.set_side_energy_tracking(enabled);
     }
 
     /// Minibatch: snapshot sparse grad before an example; fold this example's g_b² after;
