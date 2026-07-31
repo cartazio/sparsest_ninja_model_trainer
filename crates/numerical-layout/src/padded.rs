@@ -79,7 +79,17 @@ where
     }
 
     fn block_extent(&self) -> Index<R> {
-        self.physical.block_extent()
+        let physical_shape = self.physical.logical_shape();
+        let physical_blocks = self.physical.block_extent();
+        std::array::from_fn(|axis| {
+            if self.logical_shape[axis] == 0 {
+                return 0;
+            }
+            let block_width = physical_shape[axis]
+                .checked_div(physical_blocks[axis])
+                .expect("nonempty physical layouts have nonzero block extents");
+            self.logical_shape[axis].div_ceil(block_width)
+        })
     }
 
     fn logical_form(&self) -> Self::LogicalForm {
@@ -174,11 +184,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dense, Nest, Tiled};
+    use crate::{Nest, Rows, Tiled};
 
     #[test]
     fn nested_physical_tile_retains_full_capacity_and_logical_tail() {
-        let physical = Nest::new(Dense::row([2]), Tiled::new(Dense::row([4])));
+        let physical = Nest::new(Rows::new([2]), Tiled::new(Rows::new([4])));
         let padded = Padded::new(physical, [5]).unwrap();
 
         assert_eq!(padded.logical_shape(), [5]);

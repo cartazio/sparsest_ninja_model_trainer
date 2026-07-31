@@ -30,7 +30,16 @@ for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines
     logical_edges = row.get("logical_edges")
     if elapsed is None or tokens is None:
         continue
-    ordinate = elapsed / logical_edges if logical_edges else elapsed
+    if not isinstance(logical_edges, int) or logical_edges <= 0:
+        fail(
+            f"line {line_number}: admissible timing lacks a positive logical_edges count"
+        )
+    ordinate = elapsed / logical_edges
+    recorded_ordinate = row.get("ns_per_logical_edge")
+    if recorded_ordinate is not None and not math.isclose(
+        ordinate, recorded_ordinate, rel_tol=1.0e-12, abs_tol=0.0
+    ):
+        fail(f"line {line_number}: ns_per_logical_edge is inconsistent")
     label = "/".join(
         str(row.get(field, "NA"))
         for field in ("backend", "support_kind", "schedule", "threads")
@@ -145,7 +154,7 @@ svg.extend(
         f'<text x="22" y="{top + plot_height / 2}" text-anchor="middle" '
         'transform="rotate(-90 22 '
         f'{top + plot_height / 2})" font-family="sans-serif" font-size="14">'
-        "ns per logical edge, or ns/iteration when edge count is absent (log scale)</text>",
+        "ns per logical edge (log scale)</text>",
         "</svg>",
     ]
 )

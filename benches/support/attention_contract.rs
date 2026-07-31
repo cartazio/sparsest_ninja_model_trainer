@@ -11,6 +11,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub const CONTRACT_SCHEMA: &str = "nightroad/attention-benchmark-contract/v1";
+pub const COMPARISON_KEY_SCHEMA: &str = "nightroad/cpu-attention-comparison-key/v1";
 pub const SCHEDULE_ROOT_HEX: &str =
     "dc1a0053ea4e14f4982b6c953a91ced397f2968b4f7668b81a977d23a7c97731";
 pub const SCHEDULE_DOMAIN: &str = "token-attention/topology";
@@ -158,6 +159,7 @@ pub fn schedules_contract(total_tokens: usize) -> Value {
     let schedules = append_schedules(total_tokens);
     json!({
         "schema": CONTRACT_SCHEMA,
+        "author": "Carter Schonwald",
         "kind": "append_schedules",
         "root": SCHEDULE_ROOT_HEX,
         "root_source": "Ubuntu-26.04 /dev/urandom, 2026-07-24",
@@ -181,6 +183,7 @@ pub fn write_schedule_jsonl(path: &Path, total_tokens: usize) -> std::io::Result
                 &mut output,
                 &json!({
                     "schema": CONTRACT_SCHEMA,
+                    "author": "Carter Schonwald",
                     "kind": "extension",
                     "schedule": schedule.name,
                     "chunk_index": chunk_index,
@@ -242,8 +245,29 @@ pub fn write_fixture_bundle(
         mask.extend((0..tokens).map(|source| u8::from(attends(target, source, sinks, window))));
     }
     std::fs::write(directory.join("mask.u8"), &mask)?;
+    let mask_hash = hex(sha3_256(&mask));
+    let support_kind = if sinks == 0 && window >= tokens {
+        "causal_dense"
+    } else if sinks == 0 {
+        "causal_band"
+    } else {
+        "sink_plus_band"
+    };
+    let fixture_content_key = format!(
+        "q.f32le={q_hash}\nk.f32le={k_hash}\nv.f32le={v_hash}\n\
+         mask.u8={mask_hash}\nexpected.f32le={expected_hash}\n"
+    );
+    let fixture_content_sha3_256 = hex(sha3_256(fixture_content_key.as_bytes()));
+    let logical_edges = (0..tokens)
+        .map(|target| {
+            (0..=target)
+                .filter(|&source| attends(target, source, sinks, window))
+                .count() as u64
+        })
+        .sum::<u64>();
     let metadata = json!({
         "schema": CONTRACT_SCHEMA,
+        "author": "Carter Schonwald",
         "kind": "matched_fixture",
         "root": FIXTURE_ROOT_HEX,
         "root_source": "Ubuntu-26.04 /dev/urandom, 2026-07-24",
@@ -255,12 +279,22 @@ pub fn write_fixture_bundle(
         "dv": lanes,
         "sinks": sinks,
         "window": window,
+        "support_kind": support_kind,
+        "logical_edges": logical_edges,
+        "fixture_content_sha3_256": fixture_content_sha3_256,
         "mask_order": "target_major_then_source",
+        "precision": {
+            "q": "f32le",
+            "k": "f32le",
+            "v": "f32le",
+            "output": "f32le",
+            "accumulator": "f32",
+        },
         "files": {
             "q.f32le": q_hash,
             "k.f32le": k_hash,
             "v.f32le": v_hash,
-            "mask.u8": hex(sha3_256(&mask)),
+            "mask.u8": mask_hash,
             "expected.f32le": expected_hash,
         },
     });
@@ -269,6 +303,51 @@ pub fn write_fixture_bundle(
         serde_json::to_vec_pretty(&metadata)?,
     )?;
     Ok(metadata)
+}
+
+/// Backend-independent identity for one matched compute-only schedule replay.
+///
+/// Keep this ASCII serialization byte-for-byte synchronized with
+/// `replay_llama_ggml_schedule.py`. Backend, tiling, and build provenance are
+/// deliberately excluded: those differ between the two arms and are checked
+/// separately by the comparison join.
+pub fn workload_comparison_key(
+    phase: &str,
+    support_kind: &str,
+    schedule: &AppendSchedule,
+    tokens: usize,
+    heads: usize,
+    dk: usize,
+    dv: usize,
+    threads: usize,
+    logical_edges: u64,
+) -> String {
+    format!(
+        "schema={COMPARISON_KEY_SCHEMA}\n\
+         operation=scaled_dot_product_self_attention\n\
+         phase={phase}\n\
+         support_kind={support_kind}\n\
+         fixture_root={FIXTURE_ROOT_HEX}\n\
+         schedule_sha3_256={}\n\
+         tokens={tokens}\n\
+         heads_external={heads}\n\
+         dk={dk}\n\
+         dv={dv}\n\
+         q_dtype=f32le\n\
+         k_dtype=f32le\n\
+         v_dtype=f32le\n\
+         output_dtype=f32le\n\
+         accumulator=f32\n\
+         scale=reciprocal_sqrt_dk\n\
+         threads={threads}\n\
+         logical_edges={logical_edges}\n\
+         timing_unit=ns_per_full_schedule_replay\n",
+        schedule.sha3_256(),
+    )
+}
+
+pub fn workload_comparison_key_sha3_256(key: &str) -> String {
+    hex(sha3_256(key.as_bytes()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,10 +635,28 @@ impl CaseContract<'_> {
     pub fn to_json(&self) -> Value {
         let build = BuildIdentity::current();
         let cpu = CpuFeatures::detect();
+        let comparison_key = workload_comparison_key(
+            self.phase,
+            self.support_kind,
+            self.schedule,
+            self.tokens,
+            self.heads,
+            self.dk,
+            self.dv,
+            self.threads,
+            self.work.logical_edges,
+        );
+        let comparison_key_sha3_256 = workload_comparison_key_sha3_256(&comparison_key);
+        let mut harness_sources = Vec::new();
+        harness_sources.extend_from_slice(include_bytes!("attention_contract.rs"));
+        harness_sources.push(0);
+        harness_sources.extend_from_slice(include_bytes!("../streaming_sink_attention.rs"));
+        let benchmark_harness_sha3_256 = hex(sha3_256(&harness_sources));
         // Insert provenance after building the main object to stay below
         // serde_json's recursive macro expansion limit.
         let mut value = json!({
             "schema": CONTRACT_SCHEMA,
+            "author": "Carter Schonwald",
             "kind": "criterion_case",
             "case_id": self.case_id,
             "phase": self.phase,
@@ -585,6 +682,10 @@ impl CaseContract<'_> {
             "threads": self.threads,
             "backend_threading": self.backend_threading,
             "affinity": self.affinity,
+            "timing_unit": "ns_per_full_schedule_replay",
+            "timed_region": "full_schedule_kernel_dispatch_loop_only",
+            "output_read_inside_timed_region": false,
+            "correctness_check_inside_timed_region": false,
             "logical_edges": self.work.logical_edges,
             "physical_score_slots": self.work.score_slots_evaluated,
             "score_slots_evaluated": self.work.score_slots_evaluated,
@@ -602,6 +703,16 @@ impl CaseContract<'_> {
             .expect("the case contract literal is a JSON object");
         map.insert("code_version".into(), json!(build.code_version));
         map.insert("source_sha3_256".into(), json!(build.source_sha3_256));
+        map.insert(
+            "benchmark_harness_sha3_256".into(),
+            json!(benchmark_harness_sha3_256),
+        );
+        map.insert("fixture_root".into(), json!(FIXTURE_ROOT_HEX));
+        map.insert("workload_comparison_key".into(), json!(comparison_key));
+        map.insert(
+            "workload_comparison_key_sha3_256".into(),
+            json!(comparison_key_sha3_256),
+        );
         map.insert("cpu_avx2".into(), json!(cpu.avx2));
         map.insert("cpu_fma".into(), json!(cpu.fma));
         value
@@ -638,6 +749,7 @@ impl ComparisonArm<'_> {
         let build = BuildIdentity::current();
         json!({
             "schema": CONTRACT_SCHEMA,
+            "author": "Carter Schonwald",
             "kind": "comparison_arm",
             "comparison_id": self.comparison_id,
             "measured_case_id": self.measured_case_id,

@@ -10,7 +10,7 @@
 
 use crate::{
     allocation::{AllocationRequirements, DeriveAllocationRequirements, ErasedAddressStoragePlan},
-    AddressRange, Dense, DenseOrder, Index, Layout, MajorOrientation, RectilinearLayout,
+    AddressRange, Index, Layout, MajorOrientation, RectilinearLayout,
 };
 use std::cmp::Ordering;
 use std::fmt;
@@ -205,13 +205,6 @@ fn outermost_axis<const R: usize>(orientation: MajorOrientation) -> usize {
     }
 }
 
-fn dense_order(orientation: MajorOrientation) -> DenseOrder {
-    match orientation {
-        MajorOrientation::Rowed | MajorOrientation::BlockedRow => DenseOrder::Row,
-        MajorOrientation::Columned | MajorOrientation::BlockedColumn => DenseOrder::Column,
-    }
-}
-
 fn compare_by_orientation<const R: usize>(
     orientation: MajorOrientation,
     left: &Index<R>,
@@ -332,7 +325,7 @@ where
     L: Layout<R> + RectilinearLayout<R>,
 {
     type Address = StaticPagedAddress<L::Address>;
-    type LogicalForm = Dense<R>;
+    type LogicalForm = Self;
 
     fn logical_shape(&self) -> Index<R> {
         self.table.logical_shape
@@ -343,7 +336,7 @@ where
     }
 
     fn logical_form(&self) -> Self::LogicalForm {
-        Dense::new(self.logical_shape(), dense_order(self.table.orientation))
+        self.clone()
     }
 
     fn compare_index(&self, left: &Index<R>, right: &Index<R>) -> Ordering {
@@ -629,7 +622,7 @@ impl<const R: usize> fmt::Debug for Paged<R> {
 
 impl<const R: usize> Layout<R> for Paged<R> {
     type Address = PagedAddress;
-    type LogicalForm = Dense<R>;
+    type LogicalForm = Self;
 
     fn logical_shape(&self) -> Index<R> {
         self.table.logical_shape
@@ -640,7 +633,7 @@ impl<const R: usize> Layout<R> for Paged<R> {
     }
 
     fn logical_form(&self) -> Self::LogicalForm {
-        Dense::new(self.logical_shape(), dense_order(self.table.orientation))
+        self.clone()
     }
 
     fn compare_index(&self, left: &Index<R>, right: &Index<R>) -> Ordering {
@@ -769,7 +762,7 @@ impl<const R: usize> RectilinearLayout<R> for Paged<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Csr, Nest, PaddedDense, Tiled};
+    use crate::{Columns, Csr, Nest, Padded, Rows, Tiled};
 
     fn manifest_addresses<L, const R: usize>(layout: &L) -> Vec<L::Address>
     where
@@ -848,8 +841,8 @@ mod tests {
     #[test]
     fn static_pages_retain_concrete_padded_addresses() {
         let pages = vec![
-            PaddedDense::row([2, 2], [4, 2]).unwrap(),
-            PaddedDense::row([2, 3], [4, 3]).unwrap(),
+            Padded::new(Rows::new([4, 2]), [2, 2]).unwrap(),
+            Padded::new(Rows::new([4, 3]), [2, 3]).unwrap(),
         ];
         let paged = StaticPaged::new(pages).unwrap();
         assert_eq!(paged.logical_shape(), [2, 5]);
@@ -862,13 +855,13 @@ mod tests {
 
     #[test]
     fn existential_pages_cross_concrete_address_types_without_any() {
-        let dense = ErasedPage::new(Dense::row([5, 2]));
+        let dense = ErasedPage::new(Rows::new([5, 2]));
         let sparse = ErasedPage::new(
             Csr::try_from_coords(3, 5, &[(0, 1), (2, 3), (2, 4)])
                 .unwrap()
                 .0,
         );
-        let padded = ErasedPage::new(PaddedDense::row([5, 1], [8, 1]).unwrap());
+        let padded = ErasedPage::new(Padded::new(Rows::new([8, 1]), [5, 1]).unwrap());
         let paged = Paged::new(vec![dense, sparse, padded]).unwrap();
 
         assert_eq!(paged.logical_shape(), [5, 6]);
@@ -892,9 +885,9 @@ mod tests {
     #[test]
     fn column_major_pages_concatenate_axis_zero() {
         let paged = StaticPaged::new(vec![
-            Dense::column([2, 3]),
-            Dense::column([4, 3]),
-            Dense::column([1, 3]),
+            Columns::new([2, 3]),
+            Columns::new([4, 3]),
+            Columns::new([1, 3]),
         ])
         .unwrap();
 
@@ -911,8 +904,8 @@ mod tests {
     fn page_orientation_must_match_outer_format_orientation() {
         assert_eq!(
             Paged::new(vec![
-                ErasedPage::new(Dense::row([2, 3])),
-                ErasedPage::new(Dense::column([2, 3])),
+                ErasedPage::new(Rows::new([2, 3])),
+                ErasedPage::new(Columns::new([2, 3])),
             ])
             .unwrap_err(),
             PagedBuildError::OrientationMismatch {
@@ -953,7 +946,7 @@ mod tests {
     fn blocked_extent_is_concatenated_independently_of_logical_extent() {
         let outer_a = Csr::try_from_coords(2, 2, &[(0, 0)]).unwrap().0;
         let outer_b = Csr::try_from_coords(3, 2, &[(2, 1)]).unwrap().0;
-        let inner = Dense::row([2, 3]);
+        let inner = Rows::new([2, 3]);
         let a = Nest::new(outer_a, Tiled::new(inner.clone()));
         let b = Nest::new(outer_b, Tiled::new(inner));
         let paged = StaticPaged::new(vec![a, b]).unwrap();
@@ -967,11 +960,11 @@ mod tests {
     #[test]
     fn construction_rejects_rank_zero_and_incompatible_inner_extents() {
         assert_eq!(
-            StaticPaged::new(vec![Dense::<0>::row([])]).unwrap_err(),
+            StaticPaged::new(vec![Rows::<0>::new([])]).unwrap_err(),
             PagedBuildError::RankZero
         );
         assert_eq!(
-            StaticPaged::new(vec![Dense::row([2, 3]), Dense::row([4, 3])]).unwrap_err(),
+            StaticPaged::new(vec![Rows::new([2, 3]), Rows::new([4, 3])]).unwrap_err(),
             PagedBuildError::LogicalExtentMismatch {
                 page: 1,
                 axis: 0,
@@ -984,7 +977,7 @@ mod tests {
     #[test]
     fn construction_rejects_extent_overflow() {
         assert_eq!(
-            StaticPaged::new(vec![Dense::row([1, usize::MAX]), Dense::row([1, 1]),]).unwrap_err(),
+            StaticPaged::new(vec![Rows::new([1, usize::MAX]), Rows::new([1, 1]),]).unwrap_err(),
             PagedBuildError::LogicalExtentOverflow
         );
     }

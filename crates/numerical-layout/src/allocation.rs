@@ -1,5 +1,5 @@
 use crate::{
-    BufferRef, Csc, Csr, Dense, FlatBuffer, Layout, Nest, Padded, PaddedDense, Paged, PagedAddress,
+    BufferRef, Columns, Csc, Csr, FlatBuffer, Layout, Nest, Padded, Paged, PagedAddress, Rows,
     StaticPaged, StaticPagedAddress, Tiled,
 };
 use std::convert::Infallible;
@@ -731,7 +731,13 @@ where
     }
 }
 
-impl<const R: usize> DeriveAllocationRequirements<R> for Dense<R> {
+impl<const R: usize> DeriveAllocationRequirements<R> for Rows<R> {
+    fn storage_plan(&self) -> Result<AddressStoragePlan<Self::Address>, AllocationError> {
+        Ok(leaf_plan(self, self.len()))
+    }
+}
+
+impl<const R: usize> DeriveAllocationRequirements<R> for Columns<R> {
     fn storage_plan(&self) -> Result<AddressStoragePlan<Self::Address>, AllocationError> {
         Ok(leaf_plan(self, self.len()))
     }
@@ -746,16 +752,6 @@ impl DeriveAllocationRequirements<2> for Csr {
 impl DeriveAllocationRequirements<2> for Csc {
     fn storage_plan(&self) -> Result<AddressStoragePlan<Self::Address>, AllocationError> {
         Ok(leaf_plan(self, self.nnz()))
-    }
-}
-
-impl<const R: usize> DeriveAllocationRequirements<R> for PaddedDense<R> {
-    fn storage_plan(&self) -> Result<AddressStoragePlan<Self::Address>, AllocationError> {
-        let mut plan = leaf_plan(self, self.allocation_len());
-        for entry in &mut plan.addresses {
-            entry.locator.offset = entry.address;
-        }
-        Ok(plan)
     }
 }
 
@@ -818,10 +814,14 @@ where
             entry.logical =
                 entry.logical && self.contains(&self.physical().to_index(&entry.address));
         }
+        // Address lookup and affine compilation enumerate manifest addresses.
+        // Physical padding remains allocated in `requirements`, but is not an
+        // addressable element of the padded layout.
+        plan.addresses.retain(|entry| entry.logical);
         for piece in &mut plan.requirements.pieces {
             piece.logical_address_count = 0;
         }
-        for entry in plan.addresses.iter().filter(|entry| entry.logical) {
+        for entry in &plan.addresses {
             plan.requirements.pieces[entry.locator.piece].logical_address_count += 1;
         }
         Ok(plan)
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn nest_plan_maps_structural_addresses_without_flattening_them() {
-        let layout = Nest::new(Dense::row([2]), Tiled::new(Dense::row([4])));
+        let layout = Nest::new(Rows::new([2]), Tiled::new(Rows::new([4])));
         let plan = layout.storage_plan().unwrap();
         let address = layout.to_address([5]).unwrap();
         assert_eq!(
@@ -932,7 +932,7 @@ mod tests {
 
     #[test]
     fn padded_nested_tile_allocates_full_storage_and_zeroes_unused_addresses() {
-        let physical = Nest::new(Dense::row([2]), Tiled::new(Dense::row([4])));
+        let physical = Nest::new(Rows::new([2]), Tiled::new(Rows::new([4])));
         let layout = Padded::new(physical, [5]).unwrap();
         let plan = layout.storage_plan().unwrap();
         assert_eq!(plan.requirements.logical_address_count(), 5);
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn strided_view_iterates_without_revalidating_each_address() {
-        let layout = PaddedDense::row([2, 2], [4, 2]).unwrap();
+        let layout = Padded::new(Rows::new([4, 2]), [2, 2]).unwrap();
         let array = layout
             .allocate_flat_with(0usize, |address| {
                 let [x, y] = layout.to_index(address);
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn mutable_affine_view_updates_a_validated_strided_run() {
-        let layout = PaddedDense::row([2, 2], [4, 2]).unwrap();
+        let layout = Padded::new(Rows::new([4, 2]), [2, 2]).unwrap();
         let mut array = layout
             .allocate_flat_with(0usize, |address| {
                 let [x, y] = layout.to_index(address);
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn mutable_view_can_fill_complete_physical_padded_slack() {
-        let physical = Nest::new(Dense::row([2]), Tiled::new(Dense::row([8])));
+        let physical = Nest::new(Rows::new([2]), Tiled::new(Rows::new([8])));
         let layout = Padded::new(physical, [9]).unwrap();
         let mut array = layout.allocate_flat_with(0u32, |_| 1).unwrap();
 
@@ -1032,7 +1032,7 @@ mod tests {
 
     #[test]
     fn cloned_allocated_formats_share_the_complete_buffer() {
-        let layout = Dense::row([4]);
+        let layout = Rows::new([4]);
         let array = layout
             .allocate_flat_with(0usize, |address| *address)
             .unwrap();
@@ -1070,7 +1070,7 @@ mod tests {
 
     #[test]
     fn compiled_run_is_bound_to_its_allocated_format() {
-        let layout = Dense::row([4]);
+        let layout = Rows::new([4]);
         let left = layout
             .allocate_flat_with(0usize, |address| *address)
             .unwrap();
@@ -1085,7 +1085,7 @@ mod tests {
 
     #[test]
     fn affine_runs_advance_addresses_and_storage_together() {
-        let layout = Dense::row([8]);
+        let layout = Rows::new([8]);
         let plan = layout.storage_plan().unwrap();
         let run = plan.compile_affine_run(&2, 4).unwrap();
         assert_eq!(run.addresses(), &[2, 3, 4, 5]);
@@ -1101,11 +1101,11 @@ mod tests {
 
     #[test]
     fn static_and_erased_pages_preserve_storage_pieces() {
-        let static_paged = StaticPaged::new(vec![Dense::row([2, 3]), Dense::row([2, 1])]).unwrap();
+        let static_paged = StaticPaged::new(vec![Rows::new([2, 3]), Rows::new([2, 1])]).unwrap();
         let static_plan = static_paged.storage_plan().unwrap();
         let erased = Paged::new(vec![
-            ErasedPage::new(Dense::row([2, 3])),
-            ErasedPage::new(Dense::row([2, 1])),
+            ErasedPage::new(Rows::new([2, 3])),
+            ErasedPage::new(Rows::new([2, 1])),
         ])
         .unwrap();
         assert_eq!(

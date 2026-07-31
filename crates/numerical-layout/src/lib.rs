@@ -8,11 +8,10 @@ mod allocation;
 mod buffer;
 mod csc;
 mod csr;
-mod dense;
 mod nest;
 mod padded;
-mod padded_dense;
 mod paged;
+mod rows_columns;
 pub mod slice;
 mod tiled;
 
@@ -26,13 +25,12 @@ pub use allocation::{
 pub use buffer::{Array, BufferRef, FlatBuffer, StaticPagedStorage};
 pub use csc::{Csc, CscAddress, CscBuildError, CscIndex, EmptyColumnRun};
 pub use csr::{Csr, CsrAddress, CsrBuildError, CsrIndex, EmptyRowRun};
-pub use dense::{Dense, DenseBuildError, DenseOrder};
 pub use nest::{Nest, NestBuildError};
 pub use padded::{Padded, PaddedLayoutError};
-pub use padded_dense::{PaddedDense, PaddedDenseError};
 pub use paged::{
     ErasedPage, Paged, PagedAddress, PagedBuildError, StaticPaged, StaticPagedAddress,
 };
+pub use rows_columns::{Columns, LinearLayoutBuildError, Rows};
 pub use tiled::Tiled;
 
 pub type Index<const R: usize> = [usize; R];

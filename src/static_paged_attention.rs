@@ -3,11 +3,11 @@ use crate::streaming_sink_attention::{
     attends, indexed_key_blocks, rectangle_fully_attended, OuterTraversal, StreamingSinkLayout,
 };
 use numerical_layout::{
-    AllocateLayout, AllocatedFormat, Array, CompiledAffineRun, Dense, Layout, Nest, Padded, Tiled,
+    AllocateLayout, AllocatedFormat, Array, Columns, CompiledAffineRun, Layout, Nest, Padded, Tiled,
 };
 use rayon::prelude::*;
 
-type ScoreTiles = Nest<Dense<2>, Tiled<Dense<2>, 2>, 2>;
+type ScoreTiles = Nest<Columns<2>, Tiled<Columns<2>, 2>, 2>;
 type ScorePage = Padded<ScoreTiles, 2>;
 type ScoreFormat = AllocatedFormat<ScorePage, f32, 2>;
 type ScoreArray = Array<ScoreFormat>;
@@ -1000,8 +1000,8 @@ impl ScoreWeightWorkspace {
     fn new(logical_queries: usize, logical_sources: usize) -> Self {
         let physical_queries = logical_queries.next_multiple_of(6);
         let physical_sources = logical_sources.next_multiple_of(16);
-        let outer = Dense::column([physical_queries / 6, physical_sources / 16]);
-        let inner = Dense::column([6, 16]);
+        let outer = Columns::new([physical_queries / 6, physical_sources / 16]);
+        let inner = Columns::new([6, 16]);
         let layout = Padded::new(
             Nest::new(outer, Tiled::new(inner)),
             [logical_queries, logical_sources],

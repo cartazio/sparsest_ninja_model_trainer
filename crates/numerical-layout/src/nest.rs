@@ -229,11 +229,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{allocation::DeriveAllocationRequirements, Csr, Dense, PaddedDense};
+    use crate::{allocation::DeriveAllocationRequirements, Csr, Padded, Rows};
 
-    fn fixture() -> Nest<Csr, Tiled<Dense<2>, 2>, 2> {
+    fn fixture() -> Nest<Csr, Tiled<Rows<2>, 2>, 2> {
         let (outer, _) = Csr::try_from_coords(2, 2, &[(0, 0), (1, 1)]).unwrap();
-        let inner = Dense::row([2, 3]);
+        let inner = Rows::new([2, 3]);
         Nest::new(outer, Tiled::new(inner))
     }
 
@@ -284,8 +284,8 @@ mod tests {
 
     #[test]
     fn nested_addresses_are_not_flattened_into_manifest_ordinals() {
-        let outer = Dense::row([2, 1]);
-        let padded = PaddedDense::row([2, 2], [4, 2]).unwrap();
+        let outer = Rows::new([2, 1]);
+        let padded = Padded::new(Rows::new([4, 2]), [2, 2]).unwrap();
         let layout = Nest::new(outer, Tiled::new(padded));
         let first = layout.to_address([0, 1]).unwrap();
         let second = layout.to_address([2, 0]).unwrap();
@@ -296,8 +296,8 @@ mod tests {
 
     #[test]
     fn construction_rejects_extent_overflow() {
-        let outer = Dense::row([usize::MAX]);
-        let inner = Tiled::new(Dense::row([2]));
+        let outer = Rows::new([usize::MAX]);
+        let inner = Tiled::new(Rows::new([2]));
         assert_eq!(
             Nest::try_new(outer, inner),
             Err(NestBuildError {

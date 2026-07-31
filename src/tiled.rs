@@ -18,7 +18,7 @@
 //! Layout (axis_b RaggedTiles, specialized to B=8): block-CSR over an
 //! (rows/8)×(cols/8) tile grid; payload = colidx-parallel [64]f32 blocks.
 
-use numerical_layout::{Dense, Layout};
+use numerical_layout::{Layout, Rows};
 
 pub const B: usize = 8; // legacy/default tile edge
 pub const BB: usize = B * B; // scalars per default tile
@@ -693,7 +693,7 @@ mod tests {
             assert!(seen.insert(m.outer_decode(slot)), "duplicate outer decode");
         }
         // Inner layout total-order walk covers BB addresses once.
-        let inner = Dense::row([B, B]);
+        let inner = Rows::new([B, B]);
         let (mut n, mut a) = (0usize, inner.address_range().map(|range| range.least));
         while let Some(x) = a {
             n += 1;

@@ -1,12 +1,12 @@
 use crate::dense_kernels::{panel_axpy, panel_dot, sgemm, Transpose};
-use numerical_layout::{Csr, Dense, Layout, Nest, StaticPaged, Tiled};
+use numerical_layout::{Csr, Layout, Nest, Rows, StaticPaged, Tiled};
 use rayon::prelude::*;
 
 pub const DEFAULT_QUERY_TILE: usize = 64;
 pub const DEFAULT_KEY_TILE: usize = 128;
 pub const DEFAULT_PAGE_QUERY_TILES: usize = 16;
 
-pub type StreamingSinkPage = Nest<Csr, Tiled<Dense<2>, 2>, 2>;
+pub type StreamingSinkPage = Nest<Csr, Tiled<Rows<2>, 2>, 2>;
 pub type StreamingSinkLayout = StaticPaged<StreamingSinkPage, 2>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub fn streaming_sink_layout<
             col_idx,
         )
         .expect("streaming/sink tile construction must produce canonical CSR");
-        let inner = Dense::row([KEY_TILE, QUERY_TILE]);
+        let inner = Rows::new([KEY_TILE, QUERY_TILE]);
         pages.push(Nest::new(outer, Tiled::new(inner)));
     }
 

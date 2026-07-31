@@ -7,7 +7,7 @@
 #[cfg(all(feature = "openblas", feature = "blis"))]
 compile_error!("select at most one system BLAS feature: `openblas` or `blis`");
 
-use numerical_layout::{Dense, Layout, Padded};
+use numerical_layout::{Layout, Padded, Rows};
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut};
 
@@ -43,13 +43,13 @@ struct FloatBufferWriter {
 /// `MaybeUninit<f32>`, so kernels cannot accidentally read or add to storage
 /// before the producer has initialized it.
 pub(crate) struct TokenMatrixWriter {
-    layout: Dense<2>,
+    layout: Rows<2>,
     data: FloatBufferWriter,
 }
 
 impl TokenMatrixWriter {
     pub(crate) fn new(tokens: usize, features: usize) -> Self {
-        let layout = Dense::row([features, tokens]);
+        let layout = Rows::new([features, tokens]);
         let data = FloatBufferWriter::new(layout.len());
         Self { layout, data }
     }
@@ -93,7 +93,7 @@ impl FloatBufferWriter {
 /// Features are unit-stride and the distance between token rows is exactly
 /// `features`; unlike `Vec<Vec<f32>>`, both facts are representation laws.
 pub struct TokenMatrix {
-    layout: Dense<2>,
+    layout: Rows<2>,
     data: FloatBuffer,
 }
 
@@ -114,7 +114,7 @@ impl TokenMatrix {
     }
 
     pub fn zeros(tokens: usize, features: usize) -> Self {
-        let layout = Dense::row([features, tokens]);
+        let layout = Rows::new([features, tokens]);
         Self {
             data: FloatBuffer::zeros(layout.len()),
             layout,
@@ -126,7 +126,7 @@ impl TokenMatrix {
         features: usize,
         mut value: impl FnMut(usize, usize) -> f32,
     ) -> Self {
-        let layout = Dense::row([features, tokens]);
+        let layout = Rows::new([features, tokens]);
         let mut writer = FloatBufferWriter::new(layout.len());
         let data = writer.as_mut_slice();
         for token in 0..tokens {
@@ -201,7 +201,7 @@ impl IndexMut<usize> for TokenMatrix {
 /// contiguous for GEMM. Token-major model vectors are an explicit reformat,
 /// not a second interpretation of the same addresses.
 pub struct HeadPanel {
-    layout: Dense<3>,
+    layout: Rows<3>,
     data: Vec<f32>,
     lanes: usize,
     tokens: usize,
@@ -211,7 +211,7 @@ pub struct HeadPanel {
 /// Feature-major storage: `[feature][padded token]`. Sixteen-token blocks are
 /// contiguous views, not an outer physical dimension, so a projection kernel
 /// can traverse one complete feature line in a single call.
-type FeaturePanelLayout = Padded<Dense<2>, 2>;
+type FeaturePanelLayout = Padded<Rows<2>, 2>;
 
 pub struct FeaturePanel {
     layout: FeaturePanelLayout,
@@ -244,7 +244,7 @@ impl FeaturePanel {
 
     fn representation(logical_tokens: usize, features: usize) -> (FeaturePanelLayout, usize) {
         let physical_tokens = logical_tokens.div_ceil(Self::TOKEN_BLOCK) * Self::TOKEN_BLOCK;
-        let physical = Dense::row([physical_tokens, features]);
+        let physical = Rows::new([physical_tokens, features]);
         let layout = Padded::new(physical, [logical_tokens, features])
             .expect("token-block panel physical extent covers its logical shape");
         let storage_len = physical_tokens
@@ -369,7 +369,7 @@ impl FeaturePanel {
 
     pub fn into_token_matrix(self) -> TokenMatrix {
         let [logical_tokens, features] = self.layout.logical_shape();
-        let row_layout = Dense::row([features, logical_tokens]);
+        let row_layout = Rows::new([features, logical_tokens]);
         let mut writer = FloatBufferWriter::new(row_layout.len());
         let rows = writer.as_mut_slice();
         for block in 0..self.token_blocks() {
@@ -778,7 +778,7 @@ pub fn panel_dot_axpy(scale: f32, shared: &[f32], dot_rhs: &[f32], output: &mut 
 
 impl HeadPanel {
     pub fn zeros(heads: usize, tokens: usize, lanes: usize) -> Self {
-        let layout = Dense::row([lanes, tokens, heads]);
+        let layout = Rows::new([lanes, tokens, heads]);
         Self {
             data: vec![0.0; layout.len()],
             layout,

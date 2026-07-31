@@ -7,7 +7,7 @@
 use crate::dense_kernels::{FloatBuffer, TokenMatrix, TokenMatrixWriter};
 use crate::layer::{Layer, LinearFanout, LinearFanoutAdjoint, SequenceKernel};
 use crate::sampling::Rng;
-use numerical_layout::{Dense, Layout};
+use numerical_layout::{Layout, Rows};
 use sparsest_ninja_model_trainer::prime_attention_8::{
     PrimeAdjoint8, PrimeAttention8, PrimeBackwardWorkspace8, PrimeOutput8, PrimeTape8,
 };
@@ -188,7 +188,7 @@ struct AttnSpec {
 /// Ragged query rows packed into one affine buffer per head. Row boundaries
 /// are shared across heads; the dense layout supplies the exact head stride.
 struct AttentionWeights {
-    layout: Dense<2>,
+    layout: Rows<2>,
     row_offsets: Vec<usize>,
     data: FloatBuffer,
 }
@@ -293,7 +293,7 @@ impl AttentionWeights {
             row_offsets.push(row_offsets.last().copied().unwrap() + length);
         }
         let values_per_head = *row_offsets.last().unwrap();
-        let layout = Dense::row([values_per_head, heads]);
+        let layout = Rows::new([values_per_head, heads]);
         Self {
             data: FloatBuffer::zeros(layout.len()),
             layout,

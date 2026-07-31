@@ -1,7 +1,6 @@
 mod support;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use numerical_layout::DenseOrder;
 use sparsest_ninja_model_trainer::static_paged_attention::{
     static_paged_fused_attention_range_with_workspace, StaticPagedAttentionWorkspace,
 };
@@ -17,7 +16,7 @@ use sparsest_ninja_model_trainer::streaming_sink_attention::{
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::attention_contract::{
     append_schedules, flat_schedule_work, layout_schedule_work, schedules_contract,
     token_attention_fixture, write_fixture_bundle, write_schedule_jsonl, AppendSchedule,
@@ -118,20 +117,9 @@ struct LayoutAttentionFixture {
 fn explicit_qkv_config() -> QkvLayoutConfig {
     QkvLayoutConfig::new(
         LAYOUT_KEY_TILE,
-        DenseOrder::Row,
-        OperandLayout::new(
-            [2, 2],
-            DenseOrder::Row,
-            [QK_KC, MICRO_MR],
-            DenseOrder::Column,
-        ),
-        OperandLayout::new(
-            [2, 2],
-            DenseOrder::Row,
-            [QK_KC, MICRO_NR],
-            DenseOrder::Column,
-        ),
-        OperandLayout::new([2, 2], DenseOrder::Row, [PV_KC, MICRO_NR], DenseOrder::Row),
+        OperandLayout::new([2, 2], [QK_KC, MICRO_MR]),
+        OperandLayout::new([2, 2], [QK_KC, MICRO_NR]),
+        OperandLayout::new([2, 2], [PV_KC, MICRO_NR]),
     )
 }
 
@@ -308,6 +296,38 @@ fn replay_layout_schedule(
     }
     assert_eq!(first_target, fixture.tokens);
     checksum
+}
+
+/// The measured schedule boundary. Output consumption and correctness checks
+/// happen after the returned duration; the kernel return value is deliberately
+/// unused so ThinLTO can remove the legacy checksum reduction.
+fn replay_layout_schedule_compute_only(
+    fixture: &mut LayoutAttentionFixture,
+    pool: &rayon::ThreadPool,
+    traversal: OuterTraversal,
+    chunks: &[usize],
+) {
+    let mut first_target = 0;
+    for &chunk in chunks {
+        let end_target = first_target + chunk;
+        let _ = static_paged_fused_attention_range_with_workspace::<
+            LAYOUT_QUERY_TILE,
+            LAYOUT_KEY_TILE,
+        >(
+            traversal,
+            pool,
+            &fixture.layout,
+            &fixture.qkv,
+            fixture.sinks,
+            fixture.window,
+            first_target,
+            end_target,
+            &mut fixture.output,
+            &mut fixture.workspace,
+        );
+        first_target = end_target;
+    }
+    debug_assert_eq!(first_target, fixture.tokens);
 }
 
 fn correctness_gate() {
@@ -591,16 +611,15 @@ fn register_layout_compute_benchmarks(
                                 case_id: &case_id,
                                 phase: "compute_only",
                                 backend: "nightroad_layout_address_run",
-                                backend_status:
-                                    "right_associated_operands_direct_allocator_owned_6x16_score_tiles",
+                                backend_status: "admitted",
                                 operand_hierarchy:
-                                    "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
+                                    "StaticPaged<Padded<Nest<Rows_outer,Tiled<Nest<Rows_middle,Tiled<Columns_or_Rows_inner>>>>>>",
                                 q_orientation:
-                                    "outer_Row;middle_[2,2]_Row;inner_[16,6]_Column;tile_native",
+                                    "outer_Rows;middle_[2,2]_Rows;inner_[16,6]_Columns;tile_native",
                                 k_orientation:
-                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;tile_native",
+                                    "outer_Rows;middle_[2,2]_Rows;inner_[16,16]_Columns;tile_native",
                                 v_orientation:
-                                    "outer_Row;middle_[2,2]_Row;inner_[16,16]_Row;tile_native",
+                                    "outer_Rows;middle_[2,2]_Rows;inner_[16,16]_Rows;tile_native",
                                 support_kind: support.name,
                                 schedule,
                                 tokens,
@@ -640,13 +659,21 @@ fn register_layout_compute_benchmarks(
                     let mut fixture =
                         LayoutAttentionFixture::new(tokens, support.sinks, support.window);
                     group.bench_function(&case_id, |bencher| {
-                        bencher.iter(|| {
-                            black_box(replay_layout_schedule(
-                                &mut fixture,
-                                &pool,
-                                traversal,
-                                &schedule.chunks,
-                            ))
+                        bencher.iter_custom(|iterations| {
+                            let start = Instant::now();
+                            for _ in 0..iterations {
+                                replay_layout_schedule_compute_only(
+                                    &mut fixture,
+                                    &pool,
+                                    traversal,
+                                    &schedule.chunks,
+                                );
+                            }
+                            let elapsed = start.elapsed();
+                            let output_checksum: f32 =
+                                fixture.output.iter().step_by(LANES).copied().sum();
+                            black_box(output_checksum);
+                            elapsed
                         });
                     });
                 }
@@ -755,20 +782,13 @@ fn write_contract_artifacts(
         });
     }
     if let Some(directory) = std::env::var_os("SPARSE_FIXTURE_BUNDLE_DIR") {
-        let metadata = write_fixture_bundle(
-            Path::new(&directory),
-            tokens,
-            1,
-            LANES,
-            SINKS.min(tokens),
-            WINDOW.min(tokens),
-        )
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to write {}: {error}",
-                Path::new(&directory).display()
-            )
-        });
+        let metadata = write_fixture_bundle(Path::new(&directory), tokens, 1, LANES, 0, tokens)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to write {}: {error}",
+                    Path::new(&directory).display()
+                )
+            });
         manifest.write(&metadata).expect("write fixture metadata");
     }
 
@@ -797,14 +817,14 @@ fn write_contract_artifacts(
                     backend_status:
                         "compile_gated_right_associated_operands_direct_allocator_owned_6x16_score_tiles",
                     operand_hierarchy:
-                        "StaticPaged<Padded<Nest<Dense_outer,Tiled<Nest<Dense_middle,Tiled<Dense_inner>>>>>>",
+                        "StaticPaged<Padded<Nest<Rows_outer,Tiled<Nest<Rows_middle,Tiled<Columns_or_Rows_inner>>>>>>",
                     q_orientation:
-                        "outer_Row;middle_[2,2]_Row;inner_[16,6]_Column;tile_native",
+                        "outer_Rows;middle_[2,2]_Rows;inner_[16,6]_Columns;tile_native",
                     k_orientation:
-                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Column;tile_native",
+                        "outer_Rows;middle_[2,2]_Rows;inner_[16,16]_Columns;tile_native",
                     v_orientation:
-                        "outer_Row;middle_[2,2]_Row;inner_[16,16]_Row;tile_native",
-                    support_kind: "sink_plus_band",
+                        "outer_Rows;middle_[2,2]_Rows;inner_[16,16]_Rows;tile_native",
+                    support_kind: "causal_dense",
                     schedule: random,
                     tokens,
                     heads: 1,
@@ -846,6 +866,7 @@ fn write_contract_artifacts(
     manifest
         .write(&serde_json::json!({
             "schema": support::attention_contract::CONTRACT_SCHEMA,
+            "author": "Carter Schonwald",
             "kind": "planned_case",
             "backend": "nightroad_layout_address_run",
             "backend_status": "compile_gated_fixed_irregular_support_pending",
@@ -881,6 +902,24 @@ fn attention(c: &mut Criterion) {
     let long_dense = std::env::var_os("SPARSE_LONG_DENSE").is_some();
     let affinity = std::env::var("SPARSE_CPU_AFFINITY").unwrap_or_else(|_| "unbound".to_owned());
     if layout_enabled {
+        correctness_gate();
+        let allocation_calls = layout_allocation_gate();
+        manifest
+            .write(&serde_json::json!({
+                "schema": support::attention_contract::CONTRACT_SCHEMA,
+                "author": "Carter Schonwald",
+                "kind": "admission_gate",
+                "backend": "nightroad_layout_address_run",
+                "correctness": "pass",
+                "correctness_scope": "all_supports_all_traversals_all_schedules_n257",
+                "compute_allocation_calls": allocation_calls,
+                "allocation_scope": "steady_state_workspace_compute_after_preflight",
+                "threads": 1,
+                "timed_region": "full_schedule_kernel_dispatch_loop_only",
+                "output_read_inside_timed_region": false,
+                "correctness_check_inside_timed_region": false,
+            }))
+            .expect("write layout admission gate");
         register_layout_compute_benchmarks(c, &mut manifest, context_tokens, &affinity);
     }
     if flat_compute_enabled {
